@@ -661,6 +661,50 @@ void test_log_one_line(void) {
 }
 
 /*
+ * A client's document is read whole or not at all: exactly one well-formed object,
+ * whose own keys are unique and plainly spelled, so no reader of it finds another
+ * value under a name than the one registration read. Its arrays of strings come out
+ * unescaped, and anything else where one belongs is refused, never taken as absent.
+ */
+void test_json_documents(void) {
+    printf("\n=== Test: JSON documents ===\n");
+
+    assert(json_object_valid(" {\"a\":[1,-0.5e+3,true,null,\"\\u00e9\",{\"b\":[]}]} "));
+    assert(json_object_valid("{\"a\":{\"k\":1},\"b\":{\"k\":2}}"));   /* nested keys may repeat */
+    static const char *const refused[] = {
+        "", "[]", "{\"a\":1", "{\"a\":1}}", "{\"a\":1} x", "{\"a\":1,}", "{\"a\":01}",
+        "{\"a\":\"\x01\"}", "{\"a\":\"\\x\"}", "{a:1}",
+        "{\"client_id\":\"x\",\"client_id\":\"y\"}",          /* twice: which one counts? */
+        "{\"client\\u005fid\":\"y\"}",                         /* the same name, spelled otherwise */
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        assert(!json_object_valid(refused[i]));
+    }
+    /* 32 levels deep, the object itself one of them, and no deeper */
+    for (int arrays = 31; arrays <= 32; arrays++) {
+        char deep[128] = "{\"a\":";
+        for (int i = 0; i < arrays; i++) strcat(deep, "[");
+        for (int i = 0; i < arrays; i++) strcat(deep, "]");
+        strcat(deep, "}");
+        assert(json_object_valid(deep) == (arrays == 31));
+    }
+
+    char **v;
+    int n;
+    assert(json_get_string_array("{\"u\":[\"a\", \"b\\/c\"]}", "u", 4, &v, &n) == 0 && n == 2 &&
+           strcmp(v[0], "a") == 0 && strcmp(v[1], "b/c") == 0);
+    json_free_string_array(v, n);
+    assert(json_get_string_array("{\"u\":[]}", "u", 4, &v, &n) == 0 && n == 0);
+    json_free_string_array(v, n);
+    assert(json_get_string_array("{\"u\":null}", "u", 4, &v, &n) == 1 && !v);
+    assert(json_get_string_array("{\"o\":{\"u\":[\"x\"]}}", "u", 4, &v, &n) == 1);  /* not its own */
+    assert(json_get_string_array("{\"u\":\"a\"}", "u", 4, &v, &n) == -1 && !v);
+    assert(json_get_string_array("{\"u\":[\"a\",1]}", "u", 4, &v, &n) == -1);
+    assert(json_get_string_array("{\"u\":[\"a\",\"b\",\"c\"]}", "u", 2, &v, &n) == -1);
+    printf("✓ one well-formed object with unique plain keys, 32 deep at most; its string arrays\n");
+}
+
+/*
  * A loopback redirect URI matches one registered with any port, or none, and
  * nothing else may differ. Nothing that only resembles a loopback address gets the
  * port leniency: a host with more after it, userinfo, another spelling of 127.0.0.1,
@@ -727,6 +771,7 @@ int main(void) {
     test_json_unescape();
     test_json_utf8_valid();
     test_validation_patterns();
+    test_json_documents();
     test_loopback_redirects();
     test_log_one_line();
 

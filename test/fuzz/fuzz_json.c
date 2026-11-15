@@ -13,7 +13,9 @@
  *   - once a body has passed both whole-body checks, every string a handler can
  *     read from it is well-formed UTF-8: escapes decode to UTF-8, and the raw
  *     bytes were checked before any field was read;
- *   - json_get_text hands back text exactly when it returns 0;
+ *   - json_get_text hands back text exactly when it returns 0, and
+ *     json_get_string_array strings exactly when it returns 0, well-formed UTF-8
+ *     from a checked body;
  *   - what str_url_text_valid passes, as the router checks form bodies and query
  *     strings, decodes to well-formed UTF-8.
  */
@@ -28,7 +30,7 @@
 /* Keys handlers read, so lookups hit as well as miss. "" probes the edge. */
 static const char *KEYS[] = {
     "username", "password", "email", "user_id", "display_name", "note",
-    "enabled", "limit", "",
+    "enabled", "limit", "redirect_uris", "client_id", "",
 };
 
 /* The helpers log on some rejects; mute them so a sanitizer trace isn't buried. */
@@ -72,7 +74,23 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         int n, b;
         json_get_int(body, KEYS[k], &n);
         json_get_bool(body, KEYS[k], &b);
+
+        char **strings = NULL;
+        int count = -1;
+        if (json_get_string_array(body, KEYS[k], 8, &strings, &count) == 0) {
+            if (count < 0 || count > 8 || (count > 0 && !strings)) abort();
+            for (int i = 0; i < count; i++) {
+                if (!strings[i]) abort();
+                if (checked && !json_utf8_valid(strings[i], strlen(strings[i]))) abort();
+            }
+            json_free_string_array(strings, count);
+        } else if (strings) {
+            abort();
+        }
     }
+
+    /* A whole document, as client documents are checked before anything is read */
+    json_object_valid(body);
 
     /* And json_unescape directly, on the whole input as one string */
     size_t before = strlen(body);
