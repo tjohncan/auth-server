@@ -406,6 +406,9 @@ HttpResponse *token_handler(const HttpRequest *req);
 /* GET /.well-known/jwks.json - JWKS endpoint (public keys for token verification) */
 HttpResponse *jwks_handler(const HttpRequest *req);
 
+/* GET /.well-known/oauth-authorization-server - Authorization server metadata (RFC 8414) */
+HttpResponse *authorization_server_metadata_handler(const HttpRequest *req);
+
 /* POST /revoke - OAuth2 token revocation endpoint (RFC 7009) */
 HttpResponse *revoke_handler(const HttpRequest *req);
 

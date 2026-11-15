@@ -176,8 +176,8 @@ void test_json_body_utf8_check(Router *router) {
 }
 
 /*
- * Pin the set. Adding a fifth path has to fail here first, which forces somebody
- * to look at the endpoint rather than discover it in production.
+ * Pin the set. Adding a path has to fail here first, which forces somebody to
+ * look at the endpoint rather than discover it in production.
  */
 void test_cors_set_is_pinned(void) {
     printf("\n=== Test: CORS path set is pinned ===\n");
@@ -187,6 +187,7 @@ void test_cors_set_is_pinned(void) {
         "/revoke",
         "/userinfo",
         "/.well-known/jwks.json",
+        "/.well-known/oauth-authorization-server",
     };
     const int expected_count = (int)(sizeof(expected) / sizeof(expected[0]));
 
@@ -216,7 +217,7 @@ void test_cors_set_is_pinned(void) {
     assert(router_path_allows_cors("/token/extra") == 0);   /* exact match only */
     assert(router_path_allows_cors(NULL) == 0);
 
-    printf("✓ exactly 4 paths, none cookie-authenticated, exact match only\n");
+    printf("✓ exactly the pinned paths, none cookie-authenticated, exact match only\n");
 }
 
 void test_cors_header_on_public_paths(Router *router) {

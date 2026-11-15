@@ -20,6 +20,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include <openssl/crypto.h>
 #include <openssl/pem.h>
 #include <openssl/bn.h>
@@ -538,6 +539,77 @@ HttpResponse *token_handler(const HttpRequest *req) {
 }
 
 /* ============================================================================
+ * The issuer
+ * ========================================================================== */
+
+/*
+ * The issuer as an authorization response's iss parameter carries it (RFC 9207),
+ * and the metadata document that names it (RFC 8414). Both follow from
+ * public_base_url alone, so they're built once, on first use, and every worker
+ * shares them.
+ */
+static pthread_once_t g_issuer_once = PTHREAD_ONCE_INIT;
+static char g_issuer_param[3 * PUBLIC_BASE_URL_MAX + 1];
+static JsonBuf *g_metadata;
+
+static void build_issuer_strings(void) {
+    const char *base = g_config->public_base_url;
+
+    /* 3 bytes for each of public_base_url's, so the encoding can't run out of room */
+    if (str_url_encode(g_issuer_param, sizeof(g_issuer_param), base) < 0) {
+        log_error("The issuer did not fit its URL-encoding buffer");
+        g_issuer_param[0] = '\0';
+    }
+
+    /* Only what a standards-following client can use. The confidential clients'
+       client_key_id and client_secret have no registered method name, so the secret
+       methods and client_credentials aren't listed. token_endpoint_auth_methods_supported
+       and revocation_endpoint_auth_methods_supported are, because left out each means
+       client_secret_basic (RFC 8414 Section 2). Introspection's methods are left out,
+       which means "determined by other means": its credentials are a resource server's. */
+    static const char *const endpoints[][2] = {
+        { "authorization_endpoint", "/authorize" },
+        { "token_endpoint", "/token" },
+        { "jwks_uri", "/.well-known/jwks.json" },
+        { "revocation_endpoint", "/revoke" },
+        { "introspection_endpoint", "/introspect" },
+    };
+    JsonBuf *jb = jsonbuf_new(2048);
+    if (!jb) {
+        log_error("Failed to allocate the authorization server metadata");
+        return;
+    }
+    jsonbuf_appendf(jb, "{\"issuer\":\"");
+    jsonbuf_append_escaped(jb, base);
+    jsonbuf_appendf(jb, "\"");
+    for (size_t i = 0; i < sizeof(endpoints) / sizeof(endpoints[0]); i++) {
+        jsonbuf_appendf(jb, ",\"%s\":\"", endpoints[i][0]);
+        jsonbuf_append_escaped(jb, base);
+        jsonbuf_appendf(jb, "%s\"", endpoints[i][1]);
+    }
+    jsonbuf_appendf(jb,
+        ",\"response_types_supported\":[\"code\"]"
+        ",\"response_modes_supported\":[\"query\"]"
+        ",\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"]"
+        ",\"code_challenge_methods_supported\":[\"S256\"]"
+        ",\"token_endpoint_auth_methods_supported\":[\"none\"]"
+        ",\"revocation_endpoint_auth_methods_supported\":[\"none\"]"
+        ",\"authorization_response_iss_parameter_supported\":true}");
+    if (jb->error) {
+        jsonbuf_free(jb);
+        log_error("Failed to build the authorization server metadata");
+        return;
+    }
+    g_metadata = jb;
+}
+
+/* The issuer, URL-encoded for an iss parameter; NULL if it couldn't be built (logged) */
+static const char *issuer_param(void) {
+    pthread_once(&g_issuer_once, build_issuer_strings);
+    return g_issuer_param[0] ? g_issuer_param : NULL;
+}
+
+/* ============================================================================
  * Authorization Endpoint
  * ========================================================================== */
 
@@ -615,6 +687,13 @@ static int build_error_redirect(const char *redirect_uri,
         return -1;
     }
 
+    /* RFC 9207: an error response names its issuer too, so a client that talks to
+       several authorization servers can tell whose error it is */
+    const char *iss = issuer_param();
+    if (!iss || str_appendf(out_location, location_len, &offset, "&iss=%s", iss) != 0) {
+        return -1;
+    }
+
     return 0;
 }
 
@@ -658,7 +737,7 @@ static HttpResponse *authorize_error_redirect(const char *redirect_uri, const ch
  *
  * Response (success):
  *   302 Found
- *   Location: <redirect_uri>?code=<authorization_code>&state=<state>
+ *   Location: <redirect_uri>?code=<authorization_code>&state=<state>&iss=<issuer>
  *
  * Response (not authenticated):
  *   302 Found
@@ -666,7 +745,7 @@ static HttpResponse *authorize_error_redirect(const char *redirect_uri, const ch
  *
  * Response (error, once redirect_uri is trusted):
  *   302 Found
- *   Location: <redirect_uri>?error=<code>&error_description=<text>&state=<state>
+ *   Location: <redirect_uri>?error=<code>&error_description=<text>&state=<state>&iss=<issuer>
  *
  * Response (error, before that):
  *   400 Bad Request, or 500 if the server failed
@@ -963,6 +1042,10 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
                                 "&state=%s", encoded_state);
     }
 
+    /* RFC 9207: the issuer, which the metadata promises on every response */
+    const char *iss = issuer_param();
+    build_rc |= iss ? str_appendf(location, sizeof(location), &offset, "&iss=%s", iss) : -1;
+
     oauth_authorize_response_free(&auth_response);
 
     if (build_rc != 0) {
@@ -1211,6 +1294,43 @@ HttpResponse *jwks_handler(const HttpRequest *req) {
     http_response_set_header(resp, "Cache-Control", "max-age=" STRINGIFY(JWKS_CACHE_CONTROL_SECONDS) ", public");
 
     log_info("JWKS request served successfully");
+    return resp;
+}
+
+/* ============================================================================
+ * Authorization Server Metadata (RFC 8414)
+ * ========================================================================== */
+
+/* How long a client may keep the document: it changes only with the configuration */
+#define METADATA_CACHE_CONTROL_SECONDS 3600
+
+/*
+ * GET /.well-known/oauth-authorization-server
+ *
+ * What a client needs to find this server's endpoints and see what it supports,
+ * built once from public_base_url (see build_issuer_strings). MCP clients find it
+ * from the issuer and refuse to go on without code_challenge_methods_supported.
+ *
+ * Response:
+ *   200 OK
+ *   Cache-Control: max-age=3600, public
+ *   {"issuer":"https://auth.example.com","authorization_endpoint":"...", ...}
+ */
+HttpResponse *authorization_server_metadata_handler(const HttpRequest *req) {
+    (void)req;
+
+    pthread_once(&g_issuer_once, build_issuer_strings);
+    if (!g_metadata) {
+        return response_json_error(500, "Internal server error");  /* logged */
+    }
+
+    HttpResponse *resp = http_response_new(200);
+    if (!resp) {
+        return response_json_error(500, "Internal server error");
+    }
+    http_response_set(resp, CONTENT_TYPE_JSON, g_metadata->buf);
+    http_response_set_header(resp, "Cache-Control",
+                             "max-age=" STRINGIFY(METADATA_CACHE_CONTROL_SECONDS) ", public");
     return resp;
 }
 

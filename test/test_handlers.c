@@ -687,9 +687,25 @@ static int test_redirect_uris(void) {
  * The issuer
  * ============================================================================ */
 
+/* The decoded iss of an authorization response's Location, or NULL; the caller frees it */
+static char *location_iss(const char *location) {
+    const char *q = location ? strchr(location, '?') : NULL;
+    char *raw = q ? http_query_get_param(q + 1, "iss") : NULL;
+    char *iss = raw ? malloc(strlen(raw) + 1) : NULL;
+    if (iss && str_url_decode(iss, strlen(raw) + 1, raw) < 0) {
+        free(iss);
+        iss = NULL;
+    }
+    free(raw);
+    return iss;
+}
+
 /*
  * Access tokens name the server's public address as their issuer, and resource
- * servers pin it: https:// and server_host behind the proxy, with no port.
+ * servers pin it: https:// and server_host behind the proxy, with no port. The
+ * metadata names the same issuer, and since it promises iss, every authorization
+ * response carries it, an error's too: a client that sees the promise refuses a
+ * response without it (RFC 9207 Section 2.4).
  */
 static int test_issuer(void) {
     printf("\n=== The issuer ===\n");
@@ -723,6 +739,41 @@ static int test_issuer(void) {
     if (!ok) FAIL("a server named auth.example.com doesn't call itself https://auth.example.com");
 
     printf("✓ access tokens name the server's public address as their issuer\n");
+
+    /* 3. The metadata names it, with what an MCP client won't go on without */
+    r = request("GET", "/.well-known/oauth-authorization-server", NULL, NULL, NULL, NULL);
+    char *named_iss = r.status == 200 ? json_get_string(r.body, "issuer") : NULL;
+    char methods[4][32];
+    int s256 = string_array(r.body, "code_challenge_methods_supported", methods, 4) == 1 &&
+               strcmp(methods[0], "S256") == 0;
+    int promised = strstr(r.body, "\"authorization_response_iss_parameter_supported\":true") != NULL;
+    int status = r.status;
+    reply_free(&r);
+    same = named_iss && strcmp(named_iss, g_config->public_base_url) == 0;
+    free(named_iss);
+    if (!same || !s256 || !promised) {
+        FAIL("the metadata answered %d%s%s%s", status, same ? "" : ", naming another issuer",
+             s256 ? "" : ", without S256", promised ? "" : ", not promising iss");
+    }
+
+    /* 4. Each response to the redirect URI carries it: a code, and an error (no PKCE) */
+    r = authorize_with(PKCE_CHALLENGE);
+    char *code_iss = r.status == 302 ? location_iss(r.location) : NULL;
+    reply_free(&r);
+    r = authorize_with("");
+    int refused = r.status == 302 && r.location && strstr(r.location, "error=invalid_request");
+    char *error_iss = refused ? location_iss(r.location) : NULL;
+    reply_free(&r);
+    int code_same = code_iss && strcmp(code_iss, g_config->public_base_url) == 0;
+    int error_same = error_iss && strcmp(error_iss, g_config->public_base_url) == 0;
+    free(code_iss);
+    free(error_iss);
+    if (!code_same || !error_same) {
+        FAIL("a code's redirect %s the issuer, and an error's %s it",
+             code_same ? "names" : "doesn't name", error_same ? "names" : "doesn't name");
+    }
+
+    printf("✓ the metadata names the same issuer, and every authorization response carries it\n");
     return 0;
 }
 

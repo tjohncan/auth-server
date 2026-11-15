@@ -6,8 +6,8 @@ A path the server serves, asked with a method it doesn't take, answers
 `405 {"error": "Method not allowed"}` with an `Allow` header naming the methods it does
 (`HEAD` comes with `GET`). A path it doesn't serve answers `404`. `OPTIONS` is the
 exception: it's answered only on the paths a browser may call from another origin
-(`/token`, `/revoke`, `/userinfo` and `/.well-known/jwks.json`), as a CORS preflight, and is
-`404` on any other.
+(`/token`, `/revoke`, `/userinfo`, `/.well-known/jwks.json` and
+`/.well-known/oauth-authorization-server`), as a CORS preflight, and is `404` on any other.
 
 A `5xx` means the server failed, as during a database fault, and says nothing about what was
 sent: keep any tokens and credentials, and try again. A refused credential is never a `5xx`.
@@ -1405,8 +1405,13 @@ OAuth2 authorization endpoint (RFC 6749 Section 3.1). Initiates authorization co
 **Success Response** (302 Found):
 ```http
 HTTP/1.1 302 Found
-Location: https://app.example.com/callback?code=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...&state=abc123
+Location: https://app.example.com/callback?code=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...&state=abc123&iss=https%3A%2F%2Fauth.example.com
 ```
+
+Every response that goes to the redirect_uri, an error's included, ends with `iss`: the
+server's issuer (RFC 9207), as `/.well-known/oauth-authorization-server` names it, so a client
+that talks to several authorization servers can tell whose response it is. The redirects to
+`/login` don't carry it.
 
 **Error Responses**:
 
@@ -1422,7 +1427,7 @@ Location: /login?mfa_step=1&return=%2Fauthorize%3Fresponse_type%3Dcode%26client_
 
 - **302 Found** (MFA required but no methods enrolled — redirects with OAuth2 error):
 ```http
-Location: https://app.example.com/callback?error=access_denied&error_description=MFA%20required%20but%20no%20methods%20enrolled
+Location: https://app.example.com/callback?error=access_denied&error_description=MFA%20required%20but%20no%20methods%20enrolled&iss=https%3A%2F%2Fauth.example.com
 ```
 
 - **400 Bad Request** (missing response_type, client_id or redirect_uri — pre-trust, no redirect):
@@ -1437,12 +1442,12 @@ Location: https://app.example.com/callback?error=access_denied&error_description
 
 - **302 Found** (post-trust validation error — redirects with OAuth2 error):
 ```http
-Location: https://app.example.com/callback?error=invalid_request&error_description=Invalid%20authorization%20request&state=abc123
+Location: https://app.example.com/callback?error=invalid_request&error_description=Invalid%20authorization%20request&state=abc123&iss=https%3A%2F%2Fauth.example.com
 ```
 
 - **302 Found** (the server failed, after the redirect_uri was trusted — redirects with OAuth2 error, and a retry may work):
 ```http
-Location: https://app.example.com/callback?error=server_error&error_description=The%20server%20failed%3B%20try%20again&state=abc123
+Location: https://app.example.com/callback?error=server_error&error_description=The%20server%20failed%3B%20try%20again&state=abc123&iss=https%3A%2F%2Fauth.example.com
 ```
 
 - **500 Internal Server Error** (the server failed before the redirect_uri could be trusted — no redirect):
@@ -1462,6 +1467,47 @@ Location: https://app.example.com/callback?error=server_error&error_description=
 ```bash
 # Redirect user to authorization endpoint (after login)
 http://localhost:8080/authorize?response_type=code&client_id=555e5478e10b41c4a554098765432100&redirect_uri=https://app.example.com/callback&scope=read+write&state=xyz789&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256
+```
+
+---
+
+### GET /.well-known/oauth-authorization-server
+
+Authorization server metadata (RFC 8414): where this server's endpoints are and what it
+supports, for clients that find it from its issuer, as MCP clients do. It follows from
+`server_host` alone (the issuer is `public_base_url`: `https://` and the host, or
+`http://localhost:<port>` for a server named `localhost`), so it's built once and served from
+memory.
+
+**Response** (200 OK, `Cache-Control: max-age=3600, public`):
+```json
+{
+  "issuer": "https://auth.example.com",
+  "authorization_endpoint": "https://auth.example.com/authorize",
+  "token_endpoint": "https://auth.example.com/token",
+  "jwks_uri": "https://auth.example.com/.well-known/jwks.json",
+  "revocation_endpoint": "https://auth.example.com/revoke",
+  "introspection_endpoint": "https://auth.example.com/introspect",
+  "response_types_supported": ["code"],
+  "response_modes_supported": ["query"],
+  "grant_types_supported": ["authorization_code", "refresh_token"],
+  "code_challenge_methods_supported": ["S256"],
+  "token_endpoint_auth_methods_supported": ["none"],
+  "revocation_endpoint_auth_methods_supported": ["none"],
+  "authorization_response_iss_parameter_supported": true
+}
+```
+
+It lists only what a client following the standards can use. A confidential client here
+authenticates with `client_key_id` and `client_secret` in the form body, which no registered
+method name describes, so neither those clients' method nor the `client_credentials` grant is
+listed; both work as [`POST /token`](#post-token) describes. Introspection's credentials are a resource server's, as
+[`POST /introspect`](#post-introspect) describes; leaving its methods out of the document says
+exactly that, "determined by other means" (RFC 8414 Section 2).
+
+**Example**:
+```bash
+curl http://localhost:8080/.well-known/oauth-authorization-server
 ```
 
 ---

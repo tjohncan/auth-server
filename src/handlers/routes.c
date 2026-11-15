@@ -92,6 +92,8 @@ void register_routes(Router *router) {
     router_add(router, HTTP_POST, "/revoke", revoke_handler);
     router_add(router, HTTP_POST, "/introspect", introspect_handler);
     router_add(router, HTTP_GET, "/.well-known/jwks.json", jwks_handler);
+    router_add(router, HTTP_GET, "/.well-known/oauth-authorization-server",
+               authorization_server_metadata_handler);
     router_add(router, HTTP_GET, "/userinfo", userinfo_handler);
 
     /* Invitation endpoints */
