@@ -250,6 +250,10 @@ HttpResponse *admin_create_user_handler(const HttpRequest *req);
 /* POST /api/admin/org-admins - Grant org admin privileges */
 HttpResponse *admin_make_org_admin_handler(const HttpRequest *req);
 
+/* POST /api/admin/client-documents - Register an MCP agent's client document for a resource
+   server (admin listener only) */
+HttpResponse *admin_register_client_document_handler(const HttpRequest *req);
+
 /* GET /api/admin/list-all-organizations - List all organizations (localhost-only) */
 HttpResponse *admin_list_all_organizations_handler(const HttpRequest *req);
 

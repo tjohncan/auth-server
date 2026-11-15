@@ -1697,6 +1697,7 @@ static int test_localhost_only(void) {
         { "POST", "/api/admin/bootstrap" },
         { "POST", "/api/admin/organizations" },
         { "POST", "/api/admin/org-admins" },
+        { "POST", "/api/admin/client-documents" },
         { "GET", "/api/admin/list-all-organizations" },
         { "POST", "/api/admin/users" },
         { "POST", "/api/admin/users/activate" },
@@ -2544,6 +2545,189 @@ static int test_operator_addresses(void) {
  * Form passwords
  * ============================================================================ */
 
+/* ============================================================================
+ * Client documents, registered by the operator
+ * ============================================================================ */
+
+#define CLAUDE_DOC_URL "https://claude.ai/oauth/claude-code-client-metadata"
+
+/* Claude Code's document, as it publishes it, with name and redirect URIs to vary */
+static void claude_doc(char *out, size_t size, const char *name, const char *redirects) {
+    snprintf(out, size,
+             "{\"client_id\":\"" CLAUDE_DOC_URL "\",\"client_name\":\"%s\","
+             "\"client_uri\":\"https://claude.ai\",\"redirect_uris\":[%s],"
+             "\"grant_types\":[\"authorization_code\",\"refresh_token\"],"
+             "\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}",
+             name, redirects);
+}
+
+static int register_status(const char *query, const char *document, char *body, size_t size) {
+    char target[256];
+    snprintf(target, sizeof(target), "/api/admin/client-documents?%s", query);
+    Reply r = admin_port("POST", target, NULL, document);
+    int status = r.status;
+    if (body) snprintf(body, size, "%s", r.body);
+    reply_free(&r);
+    return status;
+}
+
+/*
+ * The operator registers an agent's document for a resource server, and it becomes an
+ * ordinary public client: the document's name, its redirect URIs kept apart from every
+ * other client's, and nothing at all for a document that breaks the draft's rules. The
+ * same document again changes nothing; a changed one changes what changed. A URL that
+ * could be taken for a resource server, or that would name two rows for one resource,
+ * is refused, and a database failure leaves nothing behind.
+ */
+static int test_client_documents(void) {
+    printf("\n=== Client documents ===\n");
+
+    char json[1024], rs[33], query[256], body[1024], doc[1024];
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_mcp\","
+             "\"display_name\":\"Docs MCP\",\"address\":\"https://mcp.docs.example/mcp\"}", g_org_id);
+    if (admin_create("/api/admin/resource-servers", json, "id", rs, sizeof(rs)) != 0) return 1;
+    snprintf(query, sizeof(query), "resource_server_id=%s&any_user=true", rs);
+
+    /* 1. Registered: a public client, universal, with refresh tokens, its URL as its note,
+          and its redirect URIs in the document's table, none in client_redirect_uri */
+    claude_doc(doc, sizeof(doc), "Claude Code", "\"http://localhost/callback\",\"http://127.0.0.1/callback\"");
+    int status = register_status(query, doc, body, sizeof(body));
+    char client[33] = "";
+    char *id = json_get_string(body, "client_id");
+    if (id) snprintf(client, sizeof(client), "%s", id);
+    free(id);
+    if (status != 200 || !strstr(body, "\"created\":true") || !client[0]) {
+        FAIL("registering Claude Code's document answered %d: %s", status, body);
+    }
+    char sql[512], got[256];
+    snprintf(sql, sizeof(sql),
+             "SELECT C.display_name || '|' || C.client_type || '|' || C.is_universal || '|' || "
+             "C.issue_refresh_tokens || '|' || C.note || '|' || "
+             "(SELECT COUNT(*) FROM " TBL_CLIENT_DOCUMENT_REDIRECT_URI " R JOIN " TBL_CLIENT_DOCUMENT " D "
+             "  ON D.pin = R.client_document_pin WHERE D.client_pin = C.pin) || '|' || "
+             "(SELECT COUNT(*) FROM " TBL_CLIENT_REDIRECT_URI " U WHERE U.client_pin = C.pin) "
+             "FROM " TBL_CLIENT " C WHERE " ID_HEX("C.id") " = '%s'", client);
+    query_text(sql, got, sizeof(got));
+    const char *want_true = strstr(got, "|true|") ? "true" : "1";
+    char want[256];
+    snprintf(want, sizeof(want), "Claude Code|public|%s|%s|" CLAUDE_DOC_URL "|2|0", want_true, want_true);
+    if (strcmp(got, want) != 0) FAIL("the registered client reads '%s', not '%s'", got, want);
+
+    /* 2. The same document again changes nothing */
+    status = register_status(query, doc, body, sizeof(body));
+    if (status != 200 || !strstr(body, "\"created\":false,\"changed\":false") || !strstr(body, client)) {
+        FAIL("registering the same document again answered %d: %s", status, body);
+    }
+
+    /* 3. A new name, one redirect URI gone and a reverse-domain one added: those change */
+    claude_doc(doc, sizeof(doc), "Claude Code (beta)",
+               "\"http://localhost/callback\",\"com.example.app:/callback\"");
+    status = register_status(query, doc, body, sizeof(body));
+    snprintf(sql, sizeof(sql),
+             "SELECT C.display_name || '|' || (SELECT MIN(R.redirect_uri) || ',' || MAX(R.redirect_uri) "
+             "FROM " TBL_CLIENT_DOCUMENT_REDIRECT_URI " R JOIN " TBL_CLIENT_DOCUMENT " D "
+             "ON D.pin = R.client_document_pin WHERE D.client_pin = C.pin) "
+             "FROM " TBL_CLIENT " C WHERE " ID_HEX("C.id") " = '%s'", client);
+    query_text(sql, got, sizeof(got));
+    if (status != 200 || !strstr(body, "\"created\":false,\"changed\":true") ||
+        strcmp(got, "Claude Code (beta)|com.example.app:/callback,http://localhost/callback") != 0) {
+        FAIL("re-registering a changed document answered %d (%s), leaving '%s'", status, body, got);
+    }
+
+    /* 4. Documents and parameters refused, each with nothing made */
+    char big[6000];
+    snprintf(big, sizeof(big), "{\"client_id\":\"" CLAUDE_DOC_URL "\",\"client_name\":\"%5100d\","
+             "\"redirect_uris\":[\"http://localhost/callback\"]}", 1);
+    const char *const refused[] = {
+        "not json",
+        "{\"client_id\":\"" CLAUDE_DOC_URL "\",\"client_id\":\"https://evil.example/x\","
+        "\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"http://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x?y=1\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/a/../x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://u@claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"client_secret\":\"s\","
+        "\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\"],\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"grant_types\":[\"client_credentials\"],"
+        "\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://evil.example/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"javascript:alert(1)\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"cursor://anysphere.cursor-mcp/oauth/callback\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"http://localhost/cb\",\"http://localhost/cb\"]}",
+        big,
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        status = register_status(query, refused[i], body, sizeof(body));
+        if (status != 400) FAIL("document %zu was answered %d, not 400: %s", i, status, body);
+    }
+    snprintf(query, sizeof(query), "resource_server_id=%s", rs);
+    int no_any_user = register_status(query, doc, NULL, 0);
+    int unknown_rs = register_status("resource_server_id=0123456789abcdef0123456789abcdef&any_user=true",
+                                     doc, NULL, 0);
+    if (no_any_user != 400 || unknown_rs != 404) {
+        FAIL("without any_user registration answered %d, for an unknown resource server %d",
+             no_any_user, unknown_rs);
+    }
+    snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM " TBL_CLIENT_DOCUMENT);
+    query_text(sql, got, sizeof(got));
+    if (strcmp(got, "1") != 0) FAIL("refused registrations left %s documents, not 1", got);
+
+    /* 5. A URL that is a resource server's address, and one registered for another
+          resource server at the same address, in another organization */
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_lookalike\","
+             "\"display_name\":\"Lookalike\",\"address\":\"https://claude.ai/as-a-resource\"}", g_org_id);
+    char lookalike[33];
+    if (admin_create("/api/admin/resource-servers", json, "id", lookalike, sizeof(lookalike)) != 0) return 1;
+    char other_org[33] = "", other_rs[33] = "";
+    Reply r = admin_port("POST", "/api/admin/organizations", NULL,
+                         "{\"code_name\":\"docs_other\",\"display_name\":\"Other\"}");
+    if (r.status == 200) field(&r, "organization_id", other_org, sizeof(other_org));
+    reply_free(&r);
+    if (post_status("/api/admin/org-admins", "{\"username\":\"admin\",\"org_code_name\":\"docs_other\"}") != 200) {
+        FAIL("could not make the admin an admin of a second organization");
+    }
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_mcp\","
+             "\"display_name\":\"Docs MCP\",\"address\":\"https://mcp.docs.example/mcp\"}", other_org);
+    if (admin_create("/api/admin/resource-servers", json, "id", other_rs, sizeof(other_rs)) != 0) return 1;
+    snprintf(query, sizeof(query), "resource_server_id=%s&any_user=true", lookalike);
+    char as_resource[512];
+    snprintf(as_resource, sizeof(as_resource),
+             "{\"client_id\":\"https://claude.ai/as-a-resource\",\"client_name\":\"x\","
+             "\"redirect_uris\":[\"http://localhost/cb\"]}");
+    int is_resource = register_status(query, as_resource, body, sizeof(body));
+    snprintf(query, sizeof(query), "resource_server_id=%s&any_user=true", other_rs);
+    int taken = register_status(query, doc, NULL, 0);
+    if (is_resource != 409 || taken != 409) {
+        FAIL("a URL that is a resource server's address answered %d, and one registered for "
+             "the same address in another organization %d", is_resource, taken);
+    }
+
+    /* 6. A registration the database refuses answers 500, and leaves no client behind */
+    db_handle_t *conn = db_pool_get_connection();
+    snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM " TBL_CLIENT);
+    char before[16], after[16];
+    query_text(sql, before, sizeof(before));
+    if (db_execute_direct(conn, REFUSE_INSERTS(TBL_CLIENT_DOCUMENT)) != 0) FAIL("could not make documents refuse");
+    snprintf(query, sizeof(query), "resource_server_id=%s&any_user=false", lookalike);
+    status = register_status(query, doc, NULL, 0);
+    if (db_execute_direct(conn, ALLOW_INSERTS) != 0) FAIL("could not drop the trigger");
+    query_text(sql, after, sizeof(after));
+    if (status != 500 || strcmp(before, after) != 0) {
+        FAIL("a registration the database refused answered %d, and clients went from %s to %s",
+             status, before, after);
+    }
+
+    printf("✓ the operator registers a document as a client of its own; a broken one, a "
+           "colliding URL or a failure makes nothing\n");
+    return 0;
+}
+
 /*
  * A password's length is checked where it arrives, before anything is made,
  * and a refused one answers 400 with the reason. Bootstrap and create-user
@@ -3129,6 +3313,7 @@ int main(void) {
                  test_database_failures() || test_failed_first_confirm() ||
                  test_failed_mfa_completion() ||
                  test_operator_addresses() ||
+                 test_client_documents() ||
                  test_password_length() ||
 #ifdef EMAIL_SUPPORT
                  test_email_links() ||

@@ -1,0 +1,86 @@
+#ifndef DB_QUERIES_CLIENT_DOCUMENT_H
+#define DB_QUERIES_CLIENT_DOCUMENT_H
+
+#include "db/db.h"
+#include <stddef.h>
+
+/*
+ * Client Document Query Functions
+ *
+ * A client known by the URL of its Client ID Metadata Document is an ordinary client
+ * row, one per (URL, resource server), with a client_document row holding the URL and
+ * client_document_redirect_uri rows holding the redirect URIs its document lists. The
+ * operator registers them; nothing here authorizes a tenant.
+ *
+ * Query functions answer 0 for found (or done), 1 for not found, -1 when the query
+ * failed (logged), unless a function says otherwise.
+ */
+
+/* What a registration sets on the client row */
+typedef struct {
+    const char *display_name;        /* the document's client_name */
+    const char *note;                /* the URL, so the console shows it */
+    int is_universal;
+    int require_mfa;
+    int issue_refresh_tokens;
+    int access_token_ttl_seconds;
+    int refresh_token_ttl_seconds;   /* -1: no limit (NULL) */
+    int maximum_session_seconds;     /* -1: no limit (NULL) */
+} client_document_fields_t;
+
+/*
+ * The resource server a registration names, by its UUID: its pin, its organization's
+ * pin and its address, if it and its organization are active.
+ */
+int client_document_resource_server(db_handle_t *db, const unsigned char *resource_server_id,
+                                    long long *out_resource_server_pin,
+                                    long long *out_organization_pin,
+                                    char *out_address, size_t address_size);
+
+/* Whether a URL is any resource server's address, in any organization: 1 yes, 0 no, -1 */
+int client_document_url_is_resource(db_handle_t *db, const char *url);
+
+/*
+ * Whether a URL is registered for a resource server other than resource_server_pin
+ * whose address is the same, so (URL, resource) would name two rows: 1 yes, 0 no, -1
+ */
+int client_document_address_taken(db_handle_t *db, const char *url, const char *address,
+                                  long long resource_server_pin);
+
+/* The registration of a URL for a resource server: its document's pin and its client */
+int client_document_find(db_handle_t *db, const char *url, long long resource_server_pin,
+                         long long *out_document_pin, long long *out_client_pin,
+                         unsigned char *out_client_id);
+
+/*
+ * A new document client: the public client row, its link to the resource server, and the
+ * document row. In the caller's transaction. Returns 0 or -1.
+ */
+int client_document_create(db_handle_t *db, long long organization_pin,
+                           long long resource_server_pin, const char *url,
+                           const char *code_name, const client_document_fields_t *fields,
+                           unsigned char *out_client_id, long long *out_document_pin);
+
+/*
+ * The client row's registration fields as they are: 1 if any differs from fields, 0 if
+ * all are the same, -1 if the query failed
+ */
+int client_document_fields_differ(db_handle_t *db, long long client_pin,
+                                  const client_document_fields_t *fields);
+
+/* Set the client row's registration fields. Returns 0 or -1. */
+int client_document_update_client(db_handle_t *db, long long client_pin,
+                                  const client_document_fields_t *fields);
+
+/*
+ * The document's redirect URIs, at most max. Returns 0 with them (free with
+ * json_free_string_array), or -1.
+ */
+int client_document_redirect_uris(db_handle_t *db, long long document_pin, int max,
+                                  char ***out_uris, int *out_count);
+
+/* Add or remove one of the document's redirect URIs. Returns 0 or -1. */
+int client_document_redirect_uri_add(db_handle_t *db, long long document_pin, const char *uri);
+int client_document_redirect_uri_remove(db_handle_t *db, long long document_pin, const char *uri);
+
+#endif /* DB_QUERIES_CLIENT_DOCUMENT_H */

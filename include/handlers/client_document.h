@@ -1,0 +1,74 @@
+#ifndef HANDLERS_CLIENT_DOCUMENT_H
+#define HANDLERS_CLIENT_DOCUMENT_H
+
+#include "db/db.h"
+#include <stddef.h>
+
+/*
+ * Client ID Metadata Documents, registered by the operator
+ *
+ * An MCP agent's client ID can be the HTTPS URL of a small JSON document its publisher
+ * hosts: its name and the redirect URIs it accepts codes at. auth-server never fetches
+ * one. The operator fetches it and registers it for a resource server, vouching that
+ * the URL's publisher wrote it, and auth-server makes an ordinary public client from it
+ * (one per URL and resource server).
+ */
+
+#define CLIENT_DOCUMENT_MAX_BYTES 5120          /* the draft's recommended read limit */
+#define CLIENT_DOCUMENT_URL_MAX 255
+#define CLIENT_DOCUMENT_MAX_REDIRECT_URIS 16
+
+/* A document, read and checked */
+typedef struct {
+    char *url;              /* its client_id */
+    char *client_name;
+    char **redirect_uris;
+    int redirect_count;
+    int refresh_tokens;     /* refresh_token is among its grant types */
+} client_document_t;
+
+/*
+ * Read a document and check what registration requires:
+ * - one well-formed JSON object of at most 5 KB, each name once;
+ * - client_id an https URL with a host and a path other than /, no userinfo, query,
+ *   fragment or dot segments, at most 255 bytes;
+ * - client_name, and 1 to 16 redirect URIs: https, http on loopback, or a private-use
+ *   scheme in RFC 8252's reverse-domain form, each at most 500 bytes, none twice;
+ * - no client_secret; an auth method of none, from token_endpoint_auth_methods_supported,
+ *   else token_endpoint_auth_method, else none, never RFC 7591's client_secret_basic;
+ * - authorization_code among its grant types and code among its response types, RFC
+ *   7591's defaults where they're left out.
+ *
+ * Returns: 0 (free with client_document_free), or -1 with why in err
+ */
+int client_document_read(const char *body, client_document_t *out, char *err, size_t err_size);
+void client_document_free(client_document_t *doc);
+
+/* What the operator sets, beside what the document says */
+typedef struct {
+    int any_user;                    /* is_universal */
+    int require_mfa;
+    int access_token_ttl_seconds;
+    int refresh_token_ttl_seconds;   /* -1: no limit */
+    int maximum_session_seconds;     /* -1: no limit */
+} client_document_options_t;
+
+/*
+ * Register a document for a resource server, in one transaction. The same document
+ * again changes nothing; a changed one updates the client row and its redirect URIs,
+ * writing only what changed. A deactivated client stays deactivated.
+ *
+ * Refused (2, with why in err): a URL that is this server's issuer or any resource
+ * server's address, or one already registered for another resource server at the same
+ * address, so that a URL and a resource always name one row.
+ *
+ * Returns: 0 done (out_created, out_changed say what happened); 1 the resource server
+ * isn't found or isn't active; 2 refused; -1 failed (logged)
+ */
+int client_document_register(db_handle_t *db, const client_document_t *doc,
+                             const unsigned char *resource_server_id,
+                             const client_document_options_t *options,
+                             unsigned char *out_client_id, int *out_created, int *out_changed,
+                             char *err, size_t err_size);
+
+#endif /* HANDLERS_CLIENT_DOCUMENT_H */

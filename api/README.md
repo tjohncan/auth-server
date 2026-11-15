@@ -388,6 +388,77 @@ EOF
 
 ---
 
+### POST /api/admin/client-documents
+
+**Purpose**: Register an MCP agent's client document for a resource server. An agent such as
+Claude Code identifies itself by the HTTPS URL of a small JSON document its publisher hosts
+(a Client ID Metadata Document): its name and the redirect URIs it accepts codes at.
+auth-server never fetches one. The operator fetches it and registers it here, vouching that the
+URL's publisher wrote it, which is why it's the admin listener's alone: a tenant who could would
+put another app's name over redirect URIs of their own. Each registration is an ordinary public
+client in the resource server's organization, linked to that one resource server; the same URL
+for another resource server is another client, with its own consent.
+
+**Idempotency**: Idempotent. The same document again changes nothing; a changed one updates the
+client's name and options and its redirect URIs, writing only what changed. A client that was
+deactivated stays deactivated.
+
+**Query Parameters**:
+
+| Parameter | Required | Description |
+|---|---|---|
+| `resource_server_id` | Yes | The resource server the agent may sign in to |
+| `any_user` | Yes | `true`: any user may sign in through the agent. `false`: only users linked to its client |
+| `require_mfa` | No | `true` or `false` (default) |
+| `access_token_ttl_seconds` | No | Default 3600, at most `max_access_token_ttl_seconds` |
+| `refresh_token_ttl_seconds` | No | Default -1, no limit |
+| `maximum_session_seconds` | No | Default -1, no limit |
+
+**Request Body**: the document, as fetched from its URL. It must be:
+- one well-formed JSON object of at most 5 KB, each name in it once;
+- `client_id`: an `https` URL with a host and a path other than `/`, no userinfo, query, fragment
+  or `.` and `..` segments, at most 255 bytes, and neither this server's issuer nor any resource
+  server's address;
+- `client_name`;
+- `redirect_uris`: 1 to 16, each `https`, `http` on `127.0.0.1`, `[::1]` or `localhost` (any
+  port matches, as for any client), or a private-use scheme in RFC 8252's reverse-domain form,
+  such as `com.example.app:/callback`; at most 500 bytes, no fragment, none twice;
+- no `client_secret`, and an auth method of `none`: from `token_endpoint_auth_methods_supported`
+  if it's there, else `token_endpoint_auth_method`, else `none`;
+- `authorization_code` among its `grant_types` and `code` among its `response_types`, where
+  they're there. `refresh_token` among its grant types gives the client refresh tokens.
+
+**Response** (200 OK):
+```json
+{
+  "client_id": "8c2f0e1d4b5a49c7a1e2f3d4c5b6a798",
+  "url": "https://claude.ai/oauth/claude-code-client-metadata",
+  "created": true,
+  "changed": true
+}
+```
+
+`client_id` is the client's own ID, which tokens carry; the agent signs in with the URL.
+
+**Error Responses**:
+
+- **400 Bad Request** (a document or parameter refused, saying why)
+- **403 Forbidden** (not on the admin listener, or not from this host)
+- **404 Not Found** (the resource server isn't there, or isn't active)
+- **409 Conflict** (the URL is a resource server's address, or is registered for another
+  resource server at the same address, where a URL and a resource would name two clients)
+- **500 Internal Server Error** (the server failed; nothing is left made)
+
+**Example**:
+```bash
+curl -s https://claude.ai/oauth/claude-code-client-metadata |
+  ./auth-server --admin POST '/api/admin/client-documents?resource_server_id=<id>&any_user=true' -
+```
+
+A document that changes is registered again the same way, and a scheduled job can do it.
+
+---
+
 ### POST /api/admin/users/activate
 
 Activate a user account. Idempotent — activating an already-active user succeeds silently without touching the row.
