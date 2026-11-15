@@ -3064,6 +3064,10 @@ int main(void) {
     config->machine_secret_hash_min_iterations = 1;
     config->machine_secret_hash_max_iterations = 1;
     g_config = config;
+    if (oauth_metadata_init() != 0) {
+        printf("✗ the authorization server metadata wasn't built\n");
+        return 1;
+    }
 
     /* The pages and mails the handlers render, loaded as main.c loads them */
     template_init("./templates");

@@ -20,7 +20,6 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <pthread.h>
 #include <openssl/crypto.h>
 #include <openssl/pem.h>
 #include <openssl/bn.h>
@@ -545,20 +544,20 @@ HttpResponse *token_handler(const HttpRequest *req) {
 /*
  * The issuer as an authorization response's iss parameter carries it (RFC 9207),
  * and the metadata document that names it (RFC 8414). Both follow from
- * public_base_url alone, so they're built once, on first use, and every worker
- * shares them.
+ * public_base_url alone, so oauth_metadata_init builds them once, at start, and
+ * every worker shares them.
  */
-static pthread_once_t g_issuer_once = PTHREAD_ONCE_INIT;
 static char g_issuer_param[3 * PUBLIC_BASE_URL_MAX + 1];
 static JsonBuf *g_metadata;
 
-static void build_issuer_strings(void) {
+int oauth_metadata_init(void) {
     const char *base = g_config->public_base_url;
 
     /* 3 bytes for each of public_base_url's, so the encoding can't run out of room */
     if (str_url_encode(g_issuer_param, sizeof(g_issuer_param), base) < 0) {
         log_error("The issuer did not fit its URL-encoding buffer");
         g_issuer_param[0] = '\0';
+        return -1;
     }
 
     /* Only what a standards-following client can use. The confidential clients'
@@ -577,7 +576,7 @@ static void build_issuer_strings(void) {
     JsonBuf *jb = jsonbuf_new(2048);
     if (!jb) {
         log_error("Failed to allocate the authorization server metadata");
-        return;
+        return -1;
     }
     jsonbuf_appendf(jb, "{\"issuer\":\"");
     jsonbuf_append_escaped(jb, base);
@@ -598,14 +597,15 @@ static void build_issuer_strings(void) {
     if (jb->error) {
         jsonbuf_free(jb);
         log_error("Failed to build the authorization server metadata");
-        return;
+        return -1;
     }
+    jsonbuf_free(g_metadata);
     g_metadata = jb;
+    return 0;
 }
 
-/* The issuer, URL-encoded for an iss parameter; NULL if it couldn't be built (logged) */
+/* The issuer, URL-encoded for an iss parameter; NULL before oauth_metadata_init */
 static const char *issuer_param(void) {
-    pthread_once(&g_issuer_once, build_issuer_strings);
     return g_issuer_param[0] ? g_issuer_param : NULL;
 }
 
@@ -1308,7 +1308,7 @@ HttpResponse *jwks_handler(const HttpRequest *req) {
  * GET /.well-known/oauth-authorization-server
  *
  * What a client needs to find this server's endpoints and see what it supports,
- * built once from public_base_url (see build_issuer_strings). MCP clients find it
+ * built once from public_base_url, at start (oauth_metadata_init). MCP clients find it
  * from the issuer and refuse to go on without code_challenge_methods_supported.
  *
  * Response:
@@ -1319,9 +1319,9 @@ HttpResponse *jwks_handler(const HttpRequest *req) {
 HttpResponse *authorization_server_metadata_handler(const HttpRequest *req) {
     (void)req;
 
-    pthread_once(&g_issuer_once, build_issuer_strings);
     if (!g_metadata) {
-        return response_json_error(500, "Internal server error");  /* logged */
+        log_error("The authorization server metadata wasn't built at start");
+        return response_json_error(500, "Internal server error");
     }
 
     HttpResponse *resp = http_response_new(200);

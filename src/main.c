@@ -1130,6 +1130,13 @@ int main(int argc, char **argv) {
     /* Set global context for HTTP handlers */
     g_config = config;
 
+    if (oauth_metadata_init() != 0) {
+        db_pool_shutdown();
+        encrypt_cleanup();
+        config_free(config);
+        return 1;
+    }
+
     /* Create router and register routes */
     log_info("Initializing router...");
     Router *router = router_create();

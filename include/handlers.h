@@ -409,6 +409,12 @@ HttpResponse *jwks_handler(const HttpRequest *req);
 /* GET /.well-known/oauth-authorization-server - Authorization server metadata (RFC 8414) */
 HttpResponse *authorization_server_metadata_handler(const HttpRequest *req);
 
+/* The metadata document and the issuer's iss parameter, built from g_config once, at
+ * start, before any request: both follow from configuration alone, so a failure here
+ * refuses the start rather than answering every /authorize with 500.
+ * Returns 0, or -1 (logged) */
+int oauth_metadata_init(void);
+
 /* POST /revoke - OAuth2 token revocation endpoint (RFC 7009) */
 HttpResponse *revoke_handler(const HttpRequest *req);
 
