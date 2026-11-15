@@ -152,7 +152,7 @@ int admin_create_organization(db_handle_t *db,
         return -1;
     } else if (exists == 1) {
         log_info("Organization already exists: code_name='%s'", code_name);
-        return -1;
+        return 1;
     }
 
     /* Create organization */
@@ -861,7 +861,7 @@ int admin_create_user(db_handle_t *db,
         return -1;
     } else if (username_taken == 1) {
         log_info("Username already exists");
-        return -1;
+        return 1;
     }
 
     /* Check if email already exists */
@@ -871,7 +871,7 @@ int admin_create_user(db_handle_t *db,
             return -1;
         } else if (exists == 1) {
             log_info("Email already exists");
-            return -1;
+            return 1;
         }
     }
 
@@ -898,7 +898,7 @@ int admin_make_org_admin(db_handle_t *db,
         return -1;
     } else if (user_ex == 0) {
         log_info("User does not exist");
-        return -1;
+        return 1;
     }
 
     /* Validate organization exists */
@@ -907,7 +907,7 @@ int admin_make_org_admin(db_handle_t *db,
         return -1;
     } else if (org_ex == 0) {
         log_info("Organization does not exist: code_name='%s'", org_code_name);
-        return -1;
+        return 2;
     }
 
     /* Make user org admin (idempotent) */

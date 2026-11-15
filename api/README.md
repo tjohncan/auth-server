@@ -255,8 +255,9 @@ Create a new organization (tenant).
 - **403 Forbidden** (not on the admin listener, or not from this host)
 - **409 Conflict** (code_name exists):
 ```json
-{"error": "Organization already exists or creation failed"}
+{"error": "Organization already exists"}
 ```
+- **500 Internal Server Error** (the server failed, which says nothing about the code_name)
 
 **Example**:
 ```bash
@@ -316,8 +317,9 @@ it from their account (in a build with email support).
 - **403 Forbidden** (not on the admin listener, or not from this host)
 - **409 Conflict** (username or email exists):
 ```json
-{"error": "User already exists or creation failed"}
+{"error": "User already exists"}
 ```
+- **500 Internal Server Error** (the server failed, which says nothing about the username or email)
 
 **Example**:
 ```bash
@@ -368,6 +370,10 @@ Grant organization admin privileges to a user.
 ```json
 {"error": "User not found"}
 ```
+```json
+{"error": "Organization not found"}
+```
+- **500 Internal Server Error** (the server failed, which says nothing about either)
 
 **Example**:
 ```bash

@@ -74,7 +74,7 @@ typedef org_data_t admin_organization_t;
  *   note          - Optional description (can be NULL)
  *   out_id        - Output: Organization UUID (16 bytes), or NULL if not needed
  *
- * Returns: 0 on success, -1 on error
+ * Returns: 0 on success, 1 if the code name is taken, -1 on error
  */
 int admin_create_organization(db_handle_t *db,
                               const char *code_name,
@@ -442,7 +442,7 @@ int admin_revoke_client_key(db_handle_t *db,
  *   password     - Plaintext password (will be hashed)
  *   out_user_id  - Output: 16-byte UUID of created user
  *
- * Returns: 0 on success, -1 on error
+ * Returns: 0 on success, 1 if the username or email is taken, -1 on error
  */
 int admin_create_user(db_handle_t *db,
                      const char *username,
@@ -461,7 +461,8 @@ int admin_create_user(db_handle_t *db,
  *   user_id       - User UUID (16 bytes)
  *   org_code_name - Organization code name
  *
- * Returns: 0 on success, -1 on error
+ * Returns: 0 on success, 1 if the user isn't found, 2 if the organization isn't,
+ * -1 on error
  */
 int admin_make_org_admin(db_handle_t *db,
                         const unsigned char *user_id,

@@ -2118,6 +2118,50 @@ static int test_database_failures(void) {
     }
     printf("✓ a good org key whose organization can't be looked up answers 500, not 403\n");
 
+    /* The operator's creates and grants: a name the database couldn't store isn't taken,
+       and a user it couldn't look up or a grant it couldn't make isn't missing */
+    const char *new_user = "{\"username\":\"unstored\",\"password\":\"correct horse battery\"}";
+    const char *new_org = "{\"code_name\":\"unstored\",\"display_name\":\"Unstored\"}";
+    const char *grant = "{\"username\":\"unstored\",\"org_code_name\":\"unstored\"}";
+    if (db_execute_direct(conn, REFUSE_INSERTS(TBL_USER_ACCOUNT)) != 0) FAIL("could not make users refuse");
+    int user_status = post_status("/api/admin/users", new_user);
+    if (db_execute_direct(conn, ALLOW_INSERTS) != 0) FAIL("could not drop the trigger");
+    if (db_execute_direct(conn, REFUSE_INSERTS(TBL_ORGANIZATION)) != 0) {
+        FAIL("could not make organizations refuse");
+    }
+    int org_status = post_status("/api/admin/organizations", new_org);
+    if (db_execute_direct(conn, ALLOW_INSERTS) != 0) FAIL("could not drop the trigger");
+    if (post_status("/api/admin/users", new_user) != 200 ||
+        post_status("/api/admin/organizations", new_org) != 200) {
+        FAIL("once the database worked, the user and organization weren't created");
+    }
+    if (db_execute_direct(conn, HIDE_TABLE(SECURITY_, "user_account")) != 0) FAIL("could not hide the users");
+    int lookup_status = post_status("/api/admin/org-admins", grant);
+    if (db_execute_direct(conn, SHOW_TABLE(SECURITY_, "user_account")) != 0) FAIL("could not show the users");
+    if (db_execute_direct(conn, REFUSE_INSERTS(TBL_ORGANIZATION_ADMIN)) != 0) {
+        FAIL("could not make grants refuse");
+    }
+    int grant_status = post_status("/api/admin/org-admins", grant);
+    if (db_execute_direct(conn, ALLOW_INSERTS) != 0) FAIL("could not drop the trigger");
+    if (user_status != 500 || org_status != 500 || lookup_status != 500 || grant_status != 500) {
+        FAIL("with the database failing, creating a user answered %d, an organization %d, and a "
+             "grant %d when its user lookup failed, %d when it couldn't be stored",
+             user_status, org_status, lookup_status, grant_status);
+    }
+    int user_taken = post_status("/api/admin/users", new_user);
+    int org_taken = post_status("/api/admin/organizations", new_org);
+    int granted = post_status("/api/admin/org-admins", grant);
+    int no_user = post_status("/api/admin/org-admins",
+                              "{\"username\":\"nosuch\",\"org_code_name\":\"unstored\"}");
+    int no_org = post_status("/api/admin/org-admins",
+                             "{\"username\":\"unstored\",\"org_code_name\":\"nosuch\"}");
+    if (user_taken != 409 || org_taken != 409 || granted != 200 || no_user != 404 || no_org != 404) {
+        FAIL("once the database worked, a taken username answered %d, a taken code name %d, the "
+             "grant %d, and for an unknown user %d, an unknown organization %d",
+             user_taken, org_taken, granted, no_user, no_org);
+    }
+    printf("✓ the operator's creates and grants answer 500 for a database failure, not 409 or 404\n");
+
     /* 6. /authorize: before the redirect URI is trusted a failure can't be sent to it;
           after, it goes there as server_error, not invalid_request or the sign-in page */
     if (db_execute_direct(conn, HIDE_TABLE(SECURITY_, "client")) != 0) FAIL("could not hide the clients");

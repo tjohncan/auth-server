@@ -288,8 +288,10 @@ HttpResponse *admin_create_organization_handler(const HttpRequest *req) {
         jsonbuf_append_escaped(jb, display_name);
         jsonbuf_appendf(jb, "\"}");
         resp = jsonbuf_to_response(jb, 200);
+    } else if (result == 1) {
+        resp = response_json_error(409, "Organization already exists");
     } else {
-        resp = response_json_error(409, "Organization already exists or creation failed");
+        resp = response_json_error(500, "Internal server error");  /* logged */
     }
 
 cleanup:
@@ -376,8 +378,10 @@ HttpResponse *admin_create_user_handler(const HttpRequest *req) {
 
         jsonbuf_appendf(jb, "}");
         resp = jsonbuf_to_response(jb, 200);
+    } else if (result == 1) {
+        resp = response_json_error(409, "User already exists");
     } else {
-        resp = response_json_error(409, "User already exists or creation failed");
+        resp = response_json_error(500, "Internal server error");  /* logged */
     }
 
 cleanup:
@@ -442,8 +446,10 @@ HttpResponse *admin_make_org_admin_handler(const HttpRequest *req) {
 
     /* Look up user by username to get user_id */
     unsigned char user_id[16];
-    if (user_lookup_id_by_username(db, username, user_id) != 0) {
-        resp = response_json_error(404, "User not found");
+    int found = user_lookup_id_by_username(db, username, user_id);
+    if (found != 0) {
+        resp = found > 0 ? response_json_error(404, "User not found")
+                         : response_json_error(500, "Internal server error");  /* logged */
         goto cleanup;
     }
 
@@ -462,8 +468,12 @@ HttpResponse *admin_make_org_admin_handler(const HttpRequest *req) {
         jsonbuf_append_escaped(jb, org_code_name);
         jsonbuf_appendf(jb, "'\"}");
         resp = jsonbuf_to_response(jb, 200);
+    } else if (result == 1) {
+        resp = response_json_error(404, "User not found");
+    } else if (result == 2) {
+        resp = response_json_error(404, "Organization not found");
     } else {
-        resp = response_json_error(404, "Organization not found or operation failed");
+        resp = response_json_error(500, "Internal server error");  /* logged */
     }
 
 cleanup:
