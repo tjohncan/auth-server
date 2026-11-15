@@ -426,6 +426,56 @@ int validate_redirect_uri(const char *uri, char *error_msg, size_t error_len) {
     return 0;
 }
 
+/*
+ * A loopback redirect URI's parts around its port: the scheme and host, and what
+ * follows the port. Strict on purpose: exactly http://, then one of the three hosts,
+ * then optionally ':' and 1 to 5 digits, then '/', '?' or the end. No case folding,
+ * and no other spelling of an address, so nothing that only resembles one (a longer
+ * host, userinfo, an encoded dot) is loopback here: it gets the exact match only.
+ *
+ * Returns: 1 with host_end (the length of scheme and host) and rest (what follows
+ * the port) set, or 0 if uri isn't loopback-shaped
+ */
+static int loopback_parts(const char *uri, size_t *host_end, const char **rest) {
+    static const char *const hosts[] = { "127.0.0.1", "[::1]", "localhost" };
+    if (strncmp(uri, "http://", 7) != 0) return 0;
+    const char *host = uri + 7;
+    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); i++) {
+        size_t n = strlen(hosts[i]);
+        if (strncmp(host, hosts[i], n) != 0) continue;
+        const char *p = host + n;
+        if (*p == ':') {
+            size_t digits = strspn(p + 1, "0123456789");
+            if (digits == 0 || digits > 5) return 0;
+            p += 1 + digits;
+        }
+        if (*p != '\0' && *p != '/' && *p != '?') return 0;
+        *host_end = (size_t)(host + n - uri);
+        *rest = p;
+        return 1;
+    }
+    return 0;
+}
+
+int redirect_uri_is_loopback(const char *uri) {
+    size_t host_end;
+    const char *rest;
+    return uri && loopback_parts(uri, &host_end, &rest);
+}
+
+int redirect_uri_loopback_match(const char *presented, const char *registered) {
+    size_t presented_end, registered_end;
+    const char *presented_rest, *registered_rest;
+    if (!presented || !registered ||
+        !loopback_parts(presented, &presented_end, &presented_rest) ||
+        !loopback_parts(registered, &registered_end, &registered_rest)) {
+        return 0;
+    }
+    return presented_end == registered_end &&
+           memcmp(presented, registered, presented_end) == 0 &&
+           strcmp(presented_rest, registered_rest) == 0;
+}
+
 /* ============================================================================
  * Patterns, for values created or set
  * ========================================================================== */

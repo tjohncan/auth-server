@@ -47,7 +47,8 @@ int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
 /*
  * Validate redirect URI is registered for client
  *
- * Performs exact string match validation.
+ * Performs exact string match validation: whether the client has this exact URI,
+ * as registration asks. /authorize asks oauth_redirect_uri_allowed instead.
  * OAuth2 security requirement: no wildcard matching allowed.
  *
  * Parameters:
@@ -59,6 +60,17 @@ int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
  */
 int oauth_redirect_uri_validate(db_handle_t *db, long long client_pin,
                                  const char *redirect_uri);
+
+/*
+ * Whether /authorize may send a code to this redirect URI: the exact match first,
+ * then, for a loopback redirect URI (redirect_uri_is_loopback) only, one of the
+ * client's registered with any port, or none (RFC 8252 Section 7.3). Nothing else
+ * about it may differ.
+ *
+ * Returns: 1 if allowed, 0 if not, -1 on error
+ */
+int oauth_redirect_uri_allowed(db_handle_t *db, long long client_pin,
+                               const char *redirect_uri);
 
 /*
  * Check if a user account is linked to a client (client_user membership)

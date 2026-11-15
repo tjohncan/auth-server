@@ -660,6 +660,56 @@ void test_log_one_line(void) {
            "a tab as it is\n");
 }
 
+/*
+ * A loopback redirect URI matches one registered with any port, or none, and
+ * nothing else may differ. Nothing that only resembles a loopback address gets the
+ * port leniency: a host with more after it, userinfo, another spelling of 127.0.0.1,
+ * an encoded dot, a capital letter.
+ */
+void test_loopback_redirects(void) {
+    printf("\n=== Test: Loopback redirect URIs ===\n");
+
+    assert(redirect_uri_loopback_match("http://127.0.0.1:54321/callback", "http://127.0.0.1/callback"));
+    assert(redirect_uri_loopback_match("http://127.0.0.1/callback", "http://127.0.0.1:33418/callback"));
+    assert(redirect_uri_loopback_match("http://127.0.0.1:40000/", "http://127.0.0.1:33418/"));
+    assert(redirect_uri_loopback_match("http://[::1]:8080/cb?x=1", "http://[::1]/cb?x=1"));
+    assert(redirect_uri_loopback_match("http://localhost:5000/callback", "http://localhost/callback"));
+    assert(redirect_uri_loopback_match("http://localhost:5000", "http://localhost"));
+
+    /* The host, path and query stay exact, and https isn't loopback */
+    assert(!redirect_uri_loopback_match("http://localhost:5000/callback", "http://127.0.0.1/callback"));
+    assert(!redirect_uri_loopback_match("http://127.0.0.1:5000/callback/", "http://127.0.0.1/callback"));
+    assert(!redirect_uri_loopback_match("http://127.0.0.1:5000/Callback", "http://127.0.0.1/callback"));
+    assert(!redirect_uri_loopback_match("http://127.0.0.1:5000/cb?x=2", "http://127.0.0.1/cb?x=1"));
+    assert(!redirect_uri_loopback_match("https://127.0.0.1:5000/cb", "https://127.0.0.1/cb"));
+    assert(!redirect_uri_loopback_match("http://127.0.0.1:5000/cb", "https://app.example/cb"));
+
+    static const char *const lookalikes[] = {
+        "http://127.0.0.1.evil.example/callback",
+        "http://127.0.0.1@evil.example/callback",
+        "http://127.0.0.1:5000@evil.example/callback",
+        "http://127.0.0.1\\@evil.example/callback",
+        "http://user@127.0.0.1/callback",
+        "http://localhost.evil.example/callback",
+        "http://localhost./callback",
+        "http://::1:5000/callback",
+        "http://0x7f.1/callback",
+        "http://127.1/callback",
+        "http://2130706433/callback",
+        "http://127%2E0%2E0%2E1/callback",
+        "http://LOCALHOST:5000/callback",
+        "HTTP://127.0.0.1:5000/callback",
+        "http://127.0.0.1:/callback",
+        "http://127.0.0.1:123456/callback",
+        "http://127.0.0.1#/callback",
+    };
+    for (size_t i = 0; i < sizeof(lookalikes) / sizeof(lookalikes[0]); i++) {
+        assert(!redirect_uri_is_loopback(lookalikes[i]));
+        assert(!redirect_uri_loopback_match(lookalikes[i], "http://127.0.0.1/callback"));
+    }
+    printf("✓ any port on a loopback redirect URI, nothing else, and no lookalike counts\n");
+}
+
 int main(void) {
     log_init(LOG_INFO);
     log_info("TESTING - String Utilities");
@@ -677,6 +727,7 @@ int main(void) {
     test_json_unescape();
     test_json_utf8_valid();
     test_validation_patterns();
+    test_loopback_redirects();
     test_log_one_line();
 
     printf("\n=== All tests complete ===\n");

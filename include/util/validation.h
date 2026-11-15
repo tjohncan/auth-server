@@ -169,6 +169,25 @@ int validate_url_field(const char *url, const char *field_name,
 int validate_redirect_uri(const char *uri, char *error_msg, size_t error_len);
 
 /*
+ * redirect_uri_is_loopback - Whether a redirect URI is one a native client listens
+ * at on this machine: http://, then 127.0.0.1, [::1] or localhost, then an optional
+ * port, then '/', '?' or the end, all spelled exactly so (no case folding)
+ *
+ * Returns: 1 if it is, 0 if not
+ */
+int redirect_uri_is_loopback(const char *uri);
+
+/*
+ * redirect_uri_loopback_match - Whether a presented loopback redirect URI matches a
+ * registered one, ignoring the port on both sides (RFC 8252 Section 7.3: a native
+ * client picks its port when it runs). The scheme, host, path and query must be
+ * identical byte for byte.
+ *
+ * Returns: 1 if both are loopback-shaped and match, 0 otherwise
+ */
+int redirect_uri_loopback_match(const char *presented, const char *registered);
+
+/*
  * validate_scope - Validate OAuth2 scope string (RFC 6749 Section 3.3)
  *
  * Rules:

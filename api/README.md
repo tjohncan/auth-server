@@ -849,8 +849,11 @@ Body: `client_id`, `redirect_uri`, `note` (required except note)
 
 The URI must use http or https, in either case (RFC 3986 §3.1), and must not contain a fragment
 (`#`), where the code would land and never reach the client's server (RFC 6749 §3.1.2); either
-answers `400`. `/authorize` compares a URI exactly, so a client sends it as registered. URIs
-registered before the fragment rule aren't rechecked. Plain http is allowed to any host: it
+answers `400`. `/authorize` compares a URI exactly, so a client sends it as registered, with
+one exception: a loopback URI, `http://` and `127.0.0.1`, `[::1]` or `localhost` spelled just so,
+matches on any port, since a native app picks its port when it runs (RFC 8252 §7.3). Register
+it with no port, or any one, and everything but the port must still match. URIs registered
+before the fragment rule aren't rechecked. Plain http is allowed to any host: it
 exposes the code and state on the wire to that client's own users only, PKCE keeps a code seen
 there from being redeemed, and it's the client deployer's call. (OAuth 2.1 and RFC 9700 §2.6
 would allow it only to localhost.)
@@ -1399,7 +1402,8 @@ OAuth2 authorization endpoint (RFC 6749 Section 3.1). Initiates authorization co
 **Prerequisites**:
 - User must be authenticated (valid session cookie)
 - Client must be registered and active
-- redirect_uri must be registered for the client
+- redirect_uri must be registered for the client: exactly, except that a loopback redirect URI
+  matches one registered with any port, or none (see [Client Redirect URIs](#client-redirect-uris))
 - MFA completed if required by client OR if user opts to always require MFA (and has a confirmed MFA method)
 
 **Success Response** (302 Found):

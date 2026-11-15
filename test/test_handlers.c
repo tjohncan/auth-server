@@ -680,6 +680,69 @@ static int test_redirect_uris(void) {
     }
     printf("✓ adding a redirect URI the client has answers 200, and changes nothing\n");
 
+    /* A loopback redirect URI matches on any port, since a native client picks its port
+       when it runs, and the code exchanges with the port it went to. Nothing else about
+       the URI may differ, and no other URI gets the leniency. http://localhost:3000/callback
+       is registered above.
+
+       Registering stays exact: the same URI without its port is another URI, stored, and
+       not taken for the one with it */
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"redirect_uri\":\"http://localhost/callback\"}",
+             g_ui_client);
+    r = post_json("/api/admin/client-redirect-uris", g_admin_cookie, json);
+    status = r.status;
+    said = strstr(r.body, "already registered") != NULL;
+    reply_free(&r);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int stored = r.status == 200 && strstr(r.body, "\"http://localhost/callback\"") != NULL;
+    reply_free(&r);
+    if (status != 200 || said || !stored) {
+        FAIL("registering http://localhost/callback beside its :3000 answered %d%s", status,
+             said ? ", taking it for the one already registered" : stored ? "" : ", storing nothing");
+    }
+
+    static const struct { const char *presented; int status; } loopback[] = {
+        { "http%3A%2F%2Flocalhost%3A54321%2Fcallback", 302 },
+        { "http%3A%2F%2Flocalhost%2Fcallback", 302 },
+        { "http%3A%2F%2Flocalhost%3A54321%2Fcallback%2F", 400 },
+        { "http%3A%2F%2F127.0.0.1%3A54321%2Fcallback", 400 },
+        { "http%3A%2F%2Flocalhost.evil.example%3A3000%2Fcallback", 400 },
+        { "https%3A%2F%2Fapp.example.com%3A8443%2Fcallback", 400 },
+    };
+    char code[2048] = "";
+    for (size_t i = 0; i < sizeof(loopback) / sizeof(loopback[0]); i++) {
+        char authorize_target[512];
+        snprintf(authorize_target, sizeof(authorize_target),
+                 "/authorize?response_type=code&client_id=%s&redirect_uri=%s&state=st8"
+                 "&code_challenge=%s&code_challenge_method=S256",
+                 g_ui_client, loopback[i].presented, PKCE_CHALLENGE);
+        r = request("GET", authorize_target, g_admin_cookie, NULL, NULL, NULL);
+        status = r.status;
+        char presented[256];
+        str_url_decode(presented, sizeof(presented), loopback[i].presented);
+        int to_it = r.location && strncmp(r.location, presented, strlen(presented)) == 0 &&
+                    r.location[strlen(presented)] == '?';
+        if (i == 0 && to_it) {
+            char *c = http_query_get_param(strchr(r.location, '?') + 1, "code");
+            if (c) snprintf(code, sizeof(code), "%s", c);
+            free(c);
+        }
+        reply_free(&r);
+        if (status != loopback[i].status || (status == 302 && !to_it)) {
+            FAIL("/authorize with %s answered %d, not %d%s", presented, status,
+                 loopback[i].status, status == 302 && !to_it ? ", or redirected elsewhere" : "");
+        }
+    }
+    char form[4096];
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=%s", code, loopback[0].presented, g_ui_client,
+             PKCE_VERIFIER);
+    r = post_form("/token", form);
+    status = r.status;
+    reply_free(&r);
+    if (status != 200) FAIL("the code sent to a loopback port exchanged with %d", status);
+    printf("✓ a loopback redirect URI matches on any port, and nothing else gets the leniency\n");
+
     return 0;
 }
 

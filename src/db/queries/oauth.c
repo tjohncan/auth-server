@@ -7,6 +7,7 @@
 #include "util/log.h"
 #include "util/data.h"
 #include "util/str.h"
+#include "util/validation.h"
 #include <openssl/crypto.h>
 #include <string.h>
 #include <stdio.h>
@@ -109,6 +110,39 @@ int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
     }
 }
 
+/* Whether a loopback redirect URI matches one of the client's on any port
+   (redirect_uri_loopback_match): 1 yes, 0 no, -1 if the query failed */
+static int loopback_redirect_registered(db_handle_t *db, long long client_pin,
+                                        const char *redirect_uri) {
+    const char *sql =
+        "SELECT redirect_uri FROM " TBL_CLIENT_REDIRECT_URI " "
+        "WHERE client_pin = " P"1";
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the loopback redirect URI lookup");
+        return -1;
+    }
+
+    db_bind_int64(stmt, 1, client_pin);
+
+    int rc;
+    while ((rc = db_step(stmt)) == DB_ROW) {
+        const char *registered = (const char *)db_column_text(stmt, 0);
+        if (registered && redirect_uri_loopback_match(redirect_uri, registered)) {
+            db_finalize(stmt);
+            return 1;
+        }
+    }
+    db_finalize(stmt);
+
+    if (rc != DB_DONE) {
+        log_error("Error reading a client's redirect URIs");
+        return -1;
+    }
+    return 0;
+}
+
 int oauth_redirect_uri_validate(db_handle_t *db, long long client_pin,
                                  const char *redirect_uri) {
     if (!db || !redirect_uri) {
@@ -141,6 +175,21 @@ int oauth_redirect_uri_validate(db_handle_t *db, long long client_pin,
         log_error("Error validating redirect URI");
         return -1;
     }
+}
+
+int oauth_redirect_uri_allowed(db_handle_t *db, long long client_pin,
+                               const char *redirect_uri) {
+    int registered = oauth_redirect_uri_validate(db, client_pin, redirect_uri);
+    if (registered != 0) return registered;
+
+    /* RFC 8252 Section 7.3: a native client listens on a port the system picks when
+       it runs, so a loopback redirect URI matches one registered with any port, or
+       none. Only a request the exact match refused gets this far, so the second query
+       costs nothing that succeeds without it. */
+    if (!redirect_uri_is_loopback(redirect_uri)) {
+        return 0;
+    }
+    return loopback_redirect_registered(db, client_pin, redirect_uri);
 }
 
 int oauth_client_user_check(db_handle_t *db, long long client_pin,

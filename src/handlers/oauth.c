@@ -185,8 +185,9 @@ int oauth_authorize(db_handle_t *db,
         return -4;  /* Pre-trust: do NOT redirect to unverified URI */
     }
 
-    /* Step 2: Validate redirect_uri is registered for client (an empty one never is) */
-    int uri_valid = redirect_uri ? oauth_redirect_uri_validate(db, client.pin, redirect_uri) : 0;
+    /* Step 2: Validate redirect_uri is registered for client (an empty one never is),
+       a loopback one on any port */
+    int uri_valid = redirect_uri ? oauth_redirect_uri_allowed(db, client.pin, redirect_uri) : 0;
     if (uri_valid < 0) return -6;  /* logged */
     if (uri_valid != 1) {
         log_info("Redirect URI not registered for client");
