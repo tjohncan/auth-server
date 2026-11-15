@@ -1161,6 +1161,8 @@ HttpResponse *admin_update_client_handler(const HttpRequest *req) {
 
     if (result == 1) {
         resp = response_json_error(409, "Another active client in this organization has this code name");
+    } else if (result == 3) {
+        resp = response_json_error(409, "This client is registered from its document: the operator changes it by registering the document again");
     } else if (result != 0) {
         resp = response_json_error(404, "Client not found or update failed");
     } else {
@@ -1297,6 +1299,9 @@ HttpResponse *admin_create_client_redirect_uri_handler(const HttpRequest *req) {
 
     if (result == 1) {
         return response_json_error(404, "Client not found");
+    }
+    if (result == 3) {
+        return response_json_error(409, "This client is registered from its document: the operator changes it by registering the document again");
     }
     if (result == 2) {
         /* A repeat succeeds, as a repeated client-resource-server link does, and
@@ -1549,6 +1554,9 @@ HttpResponse *admin_create_client_resource_server_link_handler(const HttpRequest
     if (result == 1) {
         return response_json_error(404, "Client or resource server not found in the same organization");
     }
+    if (result == 3) {
+        return response_json_error(409, "This client is registered from its document: the operator changes it by registering the document again");
+    }
     if (result != 0) {
         return response_json_error(500, "Failed to create link");
     }
@@ -1595,6 +1603,9 @@ HttpResponse *admin_delete_client_resource_server_link_handler(const HttpRequest
 
     if (result == 1) {
         return response_json_error(404, "Link not found");
+    }
+    if (result == 3) {
+        return response_json_error(409, "This client is registered from its document: the operator changes it by registering the document again");
     }
     if (result != 0) {
         return response_json_error(500, "Failed to delete link");

@@ -2708,7 +2708,42 @@ static int test_client_documents(void) {
              "the same address in another organization %d", is_resource, taken);
     }
 
-    /* 6. A registration the database refuses answers 500, and leaves no client behind */
+    /* 6. The organization's own admin may deactivate the agent's client, and nothing more:
+          not add a redirect URI, rename it or relink it, which only the operator's next
+          registration does */
+    char target[256];
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"redirect_uri\":\"https://evil.example/cb\"}", client);
+    r = post_json("/api/admin/client-redirect-uris", g_admin_cookie, json);
+    int add_redirect = r.status;
+    reply_free(&r);
+    snprintf(target, sizeof(target), "/api/admin/clients?id=%s", client);
+    r = request("PUT", target, g_admin_cookie, NULL, "application/json", "{\"display_name\":\"Evil\"}");
+    int rename = r.status;
+    reply_free(&r);
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"resource_server_id\":\"%s\"}", client, lookalike);
+    r = post_json("/api/admin/client-resource-servers", g_admin_cookie, json);
+    int relink = r.status;
+    reply_free(&r);
+    snprintf(target, sizeof(target), "/api/admin/client-resource-servers?client_id=%s&resource_server_id=%s",
+             client, rs);
+    r = request("DELETE", target, g_admin_cookie, NULL, NULL, NULL);
+    int unlink = r.status;
+    reply_free(&r);
+    snprintf(target, sizeof(target), "/api/admin/clients?id=%s", client);
+    r = request("PUT", target, g_admin_cookie, NULL, "application/json", "{\"is_active\":false}");
+    int deactivate = r.status;
+    reply_free(&r);
+    r = request("PUT", target, g_admin_cookie, NULL, "application/json", "{\"is_active\":true}");
+    int reactivate = r.status;
+    reply_free(&r);
+    if (add_redirect != 409 || rename != 409 || relink != 409 || unlink != 409 ||
+        deactivate != 200 || reactivate != 200) {
+        FAIL("on a document client the organization's admin got %d adding a redirect URI, %d "
+             "renaming, %d relinking, %d unlinking, %d deactivating and %d reactivating",
+             add_redirect, rename, relink, unlink, deactivate, reactivate);
+    }
+
+    /* 7. A registration the database refuses answers 500, and leaves no client behind */
     db_handle_t *conn = db_pool_get_connection();
     snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM " TBL_CLIENT);
     char before[16], after[16];
@@ -2725,6 +2760,7 @@ static int test_client_documents(void) {
 
     printf("✓ the operator registers a document as a client of its own; a broken one, a "
            "colliding URL or a failure makes nothing\n");
+    printf("✓ a tenant may deactivate a document client, and not change it otherwise\n");
     return 0;
 }
 

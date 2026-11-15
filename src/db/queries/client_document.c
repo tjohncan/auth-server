@@ -354,3 +354,24 @@ int client_document_redirect_uri_remove(db_handle_t *db, long long document_pin,
     }
     return 0;
 }
+
+int client_document_url_of(db_handle_t *db, long long client_pin, char *out_url, size_t url_size) {
+    const char *sql = "SELECT url FROM " TBL_CLIENT_DOCUMENT " WHERE client_pin = " P"1";
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the client document check");
+        return -1;
+    }
+    db_bind_int64(stmt, 1, client_pin);
+    int rc = db_step(stmt);
+    if (rc == DB_ROW) {
+        const char *url = (const char *)db_column_text(stmt, 0);
+        if (out_url) str_copy(out_url, url_size, url ? url : "");
+        db_finalize(stmt);
+        return 0;
+    }
+    db_finalize(stmt);
+    if (rc == DB_DONE) return 1;
+    log_error("Error checking whether a client is a document client");
+    return -1;
+}

@@ -1,4 +1,5 @@
 #include "handlers/admin.h"
+#include "db/queries/client_document.h"
 #include "db/db_sql.h"
 #include "db/queries/org.h"
 #include "db/queries/client.h"
@@ -471,6 +472,24 @@ int admin_get_client(db_handle_t *db, long long user_account_pin,
     return 0;
 }
 
+/*
+ * A client registered from its document is the operator's to change, by registering the
+ * document again: a tenant who could add a redirect URI could send that agent's codes to
+ * an address of their own, under its name, and could use the client's UUID through the
+ * ordinary sign-in path, which has no consent step. A tenant may still deactivate it, or
+ * link users to it: who uses their resource server is theirs to decide.
+ *
+ * Returns: 3 if it's a document client, 0 if not, -1 if that couldn't be checked
+ */
+static int document_client_refused(db_handle_t *db, long long client_pin) {
+    int rc = client_document_url_of(db, client_pin, NULL, 0);
+    if (rc == 0) {
+        log_info("Refused: the client is registered from its document, and only the operator changes it");
+        return 3;
+    }
+    return rc == 1 ? 0 : -1;
+}
+
 int admin_update_client(db_handle_t *db, long long user_account_pin,
                         long long organization_key_pin,
                         const unsigned char *client_id,
@@ -499,6 +518,13 @@ int admin_update_client(db_handle_t *db, long long user_account_pin,
     admin_client_t existing;
     if (admin_get_client(db, user_account_pin, organization_key_pin, client_id, &existing) != 0) {
         return -1;
+    }
+
+    /* A document client takes deactivation, and nothing else, from a tenant */
+    if (display_name || note || require_mfa || access_token_ttl_seconds || issue_refresh_tokens ||
+        refresh_token_ttl_seconds || maximum_session_seconds || secret_rotation_seconds) {
+        int document = document_client_refused(db, existing.pin);
+        if (document != 0) return document;
     }
 
     /* One active client per code name in an organization. A client's code name
@@ -570,6 +596,8 @@ int admin_create_client_redirect_uri(db_handle_t *db, long long user_account_pin
         }
         return found;
     }
+    int document = document_client_refused(db, client.pin);
+    if (document != 0) return document;
     int registered = oauth_redirect_uri_validate(db, client.pin, redirect_uri);
     if (registered != 0) {
         if (registered > 0) {
@@ -644,6 +672,17 @@ int admin_list_resource_server_clients(db_handle_t *db, long long user_account_p
     return 0;
 }
 
+/* For a link change: the caller's client found first, so another organization's client
+   isn't told apart, then refused if it's a document client, whose one resource server is
+   its registration. Returns 0 to go on, 1 not the caller's client, 3, or -1. */
+static int linked_document_client(db_handle_t *db, long long user_account_pin,
+                                  long long organization_key_pin, const unsigned char *client_id) {
+    client_data_t client;
+    int found = client_get_by_id(db, client_id, user_account_pin, organization_key_pin, &client);
+    if (found != 0) return found > 0 ? 1 : -1;
+    return document_client_refused(db, client.pin);
+}
+
 int admin_create_client_resource_server_link(db_handle_t *db, long long user_account_pin,
                                               long long organization_key_pin,
                                               const unsigned char *client_id,
@@ -653,6 +692,8 @@ int admin_create_client_resource_server_link(db_handle_t *db, long long user_acc
         return -1;
     }
 
+    int document = linked_document_client(db, user_account_pin, organization_key_pin, client_id);
+    if (document != 0) return document;
     return client_resource_server_create(db, user_account_pin, organization_key_pin, client_id, resource_server_id);
 }
 
@@ -665,6 +706,8 @@ int admin_delete_client_resource_server_link(db_handle_t *db, long long user_acc
         return -1;
     }
 
+    int document = linked_document_client(db, user_account_pin, organization_key_pin, client_id);
+    if (document != 0) return document;
     return client_resource_server_delete(db, user_account_pin, organization_key_pin,
                                          client_id, resource_server_id);
 }

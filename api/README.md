@@ -904,6 +904,9 @@ The durations follow the same rules as on create. The console's edit form sends 
 TTL back with every change, so a client stored over the access-token limit can't be edited
 there until its TTL is lowered.
 
+A client registered from its document ([`POST /api/admin/client-documents`](#post-apiadminclient-documents)) is the operator's to change, by registering the document again: an update to one answers `409`, unless it only sets `is_active`. Deactivating it
+is how an organization keeps an agent out of its resource server.
+
 In an organization, only one active client may have a given code name. Reactivating a client
 while another active client has its code name answers `409`, and changes nothing.
 
@@ -931,7 +934,8 @@ there from being redeemed, and it's the client deployer's call. (OAuth 2.1 and R
 would allow it only to localhost.)
 
 Returns `404` if the client doesn't exist or isn't in an organization the caller administers.
-A URI the client already has answers `200` `{"message": "Redirect URI already registered;
+A client registered from its document ([`POST /api/admin/client-documents`](#post-apiadminclient-documents)) is the operator's to change, by registering the document again: adding a redirect URI to one answers `409`, since its redirect URIs are its
+document's. A URI the client already has answers `200` `{"message": "Redirect URI already registered;
 nothing changed"}`, so a setup script can run twice; a `note` sent with it isn't saved. To
 change a URI's note, remove the URI and add it again.
 
@@ -965,7 +969,8 @@ Link client to resource server (grant access).
 Body: `client_id`, `resource_server_id` (both required)
 
 Linking a pair that is already linked succeeds. Returns `404` if either side doesn't exist,
-they are in different organizations, or the caller doesn't administer them.
+they are in different organizations, or the caller doesn't administer them. A client registered from its document ([`POST /api/admin/client-documents`](#post-apiadminclient-documents)) is the operator's to change, by registering the document again: linking or
+unlinking one answers `409`, since its one resource server is its registration.
 
 A client that sends no `resource` falls back on its one link, so a second link makes its code
 exchanges and refreshes answer `invalid_target`. The bundled library and the console's own client

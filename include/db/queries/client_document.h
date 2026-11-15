@@ -83,4 +83,11 @@ int client_document_redirect_uris(db_handle_t *db, long long document_pin, int m
 int client_document_redirect_uri_add(db_handle_t *db, long long document_pin, const char *uri);
 int client_document_redirect_uri_remove(db_handle_t *db, long long document_pin, const char *uri);
 
+/*
+ * Whether a client is a document client, and its URL if it is: 0 it is (out_url set),
+ * 1 it isn't, -1 failed. Read by the organization API's guard, and where a URL client
+ * presents a credential.
+ */
+int client_document_url_of(db_handle_t *db, long long client_pin, char *out_url, size_t url_size);
+
 #endif /* DB_QUERIES_CLIENT_DOCUMENT_H */

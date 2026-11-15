@@ -291,7 +291,8 @@ int admin_get_client(db_handle_t *db, long long user_account_pin,
  * client while another active client in the organization has its code name.
  *
  * Returns: 0 on success (an update that changes nothing included), 1 if the
- * code name is held, -1 on error or not found
+ * code name is held, 3 if it's a document client and anything but is_active
+ * would change (only the operator changes one), -1 on error or not found
  */
 int admin_update_client(db_handle_t *db, long long user_account_pin,
                         long long organization_key_pin,
@@ -324,7 +325,8 @@ int admin_list_client_redirect_uris(db_handle_t *db, long long user_account_pin,
  * never with success. See the query headers for each function's exact meaning.
  *
  * admin_create_client_redirect_uri checks the client and its URIs first, and
- * returns 2, inserting nothing, when the client has the URI already.
+ * returns 2, inserting nothing, when the client has the URI already, and 3 for a
+ * document client, whose redirect URIs are its document's.
  */
 int admin_create_client_redirect_uri(db_handle_t *db, long long user_account_pin,
                                       long long organization_key_pin,
@@ -356,6 +358,9 @@ int admin_list_resource_server_clients(db_handle_t *db, long long user_account_p
                                         int *out_count,
                                         int *out_total);
 
+/* Link and unlink a client and a resource server. Returns 0, 1 if the client or link
+   isn't the caller's, 3 for a document client (its one resource server is its
+   registration), -1 on error. */
 int admin_create_client_resource_server_link(db_handle_t *db, long long user_account_pin,
                                               long long organization_key_pin,
                                               const unsigned char *client_id,
