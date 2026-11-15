@@ -44,13 +44,14 @@ well-formed UTF-8.
 2. [Organization Management API (Session Auth)](#organization-management-api-session-auth)
 3. [Organization Management API (Org-Key Auth)](#organization-management-api-org-key-auth)
 4. [OAuth2 Endpoints (Public)](#oauth2-endpoints-public)
-5. [User Account Endpoints (Session Auth)](#user-account-endpoints-session-auth)
-6. [Email Verification Endpoints](#email-verification-endpoints)
-7. [Password Reset Endpoints](#password-reset-endpoints)
-8. [Passwordless Login Endpoints](#passwordless-login-endpoints)
-9. [MFA Endpoints (Session Auth)](#mfa-endpoints-session-auth)
-10. [RS User Provisioning API (RS Key Auth)](#rs-user-provisioning-api-rs-key-auth)
-11. [Invitation Endpoints (Public)](#invitation-endpoints-public)
+5. [Protecting an MCP Server](#protecting-an-mcp-server)
+6. [User Account Endpoints (Session Auth)](#user-account-endpoints-session-auth)
+7. [Email Verification Endpoints](#email-verification-endpoints)
+8. [Password Reset Endpoints](#password-reset-endpoints)
+9. [Passwordless Login Endpoints](#passwordless-login-endpoints)
+10. [MFA Endpoints (Session Auth)](#mfa-endpoints-session-auth)
+11. [RS User Provisioning API (RS Key Auth)](#rs-user-provisioning-api-rs-key-auth)
+12. [Invitation Endpoints (Public)](#invitation-endpoints-public)
 
 ---
 
@@ -1767,6 +1768,48 @@ Authorization: Bearer eyJhbGciOiJFUzI1NiIs...
 curl http://localhost:8080/userinfo \
   -H "Authorization: Bearer eyJhbGciOiJFUzI1NiIs..."
 ```
+
+---
+
+## Protecting an MCP Server
+
+An MCP server is a resource server here. An MCP client (an AI app acting for its user) finds
+auth-server through the MCP server, reads [the metadata](#get-well-knownoauth-authorization-server),
+and signs its user in with the authorization code flow and PKCE. The MCP server's part:
+
+1. **Register it** as a resource server whose `address` is the MCP server's canonical URL, as
+   clients send it in `resource` (RFC 8707), such as `https://mcp.example.com/mcp`. `/token`
+   compares it character for character, so leave off a trailing slash the URL doesn't have.
+2. **Publish Protected Resource Metadata** (RFC 9728) on the MCP server, at
+   `/.well-known/oauth-protected-resource`, with the server's path appended when it isn't at the
+   root (`https://mcp.example.com/.well-known/oauth-protected-resource/mcp`):
+   ```json
+   {
+     "resource": "https://mcp.example.com/mcp",
+     "authorization_servers": ["https://auth.example.com"]
+   }
+   ```
+   `resource` is the resource server's `address`, exactly, and `authorization_servers` holds
+   auth-server's issuer.
+3. **Challenge a request without a good token** with `401` and
+   `WWW-Authenticate: Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"`,
+   adding `scope="..."` when the operation needs particular scopes. A token without a scope the
+   operation needs gets `403` and
+   `WWW-Authenticate: Bearer error="insufficient_scope", scope="...", resource_metadata="..."`.
+4. **Check every token**: its ES256 signature against
+   [`/.well-known/jwks.json`](#get-well-knownjwksjson), `iss` equal to the issuer, `aud` equal to
+   the resource server's ID, and `exp`; or ask [`POST /introspect`](#post-introspect), which also
+   sees revocation. Refuse a token issued for another resource server, and never pass one on to
+   another API: a call there needs a token of its own.
+
+**An MCP client that takes a client ID** signs in with one the operator creates: a public
+client with the `authorization_code` grant, linked to the MCP server's resource server. A
+desktop client listens on a port it picks when it runs, so register its redirect URI without
+a port and it matches any (see [Client Redirect URIs](#client-redirect-uris)). Claude Code, given
+`--client-id`, calls back to `http://localhost/callback` on its own port. Several apps can share
+one such client, with every redirect URI they use, but then auth-server can't tell them apart:
+revoking or deactivating the client cuts off all of them. A client of their own each keeps them
+apart.
 
 ---
 
