@@ -840,7 +840,8 @@ Body: `organization_id`, `code_name`, `display_name`, `address`, `note` (require
 
 Returns `404` if the organization doesn't exist or the caller doesn't administer it, and `409`,
 naming which, if another active resource server in it has the address or the code name (the
-rule below). Neither makes anything.
+rule below), or if the address is the URL of an MCP agent the operator registered
+([`POST /api/admin/client-documents`](#post-apiadminclient-documents)). None makes anything.
 
 **PUT /api/admin/resource-servers**
 Update resource server.
@@ -853,6 +854,11 @@ given code name. An update that would leave this server active with an address o
 another active server has answers `409`, naming which, and changes nothing. Only reactivating a
 server, or giving an active one another address, can do that: a deactivated server can keep an
 address an active one has taken, and its other changes still save.
+
+An MCP agent registered for a resource server names it by its URL and the server's address, so
+an address change also answers `409`, active server or not, when the new address is a registered
+agent's URL, or when an agent registered for this server is registered for another server at the
+new address: the agent's URL and that address would then name two clients.
 
 Deactivating a resource server stops tokens being issued for it, and from then on its
 outstanding access tokens fail introspection and `/userinfo`. If the server itself only

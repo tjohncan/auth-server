@@ -332,6 +332,21 @@ int admin_update_resource_server(db_handle_t *db, long long user_account_pin,
         }
     }
 
+    /* Registration made sure an agent's URL was no server's address, and that a URL and a
+       resource name one row. A new address mustn't undo either, whether or not the server
+       is active: registration counts every server, and one can be reactivated. */
+    if (address && strcmp(address, existing.address) != 0) {
+        int conflict = client_document_address_conflict(db, existing.pin, address);
+        if (conflict != 0) {
+            if (conflict > 0) {
+                log_info("Resource server update refused: %s",
+                         conflict == 1 ? "the address is a registered agent's URL"
+                                       : "an agent of this server is registered for another at the address");
+            }
+            return conflict == 1 ? 4 : conflict == 2 ? 5 : -1;
+        }
+    }
+
     if (resource_server_update(db, server_id, user_account_pin, organization_key_pin, display_name, address, note, is_active, allow_user_provisioning) != 0) {
         return -1;
     }
@@ -397,6 +412,15 @@ int admin_create_resource_server(db_handle_t *db, long long user_account_pin,
                      clash == 1 ? "address" : "code name");
         }
         return clash;
+    }
+    /* Registration refuses an agent's URL that is a server's address, so no server may
+       take one as its address afterwards */
+    int conflict = client_document_address_conflict(db, -1, address);
+    if (conflict != 0) {
+        if (conflict > 0) {
+            log_info("Resource server creation refused: the address is a registered agent's URL");
+        }
+        return conflict > 0 ? 4 : -1;
     }
 
     return resource_server_create(db, user_account_pin, organization_key_pin,
@@ -477,7 +501,9 @@ int admin_get_client(db_handle_t *db, long long user_account_pin,
  * document again: a tenant who could add a redirect URI could send that agent's codes to
  * an address of their own, under its name, and could use the client's UUID through the
  * ordinary sign-in path, which has no consent step. A tenant may still deactivate it, or
- * link users to it: who uses their resource server is theirs to decide.
+ * link users to it: who uses their resource server is theirs to decide. Client keys need
+ * no check: only a confidential client takes one (client_key_create), and a document
+ * client is public.
  *
  * Returns: 3 if it's a document client, 0 if not, -1 if that couldn't be checked
  */

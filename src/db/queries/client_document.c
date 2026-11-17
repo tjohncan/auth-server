@@ -80,6 +80,37 @@ int client_document_address_taken(db_handle_t *db, const char *url, const char *
     return exists(stmt, "whether a client document's resource address is taken");
 }
 
+int client_document_address_conflict(db_handle_t *db, long long resource_server_pin,
+                                     const char *address) {
+    const char *url_sql = "SELECT 1 FROM " TBL_CLIENT_DOCUMENT " WHERE url = " P"1 LIMIT 1";
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, url_sql) != 0) {
+        log_error("Failed to prepare the check of a resource address against document URLs");
+        return -1;
+    }
+    db_bind_text(stmt, 1, address, -1);
+    int rc = exists(stmt, "whether a resource address is a client document's URL");
+    if (rc != 0 || resource_server_pin < 0) return rc;
+
+    const char *pair_sql =
+        "SELECT 1 FROM " TBL_CLIENT_DOCUMENT " D "
+        "JOIN " TBL_CLIENT_RESOURCE_SERVER " L ON L.client_pin = D.client_pin "
+        "JOIN " TBL_CLIENT_DOCUMENT " D2 ON D2.url = D.url "
+        "JOIN " TBL_CLIENT_RESOURCE_SERVER " L2 ON L2.client_pin = D2.client_pin "
+        "JOIN " TBL_RESOURCE_SERVER " RS ON RS.pin = L2.resource_server_pin "
+        "WHERE L.resource_server_pin = " P"1 AND RS.pin <> " P"2 AND RS.address = " P"3 "
+        "LIMIT 1";
+    if (db_prepare(db, &stmt, pair_sql) != 0) {
+        log_error("Failed to prepare the check of a resource address against document pairs");
+        return -1;
+    }
+    db_bind_int64(stmt, 1, resource_server_pin);
+    db_bind_int64(stmt, 2, resource_server_pin);
+    db_bind_text(stmt, 3, address, -1);
+    rc = exists(stmt, "whether a resource address would give a client document a second row");
+    return rc == 1 ? 2 : rc;
+}
+
 int client_document_find(db_handle_t *db, const char *url, long long resource_server_pin,
                          long long *out_document_pin, long long *out_client_pin,
                          unsigned char *out_client_id) {

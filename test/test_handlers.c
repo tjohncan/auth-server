@@ -2577,7 +2577,8 @@ static int register_status(const char *query, const char *document, char *body, 
  * other client's, and nothing at all for a document that breaks the draft's rules. The
  * same document again changes nothing; a changed one changes what changed. A URL that
  * could be taken for a resource server, or that would name two rows for one resource,
- * is refused, and a database failure leaves nothing behind.
+ * is refused, a tenant's address change can't bring either about later, and a database
+ * failure leaves nothing behind.
  */
 static int test_client_documents(void) {
     printf("\n=== Client documents ===\n");
@@ -2743,7 +2744,47 @@ static int test_client_documents(void) {
              add_redirect, rename, relink, unlink, deactivate, reactivate);
     }
 
-    /* 7. A registration the database refuses answers 500, and leaves no client behind */
+    /* 7. Nor may a tenant's resource server take an address that undoes a registration:
+          the agent's URL, made or moved to, or the address of another server the agent is
+          registered for, where the URL and that address would name two clients. Moving
+          anywhere else still works. */
+    char other_rs2[33];
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_mcp2\","
+             "\"display_name\":\"Docs MCP 2\",\"address\":\"https://mcp.other.example/mcp\"}", other_org);
+    if (admin_create("/api/admin/resource-servers", json, "id", other_rs2, sizeof(other_rs2)) != 0) return 1;
+    snprintf(query, sizeof(query), "resource_server_id=%s&any_user=true", other_rs2);
+    status = register_status(query, doc, body, sizeof(body));
+    if (status != 200) FAIL("registering for the second organization answered %d: %s", status, body);
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_as_agent\","
+             "\"display_name\":\"As the agent\",\"address\":\"" CLAUDE_DOC_URL "\"}", g_org_id);
+    r = post_json("/api/admin/resource-servers", g_admin_cookie, json);
+    int made_as_url = r.status;
+    reply_free(&r);
+    snprintf(target, sizeof(target), "/api/admin/resource-servers?id=%s", lookalike);
+    r = request("PUT", target, g_admin_cookie, NULL, "application/json",
+                "{\"address\":\"" CLAUDE_DOC_URL "\"}");
+    int moved_to_url = r.status;
+    reply_free(&r);
+    snprintf(target, sizeof(target), "/api/admin/resource-servers?id=%s", rs);
+    const char *const moves[] = {
+        "{\"address\":\"https://mcp.other.example/mcp\"}",
+        "{\"address\":\"https://mcp2.docs.example/mcp\"}",
+        "{\"address\":\"https://mcp.docs.example/mcp\"}",
+    };
+    int moved[3];
+    for (int i = 0; i < 3; i++) {
+        r = request("PUT", target, g_admin_cookie, NULL, "application/json", moves[i]);
+        moved[i] = r.status;
+        reply_free(&r);
+    }
+    if (made_as_url != 409 || moved_to_url != 409 || moved[0] != 409 || moved[1] != 200 ||
+        moved[2] != 200) {
+        FAIL("a resource server made at the agent's URL answered %d, moved there %d, moved to "
+             "where the agent is registered for another server %d; moving elsewhere answered "
+             "%d and back %d", made_as_url, moved_to_url, moved[0], moved[1], moved[2]);
+    }
+
+    /* 8. A registration the database refuses answers 500, and leaves no client behind */
     db_handle_t *conn = db_pool_get_connection();
     snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM " TBL_CLIENT);
     char before[16], after[16];
@@ -2761,6 +2802,7 @@ static int test_client_documents(void) {
     printf("✓ the operator registers a document as a client of its own; a broken one, a "
            "colliding URL or a failure makes nothing\n");
     printf("✓ a tenant may deactivate a document client, and not change it otherwise\n");
+    printf("✓ a tenant's resource server can't take an address that undoes a registration\n");
     return 0;
 }
 

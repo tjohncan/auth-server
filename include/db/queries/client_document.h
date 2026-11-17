@@ -47,6 +47,17 @@ int client_document_url_is_resource(db_handle_t *db, const char *url);
 int client_document_address_taken(db_handle_t *db, const char *url, const char *address,
                                   long long resource_server_pin);
 
+/*
+ * Whether a resource server may take an address without undoing what registration checked:
+ * 1 if the address is a registered document's URL; 2 if a document client of the server
+ * has its URL registered for another resource server at that address, so (URL, resource)
+ * would name two rows; 0 if neither; -1 if a query failed. Every server and registration
+ * counts, active or not, as at registration. resource_server_pin is -1 for a server not
+ * yet made, which has no document clients.
+ */
+int client_document_address_conflict(db_handle_t *db, long long resource_server_pin,
+                                     const char *address);
+
 /* The registration of a URL for a resource server: its document's pin and its client */
 int client_document_find(db_handle_t *db, const char *url, long long resource_server_pin,
                          long long *out_document_pin, long long *out_client_pin,

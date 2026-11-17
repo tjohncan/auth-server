@@ -623,6 +623,8 @@ HttpResponse *admin_create_resource_server_handler(const HttpRequest *req) {
         resp = response_json_error(409, "Another active resource server in this organization has this code name");
     } else if (result == 3) {
         resp = response_json_error(404, "Organization not found or access denied");
+    } else if (result == 4) {
+        resp = response_json_error(409, "The address is the URL of an MCP agent registered on this server");
     } else if (result != 0) {
         resp = response_json_error(500, "Resource server creation failed");
     } else {
@@ -740,6 +742,11 @@ HttpResponse *admin_update_resource_server_handler(const HttpRequest *req) {
         resp = response_json_error(409, "Another active resource server in this organization has this address");
     } else if (result == 2) {
         resp = response_json_error(409, "Another active resource server in this organization has this code name");
+    } else if (result == 4) {
+        resp = response_json_error(409, "The address is the URL of an MCP agent registered on this server");
+    } else if (result == 5) {
+        resp = response_json_error(409, "An MCP agent registered for this resource server is registered "
+                                        "for another one at that address");
     } else if (result != 0) {
         resp = response_json_error(404, "Resource server not found or update failed");
     } else {

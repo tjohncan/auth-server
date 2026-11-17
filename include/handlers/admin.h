@@ -168,11 +168,12 @@ int admin_list_resource_servers(db_handle_t *db, long long user_account_pin,
 /*
  * Create a resource server in an organization the caller administers. Refused,
  * with nothing made, when the organization isn't there or isn't the caller's
- * (the two look alike), or another active server in it has the address or the
- * code name.
+ * (the two look alike), another active server in it has the address or the
+ * code name, or the address is a registered agent's URL.
  *
  * Returns: 0 on success, 1 if the address is held, 2 if the code name is,
- * 3 if the organization isn't found, -1 on error
+ * 3 if the organization isn't found, 4 if the address is an agent's URL,
+ * -1 on error
  */
 int admin_create_resource_server(db_handle_t *db, long long user_account_pin,
                                    long long organization_key_pin,
@@ -191,10 +192,13 @@ int admin_get_resource_server(db_handle_t *db, long long user_account_pin,
 /*
  * Update a resource server. Refused, with nothing changed, when the result would
  * be active with an address or code name another active server in the
- * organization has.
+ * organization has, or when a new address is a registered agent's URL, or is
+ * another server's where an agent of this one is registered too (a URL and a
+ * resource would name two clients).
  *
  * Returns: 0 on success (an update that changes nothing included), 1 if the
- * address is held, 2 if the code name is, -1 on error or not found
+ * address is held, 2 if the code name is, 4 if the address is an agent's URL,
+ * 5 if it would give an agent two clients, -1 on error or not found
  */
 int admin_update_resource_server(db_handle_t *db, long long user_account_pin,
                                   long long organization_key_pin,
