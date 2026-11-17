@@ -241,6 +241,29 @@ static int column_duration(db_stmt_t *stmt, int column) {
     return db_column_type(stmt, column) == DB_NULL ? -1 : db_column_int(stmt, column);
 }
 
+int client_document_settings(db_handle_t *db, long long client_pin, client_document_fields_t *fields) {
+    const char *sql =
+        "SELECT require_mfa, access_token_ttl_seconds, refresh_token_ttl_seconds, "
+        "maximum_session_seconds FROM " TBL_CLIENT " WHERE pin = " P"1";
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare a client document's settings read");
+        return -1;
+    }
+    db_bind_int64(stmt, 1, client_pin);
+    if (db_step(stmt) != DB_ROW) {
+        db_finalize(stmt);
+        log_error("Failed to read a client document's settings");
+        return -1;
+    }
+    fields->require_mfa = db_column_int(stmt, 0);
+    fields->access_token_ttl_seconds = db_column_int(stmt, 1);
+    fields->refresh_token_ttl_seconds = column_duration(stmt, 2);
+    fields->maximum_session_seconds = column_duration(stmt, 3);
+    db_finalize(stmt);
+    return 0;
+}
+
 int client_document_fields_differ(db_handle_t *db, long long client_pin,
                                   const client_document_fields_t *fields) {
     const char *sql =

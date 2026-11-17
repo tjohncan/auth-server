@@ -399,14 +399,21 @@ put another app's name over redirect URIs of their own. Each registration is an 
 client in the resource server's organization, linked to that one resource server; the same URL
 for another resource server is another client, with its own consent.
 
+auth-server never sees the fetch, so fetching the document from its own URL, and not from a
+mirror or a copy, is the operator's part. `url` names where it came from, and a document whose
+`client_id` is anything else is refused, which makes a slip visible.
+
 **Idempotency**: Idempotent. The same document again changes nothing; a changed one updates the
-client's name and options and its redirect URIs, writing only what changed. A client that was
+client's name and its redirect URIs, writing only what changed. A setting the request names
+changes; one it leaves out keeps the client's value, and takes its default only when the client
+is made, so a scheduled registration that leaves settings out undoes nothing. A client that was
 deactivated stays deactivated.
 
 **Query Parameters**:
 
 | Parameter | Required | Description |
 |---|---|---|
+| `url` | Yes | The URL the document was fetched from, which must be its `client_id`. Percent-encode it if it holds `&`, `+` or `%` |
 | `resource_server_id` | Yes | The resource server the agent may sign in to |
 | `any_user` | Yes | `true`: any user may sign in through the agent. `false`: only users linked to its client |
 | `require_mfa` | No | `true` or `false` (default) |
@@ -417,12 +424,15 @@ deactivated stays deactivated.
 **Request Body**: the document, as fetched from its URL. It must be:
 - one well-formed JSON object of at most 5 KB, each name in it once;
 - `client_id`: an `https` URL with a host and a path other than `/`, no userinfo, query, fragment
-  or `.` and `..` segments, at most 255 bytes, and neither this server's issuer nor any resource
-  server's address;
+  or `.` and `..` segments, at most 255 bytes, and no resource server's address;
 - `client_name`;
 - `redirect_uris`: 1 to 16, each `https`, `http` on `127.0.0.1`, `[::1]` or `localhost` (any
   port matches, as for any client), or a private-use scheme in RFC 8252's reverse-domain form,
   such as `com.example.app:/callback`; at most 500 bytes, no fragment, none twice;
+- in `client_id` and every redirect URI: printable ASCII without spaces, no `\`, and no `@` or
+  `%` in an `https` host. A browser ends a host at `\` where other parsers read on to an `@`, so
+  these keep the host a page shows the same as the host the browser goes to. An
+  internationalized host is given as its punycode (`xn--…`);
 - no `client_secret`, and an auth method of `none`: from `token_endpoint_auth_methods_supported`
   if it's there, else `token_endpoint_auth_method`, else `none`;
 - `authorization_code` among its `grant_types` and `code` among its `response_types`, where
@@ -451,8 +461,9 @@ deactivated stays deactivated.
 
 **Example**:
 ```bash
-curl -s https://claude.ai/oauth/claude-code-client-metadata |
-  ./auth-server --admin POST '/api/admin/client-documents?resource_server_id=<id>&any_user=true' -
+url=https://claude.ai/oauth/claude-code-client-metadata
+curl -s "$url" |
+  ./auth-server --admin POST "/api/admin/client-documents?url=$url&resource_server_id=<id>&any_user=true" -
 ```
 
 A document that changes is registered again the same way, and a scheduled job can do it.

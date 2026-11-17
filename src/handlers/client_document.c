@@ -14,12 +14,24 @@
 
 #define REFUSE(...) do { snprintf(err, err_size, __VA_ARGS__); return -1; } while (0)
 
-/* Whether text holds a space, or a control character, anywhere */
-static int has_space_or_control(const char *text) {
+/* Whether text holds anything but printable ASCII without spaces: a space, a control
+   character or a byte outside ASCII. Hosts are ASCII, so an internationalized one shows
+   as its punycode, and a lookalike in another script can't pass for a familiar name. */
+static int has_unprintable(const char *text) {
     for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
-        if (*p <= 0x20 || *p == 0x7F) return 1;
+        if (*p <= 0x20 || *p >= 0x7F) return 1;
     }
     return 0;
+}
+
+/* Whether the host of an https URL, after "https://" up to the first '/', '?' or '#', is
+   there and plain: no '@' or '%'. A browser ends the host at '\' too, where a standards-
+   style parser reads on to an '@', so with '\' refused as well, the host a page shows,
+   read plainly, is the host the browser goes to. */
+static int host_plain(const char *after_scheme) {
+    size_t len = strcspn(after_scheme, "/?#");
+    return len > 0 && after_scheme[0] != ':' &&
+           !memchr(after_scheme, '@', len) && !memchr(after_scheme, '%', len);
 }
 
 /* A path segment of "." or "..", spelled plainly or percent-encoded */
@@ -42,11 +54,13 @@ static int dot_segment(const char *segment, size_t len) {
 static int url_valid(const char *url, char *err, size_t err_size) {
     if (strlen(url) > CLIENT_DOCUMENT_URL_MAX) REFUSE("client_id is longer than %d bytes", CLIENT_DOCUMENT_URL_MAX);
     if (strncmp(url, "https://", 8) != 0) REFUSE("client_id must be an https URL");
-    if (has_space_or_control(url)) REFUSE("client_id contains a space or a control character");
+    if (has_unprintable(url)) REFUSE("client_id must be printable ASCII, without spaces");
+    if (strchr(url, '\\')) REFUSE("client_id must not contain \\");
     const char *host = url + 8;
     size_t host_len = strcspn(host, "/?#");
-    if (host_len == 0) REFUSE("client_id has no host");
+    if (host_len == 0 || host[0] == ':') REFUSE("client_id has no host");
     if (memchr(host, '@', host_len)) REFUSE("client_id must not contain userinfo");
+    if (!host_plain(host)) REFUSE("client_id's host must not contain %%");
     const char *path = host + host_len;
     if (*path != '/' || strcmp(path, "/") == 0) REFUSE("client_id needs a path other than /");
     if (strchr(path, '#')) REFUSE("client_id must not contain a fragment");
@@ -69,9 +83,13 @@ static int reverse_domain_scheme(const char *uri) {
 
 static int redirect_valid(const char *uri, char *err, size_t err_size) {
     if (strlen(uri) > 500) REFUSE("A redirect URI is longer than 500 bytes");
-    if (has_space_or_control(uri)) REFUSE("A redirect URI contains a space or a control character");
+    if (has_unprintable(uri)) REFUSE("A redirect URI must be printable ASCII, without spaces");
+    if (strchr(uri, '\\')) REFUSE("A redirect URI must not contain \\");
     if (strchr(uri, '#')) REFUSE("A redirect URI must not contain a fragment");
-    if (strncmp(uri, "https://", 8) == 0 && uri[8] != '\0' && uri[8] != '/') return 0;
+    if (strncmp(uri, "https://", 8) == 0) {
+        if (!host_plain(uri + 8)) REFUSE("An https redirect URI needs a host, with no @ or %% in it");
+        return 0;
+    }
     if (redirect_uri_is_loopback(uri) || reverse_domain_scheme(uri)) return 0;
     REFUSE("A redirect URI must be https, http on 127.0.0.1, [::1] or localhost, or a "
            "reverse-domain scheme such as com.example.app:");
@@ -256,13 +274,6 @@ int client_document_register(db_handle_t *db, const client_document_t *doc,
     *out_changed = 0;
     err[0] = '\0';
 
-    /* The draft's client identifier confusion: a URL equal to the issuer or to a resource
-       server's address would make a token about one look like it's about the other */
-    if (strcmp(doc->url, g_config->public_base_url) == 0) {
-        snprintf(err, err_size, "The URL is this server's own issuer");
-        return 2;
-    }
-
     if (db_execute_trusted(db, BEGIN_WRITE) != 0) {
         log_error("Failed to begin a client document's registration");
         return -1;
@@ -274,6 +285,10 @@ int client_document_register(db_handle_t *db, const client_document_t *doc,
                                              address, sizeof(address));
     if (rc != 0) goto end;
 
+    /* The draft's client identifier confusion: a URL equal to a resource server's address
+       would make a token about one look like it's about the other. The issuer, the other
+       identifier the draft names, has no path, and a client ID needs one, so it can't be
+       equal to a client ID. */
     rc = client_document_url_is_resource(db, doc->url);
     if (rc == 1) {
         snprintf(err, err_size, "The URL is a resource server's address");
@@ -290,19 +305,34 @@ int client_document_register(db_handle_t *db, const client_document_t *doc,
     }
     if (rc != 0) goto end;
 
+    /* The operator's settings start from the defaults, for a new client */
     client_document_fields_t fields = {
         .display_name = doc->client_name,
         .note = doc->url,
         .is_universal = options->any_user,
-        .require_mfa = options->require_mfa,
         .issue_refresh_tokens = doc->refresh_tokens,
-        .access_token_ttl_seconds = options->access_token_ttl_seconds,
-        .refresh_token_ttl_seconds = options->refresh_token_ttl_seconds,
-        .maximum_session_seconds = options->maximum_session_seconds,
+        .require_mfa = 0,
+        .access_token_ttl_seconds = 3600,
+        .refresh_token_ttl_seconds = -1,
+        .maximum_session_seconds = -1,
     };
 
     rc = client_document_find(db, doc->url, rs_pin, &document_pin, &client_pin, out_client_id);
     if (rc < 0) goto end;
+
+    /* A registered client keeps each setting the request leaves out, so a scheduled
+       registration without it undoes nothing the operator set */
+    if (rc == 0 && (!options->require_mfa || !options->access_token_ttl_seconds ||
+                    !options->refresh_token_ttl_seconds || !options->maximum_session_seconds) &&
+        client_document_settings(db, client_pin, &fields) != 0) {
+        rc = -1;
+        goto end;
+    }
+    if (options->require_mfa) fields.require_mfa = *options->require_mfa;
+    if (options->access_token_ttl_seconds) fields.access_token_ttl_seconds = *options->access_token_ttl_seconds;
+    if (options->refresh_token_ttl_seconds) fields.refresh_token_ttl_seconds = *options->refresh_token_ttl_seconds;
+    if (options->maximum_session_seconds) fields.maximum_session_seconds = *options->maximum_session_seconds;
+
     if (rc == 1) {
         char code_name[64];
         if (document_code_name(doc->url, rs_pin, code_name, sizeof(code_name)) != 0 ||

@@ -2562,7 +2562,7 @@ static void claude_doc(char *out, size_t size, const char *name, const char *red
 }
 
 static int register_status(const char *query, const char *document, char *body, size_t size) {
-    char target[256];
+    char target[512];
     snprintf(target, sizeof(target), "/api/admin/client-documents?%s", query);
     Reply r = admin_port("POST", target, NULL, document);
     int status = r.status;
@@ -2574,20 +2574,22 @@ static int register_status(const char *query, const char *document, char *body, 
 /*
  * The operator registers an agent's document for a resource server, and it becomes an
  * ordinary public client: the document's name, its redirect URIs kept apart from every
- * other client's, and nothing at all for a document that breaks the draft's rules. The
- * same document again changes nothing; a changed one changes what changed. A URL that
- * could be taken for a resource server, or that would name two rows for one resource,
- * is refused, a tenant's address change can't bring either about later, and a database
- * failure leaves nothing behind.
+ * other client's, and nothing at all for a document that breaks the draft's rules, that
+ * names hosts a browser would read otherwise, or that names another URL than the one it
+ * came from. The same document again changes nothing; a changed one changes what
+ * changed, and a setting left out keeps its value. A URL that could be taken for a
+ * resource server, or that would name two rows for one resource, is refused, a tenant's
+ * address change can't bring either about later, and a database failure leaves nothing
+ * behind.
  */
 static int test_client_documents(void) {
     printf("\n=== Client documents ===\n");
 
-    char json[1024], rs[33], query[256], body[1024], doc[1024];
+    char json[1024], rs[33], query[320], body[1024], doc[1024];
     snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_mcp\","
              "\"display_name\":\"Docs MCP\",\"address\":\"https://mcp.docs.example/mcp\"}", g_org_id);
     if (admin_create("/api/admin/resource-servers", json, "id", rs, sizeof(rs)) != 0) return 1;
-    snprintf(query, sizeof(query), "resource_server_id=%s&any_user=true", rs);
+    snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", rs);
 
     /* 1. Registered: a public client, universal, with refresh tokens, its URL as its note,
           and its redirect URIs in the document's table, none in client_redirect_uri */
@@ -2635,7 +2637,32 @@ static int test_client_documents(void) {
         FAIL("re-registering a changed document answered %d (%s), leaving '%s'", status, body, got);
     }
 
-    /* 4. Documents and parameters refused, each with nothing made */
+    /* 4. A setting the request names changes; one it leaves out keeps the client's value,
+          so a scheduled registration without it undoes nothing */
+    const char *want_false = strcmp(want_true, "true") == 0 ? "false" : "0";
+    char with[320], kept[64], off[64], want_kept[64], want_off[64];
+    snprintf(with, sizeof(with), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true"
+             "&require_mfa=true&access_token_ttl_seconds=600", rs);
+    register_status(with, doc, NULL, 0);
+    status = register_status(query, doc, body, sizeof(body));
+    int kept_unchanged = status == 200 && strstr(body, "\"changed\":false") != NULL;
+    snprintf(sql, sizeof(sql), "SELECT C.require_mfa || '|' || C.access_token_ttl_seconds FROM "
+             TBL_CLIENT " C WHERE " ID_HEX("C.id") " = '%s'", client);
+    query_text(sql, kept, sizeof(kept));
+    snprintf(with, sizeof(with), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true"
+             "&require_mfa=false", rs);
+    status = register_status(with, doc, body, sizeof(body));
+    query_text(sql, off, sizeof(off));
+    snprintf(want_kept, sizeof(want_kept), "%s|600", want_true);
+    snprintf(want_off, sizeof(want_off), "%s|600", want_false);
+    if (!kept_unchanged || strcmp(kept, want_kept) != 0 || status != 200 ||
+        !strstr(body, "\"changed\":true") || strcmp(off, want_off) != 0) {
+        FAIL("with its settings left out the client read '%s' (not '%s'), and naming one then "
+             "left '%s' (not '%s'): %s", kept, want_kept, off, want_off, body);
+    }
+
+    /* 5. Documents and parameters refused, each with nothing made, and a document refused
+          for what it says, before whether it came from url */
     char big[6000];
     snprintf(big, sizeof(big), "{\"client_id\":\"" CLAUDE_DOC_URL "\",\"client_name\":\"%5100d\","
              "\"redirect_uris\":[\"http://localhost/callback\"]}", 1);
@@ -2661,25 +2688,47 @@ static int test_client_documents(void) {
         "\"redirect_uris\":[\"cursor://anysphere.cursor-mcp/oauth/callback\"]}",
         "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
         "\"redirect_uris\":[\"http://localhost/cb\",\"http://localhost/cb\"]}",
+        /* Hosts a page reading them plainly would show otherwise than a browser goes to:
+           a browser ends a host at '\', the rest at '@', percent-decodes it, and a
+           Cyrillic letter can pass for a Latin one */
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"https://evil.example\\\\@claude.ai/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"https://claude.ai@evil.example/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"https://claude%2eai/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"https://cl\\u0430ude.ai/cb\"]}",
+        "{\"client_id\":\"https://evil.example\\\\.claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"http://localhost/cb\"]}",
         big,
     };
     for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
         status = register_status(query, refused[i], body, sizeof(body));
-        if (status != 400) FAIL("document %zu was answered %d, not 400: %s", i, status, body);
+        if (status != 400 || strstr(body, "is not url")) {
+            FAIL("document %zu was answered %d, not 400 for what it says: %s", i, status, body);
+        }
     }
-    snprintf(query, sizeof(query), "resource_server_id=%s", rs);
+    snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s", rs);
     int no_any_user = register_status(query, doc, NULL, 0);
-    int unknown_rs = register_status("resource_server_id=0123456789abcdef0123456789abcdef&any_user=true",
-                                     doc, NULL, 0);
-    if (no_any_user != 400 || unknown_rs != 404) {
-        FAIL("without any_user registration answered %d, for an unknown resource server %d",
-             no_any_user, unknown_rs);
+    int unknown_rs = register_status("url=" CLAUDE_DOC_URL "&resource_server_id="
+                                     "0123456789abcdef0123456789abcdef&any_user=true", doc, NULL, 0);
+    snprintf(query, sizeof(query), "resource_server_id=%s&any_user=true", rs);
+    int no_url = register_status(query, doc, NULL, 0);
+    snprintf(query, sizeof(query), "url=https://claude.ai/oauth/elsewhere&resource_server_id=%s"
+             "&any_user=true", rs);
+    int elsewhere = register_status(query, doc, body, sizeof(body));
+    if (no_any_user != 400 || unknown_rs != 404 || no_url != 400 || elsewhere != 400 ||
+        !strstr(body, "is not url")) {
+        FAIL("without any_user registration answered %d, for an unknown resource server %d, "
+             "without url %d, and from a url the document doesn't name %d: %s",
+             no_any_user, unknown_rs, no_url, elsewhere, body);
     }
     snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM " TBL_CLIENT_DOCUMENT);
     query_text(sql, got, sizeof(got));
     if (strcmp(got, "1") != 0) FAIL("refused registrations left %s documents, not 1", got);
 
-    /* 5. A URL that is a resource server's address, and one registered for another
+    /* 6. A URL that is a resource server's address, and one registered for another
           resource server at the same address, in another organization */
     snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_lookalike\","
              "\"display_name\":\"Lookalike\",\"address\":\"https://claude.ai/as-a-resource\"}", g_org_id);
@@ -2696,20 +2745,21 @@ static int test_client_documents(void) {
     snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_mcp\","
              "\"display_name\":\"Docs MCP\",\"address\":\"https://mcp.docs.example/mcp\"}", other_org);
     if (admin_create("/api/admin/resource-servers", json, "id", other_rs, sizeof(other_rs)) != 0) return 1;
-    snprintf(query, sizeof(query), "resource_server_id=%s&any_user=true", lookalike);
+    snprintf(query, sizeof(query), "url=https://claude.ai/as-a-resource&resource_server_id=%s"
+             "&any_user=true", lookalike);
     char as_resource[512];
     snprintf(as_resource, sizeof(as_resource),
              "{\"client_id\":\"https://claude.ai/as-a-resource\",\"client_name\":\"x\","
              "\"redirect_uris\":[\"http://localhost/cb\"]}");
     int is_resource = register_status(query, as_resource, body, sizeof(body));
-    snprintf(query, sizeof(query), "resource_server_id=%s&any_user=true", other_rs);
+    snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", other_rs);
     int taken = register_status(query, doc, NULL, 0);
     if (is_resource != 409 || taken != 409) {
         FAIL("a URL that is a resource server's address answered %d, and one registered for "
              "the same address in another organization %d", is_resource, taken);
     }
 
-    /* 6. The organization's own admin may deactivate the agent's client, and nothing more:
+    /* 7. The organization's own admin may deactivate the agent's client, and nothing more:
           not add a redirect URI, rename it or relink it, which only the operator's next
           registration does */
     char target[256];
@@ -2744,7 +2794,7 @@ static int test_client_documents(void) {
              add_redirect, rename, relink, unlink, deactivate, reactivate);
     }
 
-    /* 7. Nor may a tenant's resource server take an address that undoes a registration:
+    /* 8. Nor may a tenant's resource server take an address that undoes a registration:
           the agent's URL, made or moved to, or the address of another server the agent is
           registered for, where the URL and that address would name two clients. Moving
           anywhere else still works. */
@@ -2752,7 +2802,7 @@ static int test_client_documents(void) {
     snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_mcp2\","
              "\"display_name\":\"Docs MCP 2\",\"address\":\"https://mcp.other.example/mcp\"}", other_org);
     if (admin_create("/api/admin/resource-servers", json, "id", other_rs2, sizeof(other_rs2)) != 0) return 1;
-    snprintf(query, sizeof(query), "resource_server_id=%s&any_user=true", other_rs2);
+    snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", other_rs2);
     status = register_status(query, doc, body, sizeof(body));
     if (status != 200) FAIL("registering for the second organization answered %d: %s", status, body);
     snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_as_agent\","
@@ -2784,13 +2834,13 @@ static int test_client_documents(void) {
              "%d and back %d", made_as_url, moved_to_url, moved[0], moved[1], moved[2]);
     }
 
-    /* 8. A registration the database refuses answers 500, and leaves no client behind */
+    /* 9. A registration the database refuses answers 500, and leaves no client behind */
     db_handle_t *conn = db_pool_get_connection();
     snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM " TBL_CLIENT);
     char before[16], after[16];
     query_text(sql, before, sizeof(before));
     if (db_execute_direct(conn, REFUSE_INSERTS(TBL_CLIENT_DOCUMENT)) != 0) FAIL("could not make documents refuse");
-    snprintf(query, sizeof(query), "resource_server_id=%s&any_user=false", lookalike);
+    snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=false", lookalike);
     status = register_status(query, doc, NULL, 0);
     if (db_execute_direct(conn, ALLOW_INSERTS) != 0) FAIL("could not drop the trigger");
     query_text(sql, after, sizeof(after));
@@ -2801,6 +2851,8 @@ static int test_client_documents(void) {
 
     printf("✓ the operator registers a document as a client of its own; a broken one, a "
            "colliding URL or a failure makes nothing\n");
+    printf("✓ registering again keeps the settings it leaves out\n");
+    printf("✓ a document must come from the URL it names, with hosts a browser reads as shown\n");
     printf("✓ a tenant may deactivate a document client, and not change it otherwise\n");
     printf("✓ a tenant's resource server can't take an address that undoes a registration\n");
     return 0;

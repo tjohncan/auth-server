@@ -524,15 +524,19 @@ static int query_seconds(const HttpRequest *req, const char *name, int min, int 
 /*
  * Register an MCP agent's client document for a resource server
  *
- * The body is the document as fetched from its URL, so the whole procedure is
- *   curl -s <url> | ./auth-server --admin POST '/api/admin/client-documents?...' -
+ * The body is the document as fetched from its URL, and url names that URL, so the whole
+ * procedure is
+ *   curl -s "$url" | ./auth-server --admin POST "/api/admin/client-documents?url=$url&..." -
  * The operator's alone: whoever registers a document vouches that the URL's publisher
  * wrote it, and a tenant who could would put another app's name over redirect URIs of
- * their own.
+ * their own. auth-server never sees the fetch, so fetching from the URL itself is the
+ * operator's part; url makes a slip visible, since a document from anywhere else names
+ * another client_id.
  *
- * Query: resource_server_id and any_user (true or false) required; require_mfa,
- * access_token_ttl_seconds (default 3600), refresh_token_ttl_seconds and
- * maximum_session_seconds (-1, no limit, by default) optional.
+ * Query: url, resource_server_id and any_user (true or false) required; require_mfa,
+ * access_token_ttl_seconds, refresh_token_ttl_seconds and maximum_session_seconds
+ * optional, a registered client keeping its own where they're left out
+ * (client_document_options_t).
  *
  * Response: 200 {"client_id","url","created","changed"}; 400 for a document or
  * parameter refused; 404 for a resource server that isn't there or isn't active; 409
@@ -554,6 +558,12 @@ HttpResponse *admin_register_client_document_handler(const HttpRequest *req) {
         return response_json_error(400, "Request body required: the client's document");
     }
 
+    char url[CLIENT_DOCUMENT_URL_MAX + 1];
+    if (query_value(req, "url", url, sizeof(url)) != 0) {
+        return response_json_error(400, "url is required: the URL the document was fetched from, "
+                                        "which is its client_id");
+    }
+
     char rs_hex[64];
     unsigned char rs_id[16];
     if (query_value(req, "resource_server_id", rs_hex, sizeof(rs_hex)) != 0 ||
@@ -562,31 +572,39 @@ HttpResponse *admin_register_client_document_handler(const HttpRequest *req) {
                                         "server the agent may sign in to");
     }
 
-    client_document_options_t options = {
-        .access_token_ttl_seconds = 3600,
-        .refresh_token_ttl_seconds = -1,
-        .maximum_session_seconds = -1,
-    };
+    client_document_options_t options = { 0 };
     if (query_bool(req, "any_user", &options.any_user) != 0) {
         return response_json_error(400, "any_user is required: true lets any user sign in "
                                         "through the agent, false only users linked to it");
     }
-    if (query_bool(req, "require_mfa", &options.require_mfa) < 0 ||
-        query_seconds(req, "access_token_ttl_seconds", 0, &options.access_token_ttl_seconds) < 0 ||
-        query_seconds(req, "refresh_token_ttl_seconds", -1, &options.refresh_token_ttl_seconds) < 0 ||
-        query_seconds(req, "maximum_session_seconds", -1, &options.maximum_session_seconds) < 0) {
+    /* Each setting is read, left out (NULL: a registered client keeps its own), or refused */
+    int require_mfa, access_ttl, refresh_ttl, session_max;
+    int rc_mfa = query_bool(req, "require_mfa", &require_mfa);
+    int rc_access = query_seconds(req, "access_token_ttl_seconds", 0, &access_ttl);
+    int rc_refresh = query_seconds(req, "refresh_token_ttl_seconds", -1, &refresh_ttl);
+    int rc_session = query_seconds(req, "maximum_session_seconds", -1, &session_max);
+    if (rc_mfa < 0 || rc_access < 0 || rc_refresh < 0 || rc_session < 0) {
         return response_json_error(400, "require_mfa is true or false; access_token_ttl_seconds "
                                         "0 or more; refresh_token_ttl_seconds and "
                                         "maximum_session_seconds -1 (no limit) or more");
     }
-    if (options.access_token_ttl_seconds > g_config->max_access_token_ttl_seconds) {
+    if (rc_access == 0 && access_ttl > g_config->max_access_token_ttl_seconds) {
         return response_json_error(400, "access_token_ttl_seconds is over max_access_token_ttl_seconds");
     }
+    if (rc_mfa == 0) options.require_mfa = &require_mfa;
+    if (rc_access == 0) options.access_token_ttl_seconds = &access_ttl;
+    if (rc_refresh == 0) options.refresh_token_ttl_seconds = &refresh_ttl;
+    if (rc_session == 0) options.maximum_session_seconds = &session_max;
 
     client_document_t doc;
     char err[256];
     if (client_document_read(req->body, &doc, err, sizeof(err)) != 0) {
         return response_json_error(400, err);
+    }
+    if (strcmp(doc.url, url) != 0) {
+        client_document_free(&doc);
+        return response_json_error(400, "The document's client_id is not url: fetch the document "
+                                        "from its own URL");
     }
 
     unsigned char client_id[16];

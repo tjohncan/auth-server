@@ -34,6 +34,9 @@ typedef struct {
  *   fragment or dot segments, at most 255 bytes;
  * - client_name, and 1 to 16 redirect URIs: https, http on loopback, or a private-use
  *   scheme in RFC 8252's reverse-domain form, each at most 500 bytes, none twice;
+ * - in client_id and every redirect URI, printable ASCII without spaces and no '\', and
+ *   no '@' or '%' in an https host, so that the host a page shows, read plainly, is the
+ *   host a browser goes to;
  * - no client_secret; an auth method of none, from token_endpoint_auth_methods_supported,
  *   else token_endpoint_auth_method, else none, never RFC 7591's client_secret_basic;
  * - authorization_code among its grant types and code among its response types, RFC
@@ -44,13 +47,18 @@ typedef struct {
 int client_document_read(const char *body, client_document_t *out, char *err, size_t err_size);
 void client_document_free(client_document_t *doc);
 
-/* What the operator sets, beside what the document says */
+/*
+ * What the operator sets, beside what the document says. A setting the request leaves
+ * out is NULL: a new client takes its default (require_mfa false, an access token for
+ * an hour, no limit on refresh tokens or sessions), and a registered one keeps its value,
+ * so registering again without it undoes nothing.
+ */
 typedef struct {
-    int any_user;                    /* is_universal */
-    int require_mfa;
-    int access_token_ttl_seconds;
-    int refresh_token_ttl_seconds;   /* -1: no limit */
-    int maximum_session_seconds;     /* -1: no limit */
+    int any_user;                            /* is_universal, required every time */
+    const int *require_mfa;
+    const int *access_token_ttl_seconds;
+    const int *refresh_token_ttl_seconds;    /* -1: no limit */
+    const int *maximum_session_seconds;      /* -1: no limit */
 } client_document_options_t;
 
 /*
@@ -58,9 +66,9 @@ typedef struct {
  * again changes nothing; a changed one updates the client row and its redirect URIs,
  * writing only what changed. A deactivated client stays deactivated.
  *
- * Refused (2, with why in err): a URL that is this server's issuer or any resource
- * server's address, or one already registered for another resource server at the same
- * address, so that a URL and a resource always name one row.
+ * Refused (2, with why in err): a URL that is any resource server's address, or one
+ * already registered for another resource server at the same address, so that a URL
+ * and a resource always name one row.
  *
  * Returns: 0 done (out_created, out_changed say what happened); 1 the resource server
  * isn't found or isn't active; 2 refused; -1 failed (logged)

@@ -73,6 +73,12 @@ int client_document_create(db_handle_t *db, long long organization_pin,
                            unsigned char *out_client_id, long long *out_document_pin);
 
 /*
+ * The operator's settings as the client row holds them, into fields: require_mfa and the
+ * three lifetimes (-1 for no limit). The rest of fields is left as it is. Returns 0, or -1.
+ */
+int client_document_settings(db_handle_t *db, long long client_pin, client_document_fields_t *fields);
+
+/*
  * The client row's registration fields as they are: 1 if any differs from fields, 0 if
  * all are the same, -1 if the query failed
  */
