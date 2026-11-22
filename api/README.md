@@ -432,7 +432,8 @@ deactivated stays deactivated.
 - in `client_id` and every redirect URI: printable ASCII without spaces, no `\`, and no `@` or
   `%` in an `https` host. A browser ends a host at `\` where other parsers read on to an `@`, so
   these keep the host a page shows the same as the host the browser goes to. An
-  internationalized host is given as its punycode (`xn--…`);
+  internationalized host is given as its punycode (`xn--…`). An `http` redirect URI has no `@`
+  anywhere;
 - no `client_secret`, and an auth method of `none`: from `token_endpoint_auth_methods_supported`
   if it's there, else `token_endpoint_auth_method`, else `none`;
 - `authorization_code` among its `grant_types` and `code` among its `response_types`, where

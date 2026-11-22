@@ -290,16 +290,19 @@ create table security.client_document (
 
 , constraint pk_client_document primary key (pin)
 , constraint uix_client_document_client unique (client_pin)
-, constraint ck_client_document_url check(url like 'https://%' and length(url) <= 255)
+, constraint ck_client_document_url check(substr(url, 1, 8) = 'https://' and length(url) <= 255)
 , constraint fk_client_document_client foreign key (client_pin) references security.client(pin)
 );
 
 -- One URL has a row for each resource server registered to accept it
 create index idx_client_document_url on security.client_document(url);
 
--- The redirect URIs a client's document lists: https, loopback http, or a private-use
--- scheme in RFC 8252's reverse-domain form (one with a dot, as com.example.app:). The code
--- checks each exactly; the scheme check here is the backstop.
+-- The redirect URIs a client's document lists: https, http that reaches only this
+-- computer, or a private-use scheme in RFC 8252's reverse-domain form (one with a dot, as
+-- com.example.app:). The code checks each exactly; the scheme check here is the backstop,
+-- and it promises the same, alike on both databases: prefixes compared case-sensitively, a
+-- loopback host followed by ':', '/', '?' or the end, no '@' in an http one (so no userinfo
+-- can follow a port), and a dot before the first ':'.
 create table security.client_document_redirect_uri (
   pin bigint not null generated always as identity (start with 1 increment by 1)
 , created_at timestamp not null default current_timestamp
@@ -311,10 +314,13 @@ create table security.client_document_redirect_uri (
 , constraint pk_client_document_redirect_uri primary key (pin)
 , constraint ck_client_document_redirect_uri_len check(length(redirect_uri) <= 500)
 , constraint ck_client_document_redirect_uri_scheme check(
-    redirect_uri like 'https://%'
-    or redirect_uri like 'http://127.0.0.1%' or redirect_uri like 'http://[::1]%'
-    or redirect_uri like 'http://localhost%'
-    or strpos(split_part(redirect_uri, ':', 1), '.') > 0)
+    substr(redirect_uri, 1, 8) = 'https://'
+    or (strpos(redirect_uri, '@') = 0 and (
+          (substr(redirect_uri, 1, 16) in ('http://127.0.0.1', 'http://localhost')
+           and substr(redirect_uri, 17, 1) in ('', ':', '/', '?'))
+       or (substr(redirect_uri, 1, 12) = 'http://[::1]'
+           and substr(redirect_uri, 13, 1) in ('', ':', '/', '?'))))
+    or strpos(substr(redirect_uri, 1, strpos(redirect_uri, ':')), '.') > 0)
 , constraint fk_client_document_redirect_uri_document foreign key (client_document_pin) references security.client_document(pin)
 );
 

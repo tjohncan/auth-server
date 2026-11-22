@@ -2701,6 +2701,9 @@ static int test_client_documents(void) {
         "\"redirect_uris\":[\"https://cl\\u0430ude.ai/cb\"]}",
         "{\"client_id\":\"https://evil.example\\\\.claude.ai/x\",\"client_name\":\"x\","
         "\"redirect_uris\":[\"http://localhost/cb\"]}",
+        /* An '@' in an http one, even after its host, which the database refuses too */
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"http://localhost/cb?u=a@b\"]}",
         big,
     };
     for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
@@ -2849,12 +2852,42 @@ static int test_client_documents(void) {
              status, before, after);
     }
 
+    /* 10. The database's own check on a document's redirect URIs promises what the code
+           does, alike on both databases: https, http that reaches only this computer, or a
+           scheme with a dot. These inserts skip the code. */
+    char document_pin[24], insert[640];
+    snprintf(sql, sizeof(sql), "SELECT D.pin FROM " TBL_CLIENT_DOCUMENT " D JOIN " TBL_CLIENT
+             " C ON C.pin = D.client_pin WHERE " ID_HEX("C.id") " = '%s'", client);
+    if (query_text(sql, document_pin, sizeof(document_pin)) != 0) FAIL("could not read the document's pin");
+    const char *const refuses[] = {
+        "http://localhost.evil.example/cb", "http://localhost:1@evil.example/cb",
+        "HTTPS://claude.ai/cb", "http://evil.example/cb", "javascript:alert(1)", "evil.example",
+    };
+    const char *const takes[] = {
+        "https://claude.ai/backstop", "http://127.0.0.1:8080/cb", "http://[::1]",
+        "http://localhost?x=1", "com.example.backstop:/cb",
+    };
+    for (size_t i = 0; i < sizeof(refuses) / sizeof(refuses[0]); i++) {
+        snprintf(insert, sizeof(insert), "INSERT INTO " TBL_CLIENT_DOCUMENT_REDIRECT_URI
+                 " (client_document_pin, redirect_uri) VALUES (%s, '%s')", document_pin, refuses[i]);
+        if (db_execute_direct(conn, insert) == 0) FAIL("the database took %s as a document's redirect URI", refuses[i]);
+    }
+    for (size_t i = 0; i < sizeof(takes) / sizeof(takes[0]); i++) {
+        snprintf(insert, sizeof(insert), "INSERT INTO " TBL_CLIENT_DOCUMENT_REDIRECT_URI
+                 " (client_document_pin, redirect_uri) VALUES (%s, '%s')", document_pin, takes[i]);
+        if (db_execute_direct(conn, insert) != 0) FAIL("the database refused %s as a document's redirect URI", takes[i]);
+        snprintf(insert, sizeof(insert), "DELETE FROM " TBL_CLIENT_DOCUMENT_REDIRECT_URI
+                 " WHERE redirect_uri = '%s'", takes[i]);
+        if (db_execute_direct(conn, insert) != 0) FAIL("could not remove %s", takes[i]);
+    }
+
     printf("✓ the operator registers a document as a client of its own; a broken one, a "
            "colliding URL or a failure makes nothing\n");
     printf("✓ registering again keeps the settings it leaves out\n");
     printf("✓ a document must come from the URL it names, with hosts a browser reads as shown\n");
     printf("✓ a tenant may deactivate a document client, and not change it otherwise\n");
     printf("✓ a tenant's resource server can't take an address that undoes a registration\n");
+    printf("✓ the database's own check on a document's redirect URIs holds alike on both\n");
     return 0;
 }
 

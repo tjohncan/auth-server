@@ -36,7 +36,7 @@ typedef struct {
  *   scheme in RFC 8252's reverse-domain form, each at most 500 bytes, none twice;
  * - in client_id and every redirect URI, printable ASCII without spaces and no '\', and
  *   no '@' or '%' in an https host, so that the host a page shows, read plainly, is the
- *   host a browser goes to;
+ *   host a browser goes to; no '@' at all in an http (loopback) redirect URI;
  * - no client_secret; an auth method of none, from token_endpoint_auth_methods_supported,
  *   else token_endpoint_auth_method, else none, never RFC 7591's client_secret_basic;
  * - authorization_code among its grant types and code among its response types, RFC

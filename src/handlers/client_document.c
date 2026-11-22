@@ -90,6 +90,10 @@ static int redirect_valid(const char *uri, char *err, size_t err_size) {
         if (!host_plain(uri + 8)) REFUSE("An https redirect URI needs a host, with no @ or %% in it");
         return 0;
     }
+    /* The loopback match reads the host exactly. With no '@' anywhere, the database's
+       backstop (ck_client_document_redirect_uri_scheme) can promise the same: an http
+       redirect URI reaches only this computer. */
+    if (strncmp(uri, "http://", 7) == 0 && strchr(uri, '@')) REFUSE("An http redirect URI must not contain @");
     if (redirect_uri_is_loopback(uri) || reverse_domain_scheme(uri)) return 0;
     REFUSE("A redirect URI must be https, http on 127.0.0.1, [::1] or localhost, or a "
            "reverse-domain scheme such as com.example.app:");
