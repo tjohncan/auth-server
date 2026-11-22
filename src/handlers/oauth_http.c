@@ -23,6 +23,7 @@
 #include "util/str.h"
 #include "util/validation.h"
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <openssl/crypto.h>
@@ -232,6 +233,91 @@ static HttpResponse *grant_not_credential(int rc) {
 }
 
 /*
+ * The client's credentials in a /token or /revoke request, by whichever method it used
+ * (RFC 6749 Section 2.3.1). HTTP Basic is client_secret_basic, each part URL-decoded
+ * first. The form's client_id and client_secret are client_secret_post, with
+ * client_key_id where the client sends one. A secret of "<32 hex>.<rest>", as generated,
+ * names its own key, so neither method needs client_key_id. A client uses one method per
+ * request (Section 2.3).
+ *
+ * Sets what's there, for the caller to free. Returns NULL, or the response to give.
+ */
+static HttpResponse *client_credentials(const HttpRequest *req, const char *body,
+                                        char **out_client_id, char **out_key_id,
+                                        char **out_secret) {
+    *out_client_id = form_get_param(body, "client_id");
+    *out_key_id = form_get_param(body, "client_key_id");
+    *out_secret = form_get_param(body, "client_secret");
+
+    const char *auth = http_request_get_header(req, "Authorization");
+    if (auth && strncasecmp(auth, "Basic ", 6) == 0) {
+        HttpResponse *refused = NULL;
+        const char *b64 = auth + 6;
+        while (*b64 == ' ') b64++;
+        size_t len = strlen(b64);
+        char url64[1024];
+        unsigned char raw[768];
+        int raw_len = -1;
+        if (*out_secret) {
+            refused = response_oauth_error(400, "invalid_request",
+                                           "One client authentication method per request");
+        } else if (len > 0 && len < sizeof(url64)) {
+            /* Base64 as base64url: the same bits, '+' and '/' spelled '-' and '_' */
+            size_t n = 0;
+            for (size_t i = 0; i < len && b64[i] != '='; i++) {
+                char ch = b64[i];
+                url64[n++] = ch == '+' ? '-' : ch == '/' ? '_' : ch;
+            }
+            url64[n] = '\0';
+            raw_len = crypto_base64url_decode(url64, n, raw, sizeof(raw) - 1);
+        }
+        char *colon = raw_len > 0 ? memchr(raw, ':', (size_t)raw_len) : NULL;
+        if (!refused && colon) {
+            raw[raw_len] = '\0';
+            *colon = '\0';
+            size_t id_size = strlen((char *)raw) + 1, secret_size = strlen(colon + 1) + 1;
+            char *id = malloc(id_size), *secret = malloc(secret_size);
+            if (id && secret && str_url_decode(id, id_size, (char *)raw) >= 0 &&
+                str_url_decode(secret, secret_size, colon + 1) >= 0) {
+                if (*out_client_id && strcmp(*out_client_id, id) != 0) {
+                    refused = response_oauth_error(400, "invalid_request",
+                                                   "client_id differs from the Basic credentials'");
+                } else {
+                    free(*out_client_id);
+                    *out_client_id = id;
+                    *out_secret = secret;
+                    id = secret = NULL;
+                }
+            } else {
+                refused = response_oauth_error(401, "invalid_client", "Malformed Basic credentials");
+            }
+            free(id);
+            cleanse_free(secret);
+        } else if (!refused) {
+            refused = response_oauth_error(401, "invalid_client", "Malformed Basic credentials");
+        }
+        OPENSSL_cleanse(raw, sizeof(raw));
+        OPENSSL_cleanse(url64, sizeof(url64));
+        if (refused) {
+            free(*out_client_id);
+            free(*out_key_id);
+            cleanse_free(*out_secret);
+            *out_client_id = *out_key_id = *out_secret = NULL;
+            return refused;
+        }
+    }
+
+    /* A generated secret begins with its key's ID */
+    const char *secret = *out_secret;
+    if (!*out_key_id && secret && strlen(secret) > 33 && secret[32] == '.' &&
+        strspn(secret, "0123456789abcdefABCDEF") == 32) {
+        *out_key_id = malloc(33);
+        if (*out_key_id) snprintf(*out_key_id, 33, "%.32s", secret);
+    }
+    return NULL;
+}
+
+/*
  * A client_id that is a URL, at /token or /revoke. The credential presented already names
  * the client row, so there's no lookup by URL: the client is the one the code's claims or
  * the token's row names, and the URL must be that client's document's. The setting must
@@ -367,10 +453,17 @@ HttpResponse *token_handler(const HttpRequest *req) {
         return response_oauth_error(400, "invalid_request", "grant_type parameter is required");
     }
 
-    /* Parse client_id */
-    char *client_id_str = form_get_param(body, "client_id");
+    /* The client's credentials, by whichever method it used */
+    char *client_id_str = NULL, *auth_key_id = NULL, *auth_secret = NULL;
+    HttpResponse *cred_err = client_credentials(req, body, &client_id_str, &auth_key_id, &auth_secret);
+    if (cred_err) {
+        free(grant_type);
+        return cred_err;
+    }
     if (!client_id_str) {
         free(grant_type);
+        free(auth_key_id);
+        cleanse_free(auth_secret);
         return response_oauth_error(400, "invalid_request", "client_id parameter is required");
     }
 
@@ -382,11 +475,15 @@ HttpResponse *token_handler(const HttpRequest *req) {
         free(client_id_str);
         if (url_err) {
             free(grant_type);
+            free(auth_key_id);
+            cleanse_free(auth_secret);
             return url_err;
         }
     } else if (hex_to_bytes(client_id_str, client_id, sizeof(client_id)) != 0) {
         free(grant_type);
         free(client_id_str);
+        free(auth_key_id);
+        cleanse_free(auth_secret);
         return response_oauth_error(400, "invalid_request", "Invalid client_id format");
     } else {
         free(client_id_str);
@@ -400,8 +497,9 @@ HttpResponse *token_handler(const HttpRequest *req) {
         char *redirect_uri = form_get_param(body, "redirect_uri");
         char *code_verifier = form_get_param(body, "code_verifier");
         char *resource = form_get_param(body, "resource");  /* RFC 8707 */
-        char *client_key_id_str = form_get_param(body, "client_key_id");
-        char *client_secret = form_get_param(body, "client_secret");
+        char *client_key_id_str = auth_key_id;
+        char *client_secret = auth_secret;
+        auth_key_id = auth_secret = NULL;
 
         if (!code || !redirect_uri) {
             free(grant_type);
@@ -476,8 +574,9 @@ HttpResponse *token_handler(const HttpRequest *req) {
         char *refresh_token = form_get_param(body, "refresh_token");
         char *scope = form_get_param(body, "scope");
         char *resource = form_get_param(body, "resource");  /* RFC 8707 */
-        char *client_key_id_str = form_get_param(body, "client_key_id");
-        char *client_secret = form_get_param(body, "client_secret");
+        char *client_key_id_str = auth_key_id;
+        char *client_secret = auth_secret;
+        auth_key_id = auth_secret = NULL;
 
         if (!refresh_token) {
             free(grant_type);
@@ -555,8 +654,9 @@ HttpResponse *token_handler(const HttpRequest *req) {
 
     } else if (strcmp(grant_type, "client_credentials") == 0) {
         /* Client credentials grant (RFC 6749 Section 4.4) */
-        char *client_key_id_str = form_get_param(body, "client_key_id");
-        char *client_secret = form_get_param(body, "client_secret");
+        char *client_key_id_str = auth_key_id;
+        char *client_secret = auth_secret;
+        auth_key_id = auth_secret = NULL;
         char *scope = form_get_param(body, "scope");
         char *resource = form_get_param(body, "resource");  /* RFC 8707 */
 
@@ -636,6 +736,8 @@ HttpResponse *token_handler(const HttpRequest *req) {
 
     } else {
         free(grant_type);
+        free(auth_key_id);
+        cleanse_free(auth_secret);
         return response_oauth_error(400, "unsupported_grant_type",
                                      "Supported grant types: authorization_code, refresh_token, client_credentials");
     }
@@ -667,12 +769,11 @@ int oauth_metadata_init(void) {
         return -1;
     }
 
-    /* Only what a standards-following client can use. The confidential clients'
-       client_key_id and client_secret have no registered method name, so the secret
-       methods and client_credentials aren't listed. token_endpoint_auth_methods_supported
-       and revocation_endpoint_auth_methods_supported are, because left out each means
-       client_secret_basic (RFC 8414 Section 2). Introspection's methods are left out,
-       which means "determined by other means": its credentials are a resource server's. */
+    /* Only what a standards-following client can use. A confidential client's secret
+       works by client_secret_basic and client_secret_post, a generated one naming its own
+       key (client_credentials); client_key_id is this server's own addition, which needs
+       no name here. Introspection's methods are left out, which means "determined by
+       other means": its credentials are a resource server's. */
     static const char *const endpoints[][2] = {
         { "authorization_endpoint", "/authorize" },
         { "token_endpoint", "/token" },
@@ -696,10 +797,10 @@ int oauth_metadata_init(void) {
     jsonbuf_appendf(jb,
         ",\"response_types_supported\":[\"code\"]"
         ",\"response_modes_supported\":[\"query\"]"
-        ",\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"]"
+        ",\"grant_types_supported\":[\"authorization_code\",\"refresh_token\",\"client_credentials\"]"
         ",\"code_challenge_methods_supported\":[\"S256\"]"
-        ",\"token_endpoint_auth_methods_supported\":[\"none\"]"
-        ",\"revocation_endpoint_auth_methods_supported\":[\"none\"]"
+        ",\"token_endpoint_auth_methods_supported\":[\"none\",\"client_secret_basic\",\"client_secret_post\"]"
+        ",\"revocation_endpoint_auth_methods_supported\":[\"none\",\"client_secret_basic\",\"client_secret_post\"]"
         ",\"authorization_response_iss_parameter_supported\":true");
     /* MCP clients send their document's URL as client_id only where this is advertised.
        Here a URL signs in only once the operator has registered it; one that isn't gets a
@@ -1810,10 +1911,11 @@ HttpResponse *revoke_handler(const HttpRequest *req) {
      * clients — a public client holds no secret, so demanding one here would leave it
      * permanently unable to revoke its own tokens (RFC 7009 Section 2.1 expects a
      * public client to identify itself with client_id alone). */
+    char *client_id_str = NULL, *client_key_id_str = NULL, *client_secret = NULL;
+    HttpResponse *cred_err = client_credentials(req, body, &client_id_str, &client_key_id_str,
+                                                &client_secret);
+    if (cred_err) return cred_err;
     char *token = form_get_param(body, "token");
-    char *client_id_str = form_get_param(body, "client_id");
-    char *client_key_id_str = form_get_param(body, "client_key_id");
-    char *client_secret = form_get_param(body, "client_secret");
 
     /* Parse optional parameter */
     char *token_type_hint = form_get_param(body, "token_type_hint");

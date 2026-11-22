@@ -880,6 +880,31 @@ static int introspect_active(const char *token, const char *rs, const char *key,
     return active;
 }
 
+/* The status of a token-endpoint form, the reply's body in body */
+static int token_form(const char *path, const char *form, char *body, size_t size) {
+    Reply r = request("POST", path, NULL, NULL, "application/x-www-form-urlencoded", form);
+    int status = r.status;
+    if (body) snprintf(body, size, "%s", r.body ? r.body : "");
+    reply_free(&r);
+    return status;
+}
+
+/* "Authorization: Basic ..." for an ID and a secret, in standard base64 with padding, as
+   an off-the-shelf OAuth library sends it (each part is URL-encoded first; these need none
+   but what the caller does) */
+static void basic_header(const char *id, const char *secret, char *out, size_t size) {
+    char plain[512], b64[768];
+    snprintf(plain, sizeof(plain), "%s:%s", id, secret);
+    size_t n = crypto_base64url_encode((const unsigned char *)plain, strlen(plain), b64, sizeof(b64) - 4);
+    for (size_t i = 0; i < n; i++) {
+        if (b64[i] == '-') b64[i] = '+';
+        else if (b64[i] == '_') b64[i] = '/';
+    }
+    while (n % 4) b64[n++] = '=';
+    b64[n] = '\0';
+    snprintf(out, size, "Authorization: Basic %s\r\n", b64);
+}
+
 /*
  * A confidential client authenticates with its key and gets a token for the
  * resource server it's linked to. Introspection answers only that server, a
@@ -939,6 +964,46 @@ static int test_client_credentials(void) {
     if (introspect_active(token, rs_a, ka, sa) != 1) FAIL("RS A sees its own token inactive");
     if (introspect_active(token, rs_b, kb, sb) != 0) FAIL("RS B can see RS A's token");
     printf("✓ a client_credentials token introspects active for its server only\n");
+
+    /* 1b. The standard methods, as off-the-shelf libraries send them. A generated secret
+           begins with its key's ID, so client_secret_post needs no client_key_id, and
+           client_secret_basic sends only the ID and the secret, each URL-decoded first.
+           One method per request, and a wrong secret is invalid_client. The metadata
+           says so. */
+    if (strncmp(cs, ck, 32) != 0 || cs[32] != '.') FAIL("a generated secret doesn't begin with its key ID");
+    char header[1024], encoded[256];
+    snprintf(form, sizeof(form), "grant_type=client_credentials&client_id=%s&client_secret=%s", svc, cs);
+    int post = token_form("/token", form, NULL, 0);
+    basic_header(svc, cs, header, sizeof(header));
+    r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded", "grant_type=client_credentials");
+    int basic = r.status;
+    reply_free(&r);
+    snprintf(encoded, sizeof(encoded), "%.32s%%2E%s", cs, cs + 33);
+    basic_header(svc, encoded, header, sizeof(header));
+    r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded", "grant_type=client_credentials");
+    int basic_decoded = r.status;
+    reply_free(&r);
+    basic_header(svc, cs, header, sizeof(header));
+    snprintf(form, sizeof(form), "grant_type=client_credentials&client_secret=%s", cs);
+    r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded", form);
+    int two_methods = r.status;
+    reply_free(&r);
+    snprintf(encoded, sizeof(encoded), "%.33swrong", cs);
+    basic_header(svc, encoded, header, sizeof(header));
+    r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded", "grant_type=client_credentials");
+    int wrong = r.status, wrong_client = r.body && strstr(r.body, "invalid_client") != NULL;
+    reply_free(&r);
+    r = request("GET", "/.well-known/oauth-authorization-server", NULL, NULL, NULL, NULL);
+    int listed = r.body && strstr(r.body, "\"client_secret_basic\",\"client_secret_post\"]") &&
+                 strstr(r.body, "\"refresh_token\",\"client_credentials\"]");
+    reply_free(&r);
+    if (post != 200 || basic != 200 || basic_decoded != 200 || two_methods != 400 ||
+        wrong != 401 || !wrong_client || !listed) {
+        FAIL("client_secret_post answered %d, client_secret_basic %d, with its parts URL-encoded "
+             "%d, both at once %d, a wrong secret %d, and the metadata lists them: %d",
+             post, basic, basic_decoded, two_methods, wrong, listed);
+    }
+    printf("✓ client_secret_basic and client_secret_post work with a generated secret alone\n");
 
     /* A check that fails says nothing about the token: no answer, not "inactive" */
     db_handle_t *conn = db_pool_get_connection();
@@ -2920,15 +2985,6 @@ static int consent_link(const char *page, const char *verdict, char *out, size_t
         if (strstr(out, want)) return 0;
     }
     return -1;
-}
-
-/* The status of a token-endpoint form, the reply's body in body */
-static int token_form(const char *path, const char *form, char *body, size_t size) {
-    Reply r = request("POST", path, NULL, NULL, "application/x-www-form-urlencoded", form);
-    int status = r.status;
-    if (body) snprintf(body, size, "%s", r.body ? r.body : "");
-    reply_free(&r);
-    return status;
 }
 
 /* The config the tests loaded is theirs to change: g_config is const for the server's code */

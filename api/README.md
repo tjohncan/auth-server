@@ -1061,12 +1061,14 @@ or is already revoked. Success means an active key was revoked by this call.
 
 API key management for confidential client authentication.
 
+<a id="client-keys"></a>
 **POST /api/admin/client-keys**
 Create new client API key (confidential clients only).
 
 Body:
 - `client_id` (required) - Client UUID (must be confidential type)
-- `secret` (optional) - User-provided secret (if omitted, generates secure 32-byte token)
+- `secret` (optional) - User-provided secret. If omitted, one is generated: `<key id>.<random>`,
+  32 random bytes after the key's ID, so the secret alone names its key ([Client authentication](#client-authentication))
 - `note` (optional) - Description
 
 Response: Same format as resource server keys (with generated secret shown once, 
@@ -1306,6 +1308,23 @@ only, and `resource` works as for any client. With `client_id_documents` off, a 
 - `authorization_code` - Exchange authorization code for tokens
 - `refresh_token` - Refresh access token
 - `client_credentials` - Machine-to-machine authentication
+
+#### Client authentication
+
+A confidential client authenticates by any of these, at `/token` and `/revoke`, one per
+request (RFC 6749 Section 2.3):
+- **`client_secret_basic`**: `Authorization: Basic base64(client_id ":" client_secret)`, each
+  part URL-encoded first (RFC 6749 Section 2.3.1), which the server decodes. `client_id` can
+  then be left out of the form; if it's there, it must be the same.
+- **`client_secret_post`**: `client_id` and `client_secret` in the form.
+- **`client_key_id` and `client_secret` in the form**: this server's own form, which any key
+  works with.
+
+A generated secret ([`POST /api/admin/client-keys`](#client-keys)) begins with its key's ID,
+`<key id>.<random>`, so the two standard methods find the key from the secret alone. A secret
+the caller chose has no such prefix, and needs `client_key_id`. Basic credentials alongside a
+`client_secret` in the form are `invalid_request`; ones that don't decode, or don't match, are
+`invalid_client` (401).
 
 **Token Format**:
 - **Access tokens**: ES256-signed JWTs (JSON Web Tokens) with cryptographic signatures
@@ -1634,10 +1653,10 @@ memory.
   "introspection_endpoint": "https://auth.example.com/introspect",
   "response_types_supported": ["code"],
   "response_modes_supported": ["query"],
-  "grant_types_supported": ["authorization_code", "refresh_token"],
+  "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
   "code_challenge_methods_supported": ["S256"],
-  "token_endpoint_auth_methods_supported": ["none"],
-  "revocation_endpoint_auth_methods_supported": ["none"],
+  "token_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
+  "revocation_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
   "authorization_response_iss_parameter_supported": true
 }
 ```
@@ -1647,10 +1666,10 @@ MCP clients read to decide whether to send their document's URL as `client_id`. 
 operator registered signs in ([A client ID that is a URL](#a-client-id-that-is-a-url)): auth-server
 never fetches one.
 
-It lists only what a client following the standards can use. A confidential client here
-authenticates with `client_key_id` and `client_secret` in the form body, which no registered
-method name describes, so neither those clients' method nor the `client_credentials` grant is
-listed; both work as [`POST /token`](#post-token) describes. Introspection's credentials are a resource server's, as
+It lists only what a client following the standards can use. A public client sends no secret
+(`none`); a confidential one sends its secret by HTTP Basic or in the form
+([Client authentication](#client-authentication)), and `client_key_id` is this server's own
+addition, which needs no name here. Introspection's credentials are a resource server's, as
 [`POST /introspect`](#post-introspect) describes; leaving its methods out of the document says
 exactly that, "determined by other means" (RFC 8414 Section 2).
 

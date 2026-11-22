@@ -809,16 +809,16 @@ int admin_create_client_key(db_handle_t *db,
                              long long user_account_pin,
                              long long organization_key_pin,
                              const unsigned char *client_id,
+                             const unsigned char *key_id,
                              const char *secret,
-                             const char *note,
-                             unsigned char *out_key_id) {
-    if (!db || !client_id || !secret || !out_key_id) {
+                             const char *note) {
+    if (!db || !client_id || !key_id || !secret) {
         log_error("Invalid arguments to admin_create_client_key");
         return -1;
     }
 
-    int rc = client_key_create(db, user_account_pin, organization_key_pin,
-                          client_id, secret, note, out_key_id);
+    int rc = client_key_create_with_id(db, user_account_pin, organization_key_pin,
+                                       client_id, key_id, secret, note);
     if (rc != 0) return rc;
 
     return 0;
