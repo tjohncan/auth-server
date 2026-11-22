@@ -306,6 +306,12 @@ HttpResponse *add_email_handler(const HttpRequest *req);
 /* DELETE /api/user/emails - Remove email from current user */
 HttpResponse *delete_email_handler(const HttpRequest *req);
 
+/* GET /api/user/connected-apps - The MCP agents the user has connected */
+HttpResponse *connected_apps_handler(const HttpRequest *req);
+
+/* DELETE /api/user/connected-apps - Disconnect one: revoke the user's grants for it */
+HttpResponse *delete_connected_app_handler(const HttpRequest *req);
+
 /* POST /api/user/emails/set-primary - Set primary email */
 HttpResponse *set_primary_email_handler(const HttpRequest *req);
 

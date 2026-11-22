@@ -2224,6 +2224,68 @@ curl -X DELETE http://localhost:8080/api/user/emails \
 
 ---
 
+### GET /api/user/connected-apps
+
+The MCP agents the current user has connected: those signed in with their document's URL
+([A client ID that is a URL](#a-client-id-that-is-a-url)) that the user holds a live refresh
+token for. A refresh token is live when it isn't revoked, isn't expired, and is the newest of
+its grant. The account page lists them.
+
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
+
+**Success Response** (200 OK):
+```json
+{
+  "connected_apps": [
+    {
+      "client_id": "8c2f0e1d4b5a49c7a1e2f3d4c5b6a798",
+      "url": "https://claude.ai/oauth/claude-code-client-metadata",
+      "client_name": "Claude Code",
+      "resource_server": "Example MCP",
+      "connected_at": 1763800000
+    }
+  ]
+}
+```
+
+`url`'s host is who the operator registered; `client_name` is the app's own name for itself.
+`connected_at` is the Unix time of the oldest live grant. At most 100 are listed, the oldest
+first.
+
+---
+
+### DELETE /api/user/connected-apps
+
+Disconnect an MCP agent: revoke every grant the current user holds for it, with its refresh
+tokens and the access tokens issued from them. The agent signs in again only through a new
+consent.
+
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
+
+**Request Body**:
+```json
+{
+  "client_id": "8c2f0e1d4b5a49c7a1e2f3d4c5b6a798"
+}
+```
+
+**Success Response** (200 OK):
+```json
+{
+  "message": "App disconnected"
+}
+```
+
+**Error Responses**:
+- **400 Bad Request** (no `client_id`, or not hex)
+- **404 Not Found** (not an agent signed in by its URL: other clients' tokens end at their own
+  sign-out or revocation)
+- **500 Internal Server Error** (the server failed; nothing is revoked)
+
+Idempotent: an agent with no grant left answers 200 as well.
+
+---
+
 ### POST /api/user/emails/set-primary
 
 Set or clear the primary email for the current user.

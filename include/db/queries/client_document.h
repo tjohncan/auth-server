@@ -138,6 +138,31 @@ int client_document_redirect_uri_allowed(db_handle_t *db, long long document_pin
 int client_document_url_by_client_id(db_handle_t *db, const unsigned char *client_id,
                                      char *out_url, size_t url_size);
 
+/* An agent a user has connected: a document client they hold a live refresh token for */
+typedef struct {
+    unsigned char client_id[16];
+    long long client_pin;
+    char url[256];
+    char client_name[256];
+    char resource_name[256];
+    long long connected_at;          /* Unix time of the oldest live refresh token */
+} client_document_connected_t;
+
+/*
+ * The agents a user has connected, oldest first, at most max: the document clients they
+ * hold a live refresh token for (not revoked, the newest of its chain, not expired).
+ * Returns 0 with them (the caller frees *out), or -1.
+ */
+int client_document_connected_apps(db_handle_t *db, long long user_account_pin, int max,
+                                   client_document_connected_t **out, int *out_count);
+
+/*
+ * The document client a user disconnects, by its UUID: its pin if it's a document
+ * client, 0 found, 1 not a document client, -1 failed
+ */
+int client_document_pin_by_client_id(db_handle_t *db, const unsigned char *client_id,
+                                     long long *out_client_pin);
+
 /*
  * The document client a token belongs to, by the token's SHA-256 hex: a refresh token,
  * or, unless refresh_only, an access token too. 0 found (out_client_id and out_url set),

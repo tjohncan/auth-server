@@ -3053,6 +3053,44 @@ static int url_sign_in_checks(void) {
         FAIL("revoking answered %d, and refreshing after %d", revoked, after_revoke);
     }
 
+    /* 5b. Connected apps: the Allow link again gives a second code (harmless, as the plan
+           says), and its grant shows the agent in the account; disconnecting it revokes
+           the grant, and an ordinary client can't be disconnected this way */
+    r = request("GET", link, g_admin_cookie, CLICKED, NULL, NULL);
+    c = r.location ? strstr(r.location, "?code=") : NULL;
+    code[0] = '\0';
+    if (c) snprintf(code, sizeof(code), "%.*s", (int)strcspn(c + 6, "&"), c + 6);
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int second = token_form("/token", form, body, sizeof(body));
+    char *rt3 = json_get_string(body, "refresh_token");
+    r = request("GET", "/api/user/connected-apps", g_admin_cookie, NULL, NULL, NULL);
+    int listed = r.status == 200 && r.body && strstr(r.body, client) &&
+                 strstr(r.body, "\"url\":\"" CLAUDE_DOC_URL "\"") && strstr(r.body, "Signin MCP");
+    reply_free(&r);
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\"}", client);
+    r = request("DELETE", "/api/user/connected-apps", g_admin_cookie, NULL, "application/json", json);
+    int disconnected = r.status;
+    reply_free(&r);
+    r = request("GET", "/api/user/connected-apps", g_admin_cookie, NULL, NULL, NULL);
+    int emptied = r.status == 200 && r.body && strstr(r.body, "\"connected_apps\":[]");
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt3 ? rt3 : "", SIGNIN_URL_ENC);
+    free(rt3);
+    int after_disconnect = token_form("/token", form, NULL, 0);
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\"}", g_ui_client);
+    r = request("DELETE", "/api/user/connected-apps", g_admin_cookie, NULL, "application/json", json);
+    int ordinary = r.status;
+    reply_free(&r);
+    if (second != 200 || !listed || disconnected != 200 || !emptied || after_disconnect != 400 ||
+        ordinary != 404) {
+        FAIL("a second code exchanged %d, listed %d, disconnecting answered %d, emptied %d, its "
+             "refresh after %d, and an ordinary client %d", second, listed, disconnected, emptied,
+             after_disconnect, ordinary);
+    }
+
     /* 6. The document client's UUID can't sign in the ordinary way, which has no consent */
     snprintf(target, sizeof(target), SIGNIN_QUERY, client, SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
     r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
@@ -3094,6 +3132,7 @@ static int url_sign_in_checks(void) {
     printf("✓ consent is refused tampered, in another session, unclicked, prefetched or not last\n");
     printf("✓ its codes and tokens are its own: another URL, a secret or a revoked token is refused\n");
     printf("✓ an unregistered URL gets a page, and the agent's UUID can't skip consent\n");
+    printf("✓ the account lists the connected agent, and disconnecting it revokes its grant\n");
     return 0;
 }
 

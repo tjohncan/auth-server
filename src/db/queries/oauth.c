@@ -1842,6 +1842,75 @@ int oauth_revoke_token(db_handle_t *db,
     return 0;
 }
 
+int oauth_revoke_user_client_grants(db_handle_t *db, long long user_account_pin,
+                                    long long client_pin) {
+    if (db_execute_trusted(db, BEGIN_WRITE) != 0) {
+        log_error("Failed to begin revoking a user's grants for a client");
+        return -1;
+    }
+
+    /* Each grant once: generation 1 has no origin, so it is its own */
+    const char *origins_sql =
+        "SELECT DISTINCT coalesce(origin_refresh_token_id, id) FROM " TBL_REFRESH_TOKEN " "
+        "WHERE user_account_pin = " P"1 AND client_pin = " P"2 AND is_revoked = " BOOL_FALSE;
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, origins_sql) != 0) {
+        log_error("Failed to prepare the lookup of a user's grants for a client");
+        db_execute_trusted(db, "ROLLBACK");
+        return -1;
+    }
+    db_bind_int64(stmt, 1, user_account_pin);
+    db_bind_int64(stmt, 2, client_pin);
+
+    unsigned char (*origins)[16] = NULL;
+    int count = 0, capacity = 0, rc;
+    while ((rc = db_step(stmt)) == DB_ROW) {
+        if (db_column_bytes(stmt, 0) != 16) {
+            rc = -1;
+            break;
+        }
+        if (count == capacity) {
+            int grown = capacity ? capacity * 2 : 8;
+            void *more = realloc(origins, (size_t)grown * sizeof(*origins));
+            if (!more) {
+                rc = -1;
+                break;
+            }
+            origins = more;
+            capacity = grown;
+        }
+        memcpy(origins[count++], db_column_blob(stmt, 0), 16);
+    }
+    db_finalize(stmt);
+    if (rc != DB_DONE) {
+        free(origins);
+        db_execute_trusted(db, "ROLLBACK");
+        log_error("Error reading a user's grants for a client");
+        return -1;
+    }
+
+    int refresh_revoked = 0, access_revoked = 0;
+    for (int i = 0; i < count; i++) {
+        int r = 0, a = 0;
+        if (revoke_grant(db, origins[i], NULL, &r, &a) != 0) {
+            free(origins);
+            db_execute_trusted(db, "ROLLBACK");
+            return -1;  /* logged */
+        }
+        refresh_revoked += r;
+        access_revoked += a;
+    }
+    free(origins);
+    if (db_execute_trusted(db, "COMMIT") != 0) {
+        db_execute_trusted(db, "ROLLBACK");
+        log_error("Failed to commit revoking a user's grants for a client");
+        return -1;
+    }
+    log_info("Revoked a user's %d grant(s) for a client: %d refresh, %d access token(s)",
+             count, refresh_revoked, access_revoked);
+    return count;
+}
+
 int oauth_revoke_token_chain(db_handle_t *db,
                               const unsigned char *origin_id,
                               int is_authorization_code,

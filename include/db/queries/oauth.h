@@ -516,6 +516,16 @@ int oauth_revoke_token(db_handle_t *db,
                        long long client_pin);
 
 /*
+ * Revoke every grant a user holds for a client, as when the user disconnects an app:
+ * each grant's refresh tokens and the access tokens issued from them (revoke_grant), in
+ * one transaction.
+ *
+ * Returns: how many grants were revoked (0 if the user held none), or -1 on error
+ */
+int oauth_revoke_user_client_grants(db_handle_t *db, long long user_account_pin,
+                                    long long client_pin);
+
+/*
  * Revoke entire token chain from replay attack detection
  *
  * When a replay attack is detected (authorization code or refresh token reuse),

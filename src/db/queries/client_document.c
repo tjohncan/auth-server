@@ -558,6 +558,92 @@ int client_document_by_token(db_handle_t *db, const char *token_hash, int refres
     return -1;
 }
 
+int client_document_connected_apps(db_handle_t *db, long long user_account_pin, int max,
+                                   client_document_connected_t **out, int *out_count) {
+    *out = NULL;
+    *out_count = 0;
+    /* By idx_refresh_token_user_client. A grant's newest refresh token is the one not
+       exchanged; an older one, exchanged, doesn't make a connection of its own. */
+    const char *sql =
+        "SELECT C.id, C.pin, D.url, C.display_name, MIN(RS.display_name), "
+        UNIX_TS("MIN(T.issued_at)") " "
+        "FROM " TBL_REFRESH_TOKEN " T "
+        "JOIN " TBL_CLIENT " C ON C.pin = T.client_pin "
+        "JOIN " TBL_CLIENT_DOCUMENT " D ON D.client_pin = C.pin "
+        "JOIN " TBL_CLIENT_RESOURCE_SERVER " L ON L.client_pin = C.pin "
+        "JOIN " TBL_RESOURCE_SERVER " RS ON RS.pin = L.resource_server_pin "
+        "WHERE T.user_account_pin = " P"1 AND T.is_revoked = " BOOL_FALSE " "
+        "AND T.is_exchanged = " BOOL_FALSE " "
+        "AND (T.expected_expiry IS NULL OR T.expected_expiry > " NOW ") "
+        "GROUP BY C.id, C.pin, D.url, C.display_name "
+        "ORDER BY MIN(T.issued_at) "
+        "LIMIT " P"2";
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare a user's connected apps");
+        return -1;
+    }
+    db_bind_int64(stmt, 1, user_account_pin);
+    db_bind_int(stmt, 2, max);
+
+    client_document_connected_t *apps = calloc((size_t)(max > 0 ? max : 1), sizeof(*apps));
+    if (!apps) {
+        db_finalize(stmt);
+        log_error("Failed to allocate a user's connected apps");
+        return -1;
+    }
+    int count = 0, rc;
+    while ((rc = db_step(stmt)) == DB_ROW && count < max) {
+        client_document_connected_t *a = &apps[count];
+        if (db_column_bytes(stmt, 0) != 16) {
+            rc = -1;
+            break;
+        }
+        memcpy(a->client_id, db_column_blob(stmt, 0), 16);
+        a->client_pin = db_column_int64(stmt, 1);
+        const char *url = (const char *)db_column_text(stmt, 2);
+        const char *name = (const char *)db_column_text(stmt, 3);
+        const char *resource = (const char *)db_column_text(stmt, 4);
+        str_copy(a->url, sizeof(a->url), url ? url : "");
+        str_copy(a->client_name, sizeof(a->client_name), name ? name : "");
+        str_copy(a->resource_name, sizeof(a->resource_name), resource ? resource : "");
+        a->connected_at = db_column_int64(stmt, 5);
+        count++;
+    }
+    db_finalize(stmt);
+    if (rc != DB_DONE && rc != DB_ROW) {
+        free(apps);
+        log_error("Error reading a user's connected apps");
+        return -1;
+    }
+    *out = apps;
+    *out_count = count;
+    return 0;
+}
+
+int client_document_pin_by_client_id(db_handle_t *db, const unsigned char *client_id,
+                                     long long *out_client_pin) {
+    const char *sql =
+        "SELECT C.pin FROM " TBL_CLIENT " C "
+        "JOIN " TBL_CLIENT_DOCUMENT " D ON D.client_pin = C.pin WHERE C.id = " P"1";
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the document client lookup by ID");
+        return -1;
+    }
+    db_bind_blob(stmt, 1, client_id, 16);
+    int rc = db_step(stmt);
+    if (rc == DB_ROW) {
+        *out_client_pin = db_column_int64(stmt, 0);
+        db_finalize(stmt);
+        return 0;
+    }
+    db_finalize(stmt);
+    if (rc == DB_DONE) return 1;
+    log_error("Error looking up a document client by ID");
+    return -1;
+}
+
 int client_document_url_of(db_handle_t *db, long long client_pin, char *out_url, size_t url_size) {
     const char *sql = "SELECT url FROM " TBL_CLIENT_DOCUMENT " WHERE client_pin = " P"1";
     db_stmt_t *stmt = NULL;

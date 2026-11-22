@@ -59,6 +59,8 @@ void register_routes(Router *router) {
     router_add(router, HTTP_GET, "/api/user/emails", emails_handler);
     router_add(router, HTTP_POST, "/api/user/emails", add_email_handler);
     router_add(router, HTTP_DELETE, "/api/user/emails", delete_email_handler);
+    router_add(router, HTTP_GET, "/api/user/connected-apps", connected_apps_handler);
+    router_add(router, HTTP_DELETE, "/api/user/connected-apps", delete_connected_app_handler);
     router_add(router, HTTP_POST, "/api/user/emails/set-primary", set_primary_email_handler);
 #ifdef EMAIL_SUPPORT
     router_add(router, HTTP_POST, "/email-verification-token", create_email_verification_token_handler);

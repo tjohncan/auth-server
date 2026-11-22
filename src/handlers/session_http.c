@@ -8,6 +8,7 @@
 #include "db/db_pool.h"
 #include "db/queries/user.h"
 #include "db/queries/oauth.h"
+#include "db/queries/client_document.h"
 #include "db/queries/mfa.h"
 #include "crypto/password.h"
 #include "crypto/random.h"
@@ -652,6 +653,85 @@ cleanup:
  * Removes an email address from the authenticated user's account.
  * Idempotent: returns success even if the email was already gone.
  */
+/*
+ * GET /api/user/connected-apps
+ *
+ * The MCP agents the user has connected: the document clients they hold a live refresh
+ * token for. Each with its client ID, the URL it signed in with, its own name for itself,
+ * the resource server, and when it was connected (Unix time).
+ */
+HttpResponse *connected_apps_handler(const HttpRequest *req) {
+    db_handle_t *db = db_pool_get_connection();
+    if (!db) {
+        log_error("Failed to get database connection");
+        return response_json_error(500, "Internal server error");
+    }
+
+    oauth_session_info_t session;
+    HttpResponse *auth_err = session_require(req, db, SESSION_MFA_IF_REQUIRED, &session);
+    if (auth_err) return auth_err;
+
+    client_document_connected_t *apps = NULL;
+    int count = 0;
+    if (client_document_connected_apps(db, session.user_account_pin, 100, &apps, &count) != 0) {
+        return response_json_error(500, "Failed to get connected apps");
+    }
+
+    JsonBuf *jb = jsonbuf_new(1024 + (size_t)count * 1024);
+    jsonbuf_appendf(jb, "{\"connected_apps\":[");
+    for (int i = 0; i < count; i++) {
+        char id_hex[33];
+        bytes_to_hex(apps[i].client_id, 16, id_hex, sizeof(id_hex));
+        jsonbuf_appendf(jb, "%s{\"client_id\":\"%s\",\"url\":\"", i > 0 ? "," : "", id_hex);
+        jsonbuf_append_escaped(jb, apps[i].url);
+        jsonbuf_appendf(jb, "\",\"client_name\":\"");
+        jsonbuf_append_escaped(jb, apps[i].client_name);
+        jsonbuf_appendf(jb, "\",\"resource_server\":\"");
+        jsonbuf_append_escaped(jb, apps[i].resource_name);
+        jsonbuf_appendf(jb, "\",\"connected_at\":%lld}", apps[i].connected_at);
+    }
+    jsonbuf_appendf(jb, "]}");
+    free(apps);
+    return jsonbuf_to_response(jb, 200);
+}
+
+/*
+ * DELETE /api/user/connected-apps
+ *
+ * Disconnect an agent: revoke every grant the user holds for it, its refresh tokens and
+ * the access tokens issued from them. Body: {"client_id":"<hex>"}. 404 if it isn't an
+ * agent the user can disconnect (not a document client); 200 even if no grant was left.
+ */
+HttpResponse *delete_connected_app_handler(const HttpRequest *req) {
+    HttpResponse *ct_err = require_content_type(req, "application/json");
+    if (ct_err) return ct_err;
+
+    db_handle_t *db = db_pool_get_connection();
+    if (!db) {
+        log_error("Failed to get database connection");
+        return response_json_error(500, "Internal server error");
+    }
+
+    oauth_session_info_t session;
+    HttpResponse *auth_err = session_require(req, db, SESSION_MFA_IF_REQUIRED, &session);
+    if (auth_err) return auth_err;
+
+    char *id_hex = req->body ? json_get_string(req->body, "client_id") : NULL;
+    unsigned char client_id[16];
+    int parsed = id_hex && hex_to_bytes(id_hex, client_id, sizeof(client_id)) == 0;
+    free(id_hex);
+    if (!parsed) return response_json_error(400, "client_id required: the app's client ID");
+
+    long long client_pin = 0;
+    int found = client_document_pin_by_client_id(db, client_id, &client_pin);
+    if (found < 0) return response_json_error(500, "Internal server error");  /* logged */
+    if (found > 0) return response_json_error(404, "No such connected app");
+
+    int revoked = oauth_revoke_user_client_grants(db, session.user_account_pin, client_pin);
+    if (revoked < 0) return response_json_error(500, "Failed to disconnect the app");
+    return response_json_ok("{\"message\":\"App disconnected\"}");
+}
+
 HttpResponse *delete_email_handler(const HttpRequest *req) {
     HttpResponse *ct_err = require_content_type(req, "application/json");
     if (ct_err) return ct_err;
