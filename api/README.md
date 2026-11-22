@@ -1294,6 +1294,14 @@ curl -X POST http://localhost:8080/login \
 
 OAuth2 token endpoint (RFC 6749 Section 3.2). Exchanges authorization codes or refresh tokens for access tokens.
 
+A `client_id` that is a URL ([A client ID that is a URL](#a-client-id-that-is-a-url)) is found
+through the credential: the code's or the refresh token's client must be the one that URL is
+registered as, or the grant is `invalid_grant`. Such a client authenticates with nothing: a
+`client_secret`, a `client_key_id` or an `Authorization` header is `invalid_client` (401), as
+the Client ID Metadata Document draft requires. It has `authorization_code` and `refresh_token`
+only, and `resource` works as for any client. With `client_id_documents` off, a URL is
+`invalid_client`.
+
 **Supported Grant Types**:
 - `authorization_code` - Exchange authorization code for tokens
 - `refresh_token` - Refresh access token
@@ -1554,6 +1562,43 @@ Location: https://app.example.com/callback?error=server_error&error_description=
 {"error": "Internal server error"}
 ```
 
+#### A client ID that is a URL
+
+With `client_id_documents` on, `client_id` may be the `https` URL of an MCP agent's client
+document that the operator registered for a resource server
+([`POST /api/admin/client-documents`](#post-apiadminclient-documents)). The request must then
+name `resource`, the resource server's `address`: the URL and the resource name the
+registration. `redirect_uri` must be one of the document's, exactly, or a loopback one on any
+port. The agent's client UUID can't sign in on its own, since it has no redirect URIs of the
+ordinary kind.
+
+Every such sign-in asks the user. Once the user is signed in, `/authorize` answers **200** with
+a consent page. It leads with the client ID's host, which is what the operator registered. It
+shows the document's `client_name` labeled as the app's own name for itself, and where the
+sign-in finishes: the redirect URI's host, or, for a loopback or custom-scheme redirect URI, a
+program on this computer, with a warning that nothing can prove which. Then come the resource
+server and the scopes asked for.
+
+Allow and Deny are links back to the same request with `consent=<token>` appended. The token
+holds for this browser's session, this exact request and ten minutes. It must be the request's
+last parameter, and its only `consent`, and the request must come from a click: `Sec-Fetch-Site: same-origin` and
+`Sec-Fetch-User: ?1`, with no `Sec-Purpose`, which current browsers send on a user's click and
+not on a script's navigation or a prefetch. Allow answers with a code as usual; Deny with
+`error=access_denied`. A second click on Allow within the ten minutes gets a second code, for
+the same client, redirect URI and PKCE challenge, so only the verifier the first one needs can
+redeem it.
+
+- **400 Bad Request**, a page, and no redirect: the URL and the resource name no active
+  registration. Nothing vouches for its redirect URI, so the page says the app isn't registered
+  here.
+- **400 Bad Request** (JSON): `resource` missing, a `consent` parameter that isn't last or comes
+  twice, one without a click, or a token that's out of date, tampered with, or another
+  session's or request's.
+- **500 Internal Server Error**: the lookup failed, or two registrations answered for the pair,
+  which registration and the organization API keep from happening.
+
+With the setting off, a URL `client_id` is an unknown client.
+
 **Authorization Code**:
 - Format: Stateless JWT signed with HMAC-SHA256
 - Lifetime: 60 seconds
@@ -1596,6 +1641,11 @@ memory.
   "authorization_response_iss_parameter_supported": true
 }
 ```
+
+With `client_id_documents` on, it also says `"client_id_metadata_document_supported": true`, which
+MCP clients read to decide whether to send their document's URL as `client_id`. Only a URL the
+operator registered signs in ([A client ID that is a URL](#a-client-id-that-is-a-url)): auth-server
+never fetches one.
 
 It lists only what a client following the standards can use. A confidential client here
 authenticates with `client_key_id` and `client_secret` in the form body, which no registered
@@ -1661,6 +1711,10 @@ curl http://localhost:8080/.well-known/jwks.json
 ### POST /revoke
 
 OAuth2 token revocation endpoint (RFC 7009). Allows clients to revoke access or refresh tokens.
+
+A `client_id` that is a URL ([A client ID that is a URL](#a-client-id-that-is-a-url)) is found
+through the token, as at [`POST /token`](#post-token). A token that isn't that URL's client's is
+answered as any token that isn't the client's: 200, with nothing revoked.
 
 **Security**: Confidential clients must authenticate (`client_key_id` + `client_secret`). Public
 clients identify themselves with `client_id` alone — they hold no secret, and requiring one would

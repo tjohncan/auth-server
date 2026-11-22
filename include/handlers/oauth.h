@@ -63,6 +63,10 @@ void oauth_authorize_response_free(oauth_authorize_response_t *resp);
  *   code_challenge_method - PKCE method: "S256" (NULL if no PKCE)
  *   state           - State parameter from client (CSRF protection, optional)
  *   session_token   - Browser session token from cookie
+ *   document_pin    - For a client named by its document's URL, the document (its
+ *                     redirect URIs are the document's); 0 for a client named by its ID
+ *   consent         - For a document client, the user's answer on the consent page: 1
+ *                     allowed, -1 declined, 0 not asked yet. Ignored for any other client.
  *   out_response    - Output: Authorization response (caller must free)
  *
  * Returns: 0 on success,
@@ -72,7 +76,9 @@ void oauth_authorize_response_free(oauth_authorize_response_t *resp);
  *          -4 if client not found or redirect_uri not registered (do NOT redirect),
  *          -5 if user is not linked to this client (access denied),
  *          -6 if the server failed before redirect_uri was trusted (do NOT redirect),
- *          -7 if the server failed after it was
+ *          -7 if the server failed after it was,
+ *          -8 if a document client's consent is still to be asked,
+ *          -9 if the user declined it
  */
 int oauth_authorize(db_handle_t *db,
                     const unsigned char *client_id,
@@ -82,6 +88,8 @@ int oauth_authorize(db_handle_t *db,
                     const char *code_challenge_method,
                     const char *state,
                     const char *session_token,
+                    long long document_pin,
+                    int consent,
                     oauth_authorize_response_t *out_response);
 
 /*

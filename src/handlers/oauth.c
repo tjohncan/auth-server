@@ -5,6 +5,7 @@
 #include "handlers/oauth.h"
 #include "db/queries/oauth.h"
 #include "db/queries/client.h"
+#include "db/queries/client_document.h"
 #include "db/db_sql.h"
 #include "crypto/random.h"
 #include "crypto/hmac.h"
@@ -168,6 +169,8 @@ int oauth_authorize(db_handle_t *db,
                     const char *code_challenge_method,
                     const char *state,
                     const char *session_token,
+                    long long document_pin,
+                    int consent,
                     oauth_authorize_response_t *out_response) {
     if (!db || !client_id || !out_response) {
         log_error("Invalid arguments to oauth_authorize");
@@ -186,8 +189,11 @@ int oauth_authorize(db_handle_t *db,
     }
 
     /* Step 2: Validate redirect_uri is registered for client (an empty one never is),
-       a loopback one on any port */
-    int uri_valid = redirect_uri ? oauth_redirect_uri_allowed(db, client.pin, redirect_uri) : 0;
+       a loopback one on any port. A document client's are its document's, and it has
+       none in client_redirect_uri, so its UUID can't sign in without its consent. */
+    int uri_valid = !redirect_uri ? 0
+        : document_pin > 0 ? client_document_redirect_uri_allowed(db, document_pin, redirect_uri)
+        : oauth_redirect_uri_allowed(db, client.pin, redirect_uri);
     if (uri_valid < 0) return -6;  /* logged */
     if (uri_valid != 1) {
         log_info("Redirect URI not registered for client");
@@ -272,6 +278,15 @@ int oauth_authorize(db_handle_t *db,
                                "0123456789-_") != 43) {
         log_info("PKCE code_challenge isn't an S256 challenge (43 base64url characters)");
         return -1;
+    }
+
+    /* Step 8b: A document client asks the user first, every time: the operator vouched
+       for the URL, and the user says whether this sign-in is theirs (the handler renders
+       the page, and checks the answer it links back with) */
+    if (document_pin > 0 && consent == 0) return -8;
+    if (document_pin > 0 && consent < 0) {
+        log_info("The user declined a document client's sign-in");
+        return -9;
     }
 
     /* Step 9: Get signing key for auth request JWTs */

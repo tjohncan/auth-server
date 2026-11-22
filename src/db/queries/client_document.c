@@ -4,8 +4,12 @@
 #include "util/json.h"
 #include "util/log.h"
 #include "util/str.h"
+#include "util/validation.h"
 #include <stdlib.h>
 #include <string.h>
+
+/* More than a document can list (16), so a list that doesn't fit is a fault, not a cut */
+#define CLIENT_DOCUMENT_LISTED_MAX 32
 
 int client_document_resource_server(db_handle_t *db, const unsigned char *resource_server_id,
                                     long long *out_resource_server_pin,
@@ -407,6 +411,151 @@ int client_document_redirect_uri_remove(db_handle_t *db, long long document_pin,
         return -1;
     }
     return 0;
+}
+
+int client_document_resolve(db_handle_t *db, const char *url, const char *resource,
+                            client_document_signin_t *out) {
+    memset(out, 0, sizeof(*out));
+    const char *sql =
+        "SELECT C.id, D.pin, C.display_name, RS.display_name "
+        "FROM " TBL_CLIENT_DOCUMENT " D "
+        "JOIN " TBL_CLIENT " C ON C.pin = D.client_pin "
+        "JOIN " TBL_CLIENT_RESOURCE_SERVER " L ON L.client_pin = C.pin "
+        "JOIN " TBL_RESOURCE_SERVER " RS ON RS.pin = L.resource_server_pin "
+        "JOIN " TBL_ORGANIZATION " O ON O.pin = C.organization_pin "
+        "WHERE D.url = " P"1 AND RS.address = " P"2 AND C.is_active = " BOOL_TRUE " "
+        "AND RS.is_active = " BOOL_TRUE " AND O.is_active = " BOOL_TRUE " "
+        "LIMIT 2";
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the URL client lookup");
+        return -1;
+    }
+    db_bind_text(stmt, 1, url, -1);
+    db_bind_text(stmt, 2, resource, -1);
+
+    int rc = db_step(stmt);
+    if (rc == DB_DONE) {
+        db_finalize(stmt);
+        return 1;
+    }
+    if (rc != DB_ROW || db_column_bytes(stmt, 0) != 16) {
+        db_finalize(stmt);
+        log_error("Error looking up a URL client");
+        return -1;
+    }
+    memcpy(out->client_id, db_column_blob(stmt, 0), 16);
+    out->document_pin = db_column_int64(stmt, 1);
+    const char *client_name = (const char *)db_column_text(stmt, 2);
+    const char *resource_name = (const char *)db_column_text(stmt, 3);
+    str_copy(out->client_name, sizeof(out->client_name), client_name ? client_name : "");
+    str_copy(out->resource_name, sizeof(out->resource_name), resource_name ? resource_name : "");
+
+    rc = db_step(stmt);
+    db_finalize(stmt);
+    if (rc == DB_ROW) {
+        log_error("A URL and a resource address name two clients: refused, none picked");
+        memset(out, 0, sizeof(*out));
+        return 2;
+    }
+    if (rc != DB_DONE) {
+        log_error("Error finishing the URL client lookup");
+        memset(out, 0, sizeof(*out));
+        return -1;
+    }
+    return 0;
+}
+
+int client_document_redirect_uri_allowed(db_handle_t *db, long long document_pin,
+                                         const char *redirect_uri) {
+    const char *exact_sql =
+        "SELECT 1 FROM " TBL_CLIENT_DOCUMENT_REDIRECT_URI " "
+        "WHERE client_document_pin = " P"1 AND redirect_uri = " P"2";
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, exact_sql) != 0) {
+        log_error("Failed to prepare the document redirect URI check");
+        return -1;
+    }
+    db_bind_int64(stmt, 1, document_pin);
+    db_bind_text(stmt, 2, redirect_uri, -1);
+    int rc = exists(stmt, "a document's redirect URI");
+    if (rc != 0) return rc;
+
+    /* RFC 8252 Section 7.3, as for an ordinary client: a loopback redirect URI matches
+       one listed with any port, or none. Only a URI the exact match missed gets here. */
+    if (!redirect_uri_is_loopback(redirect_uri)) return 0;
+    char **listed = NULL;
+    int count = 0;
+    if (client_document_redirect_uris(db, document_pin, CLIENT_DOCUMENT_LISTED_MAX,
+                                      &listed, &count) != 0) {
+        return -1;
+    }
+    int match = 0;
+    for (int i = 0; i < count && !match; i++) {
+        match = redirect_uri_loopback_match(redirect_uri, listed[i]);
+    }
+    json_free_string_array(listed, count);
+    return match;
+}
+
+int client_document_url_by_client_id(db_handle_t *db, const unsigned char *client_id,
+                                     char *out_url, size_t url_size) {
+    const char *sql =
+        "SELECT D.url FROM " TBL_CLIENT_DOCUMENT " D "
+        "JOIN " TBL_CLIENT " C ON C.pin = D.client_pin WHERE C.id = " P"1";
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the URL lookup for a client's code");
+        return -1;
+    }
+    db_bind_blob(stmt, 1, client_id, 16);
+    int rc = db_step(stmt);
+    if (rc == DB_ROW) {
+        const char *url = (const char *)db_column_text(stmt, 0);
+        str_copy(out_url, url_size, url ? url : "");
+        db_finalize(stmt);
+        return 0;
+    }
+    db_finalize(stmt);
+    if (rc == DB_DONE) return 1;
+    log_error("Error looking up the URL for a client's code");
+    return -1;
+}
+
+int client_document_by_token(db_handle_t *db, const char *token_hash, int refresh_only,
+                             unsigned char *out_client_id, char *out_url, size_t url_size) {
+    const char *refresh_sql =
+        "SELECT C.id, D.url FROM " TBL_REFRESH_TOKEN " T "
+        "JOIN " TBL_CLIENT " C ON C.pin = T.client_pin "
+        "JOIN " TBL_CLIENT_DOCUMENT " D ON D.client_pin = C.pin WHERE T.token = " P"1";
+    const char *either_sql =
+        "SELECT C.id, D.url FROM " TBL_REFRESH_TOKEN " T "
+        "JOIN " TBL_CLIENT " C ON C.pin = T.client_pin "
+        "JOIN " TBL_CLIENT_DOCUMENT " D ON D.client_pin = C.pin WHERE T.token = " P"1 "
+        "UNION ALL "
+        "SELECT C.id, D.url FROM " TBL_ACCESS_TOKEN " T "
+        "JOIN " TBL_CLIENT " C ON C.pin = T.client_pin "
+        "JOIN " TBL_CLIENT_DOCUMENT " D ON D.client_pin = C.pin WHERE T.token = " P"2 "
+        "LIMIT 1";
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, refresh_only ? refresh_sql : either_sql) != 0) {
+        log_error("Failed to prepare the token's URL client lookup");
+        return -1;
+    }
+    db_bind_text(stmt, 1, token_hash, -1);
+    if (!refresh_only) db_bind_text(stmt, 2, token_hash, -1);
+    int rc = db_step(stmt);
+    if (rc == DB_ROW && db_column_bytes(stmt, 0) == 16) {
+        const char *url = (const char *)db_column_text(stmt, 1);
+        memcpy(out_client_id, db_column_blob(stmt, 0), 16);
+        str_copy(out_url, url_size, url ? url : "");
+        db_finalize(stmt);
+        return 0;
+    }
+    db_finalize(stmt);
+    if (rc == DB_DONE) return 1;
+    log_error("Error looking up a token's URL client");
+    return -1;
 }
 
 int client_document_url_of(db_handle_t *db, long long client_pin, char *out_url, size_t url_size) {

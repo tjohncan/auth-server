@@ -1,7 +1,8 @@
 #ifndef UTIL_TEMPLATE_H
 #define UTIL_TEMPLATE_H
 
-#define MAX_TEMPLATE_SUBS 4
+/* The most placeholders a page fills: the consent page (authorize-consent.html) has seven */
+#define MAX_TEMPLATE_SUBS 8
 
 /*
  * In-memory template engine

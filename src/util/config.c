@@ -558,6 +558,17 @@ static void set_config_value(config_t *config, const char *key, const char *valu
         }
     }
 
+    else if (strcmp(key, "client_id_documents") == 0) {
+        if (strcmp(value, "true") == 0 || strcmp(value, "1") == 0) {
+            config->client_id_documents = 1;
+        } else if (strcmp(value, "false") == 0 || strcmp(value, "0") == 0) {
+            config->client_id_documents = 0;
+        } else {
+            log_warn("Invalid client_id_documents value '%s', must be true/false or 1/0. Keeping current: %d",
+                    value, config->client_id_documents);
+        }
+    }
+
     /* Database cleaner settings */
     else if (strcmp(key, "cleaner_enabled") == 0) {
         if (strcmp(value, "true") == 0 || strcmp(value, "1") == 0) {
@@ -1035,6 +1046,21 @@ static void apply_env_overrides(config_t *config) {
         }
     }
 
+    /* CLIENT_ID_DOCUMENTS */
+    env_value = getenv("AUTH_CLIENT_ID_DOCUMENTS");
+    if (env_value && *env_value) {
+        if (strcmp(env_value, "true") == 0 || strcmp(env_value, "1") == 0) {
+            config->client_id_documents = 1;
+            log_info("Config override from AUTH_CLIENT_ID_DOCUMENTS: enabled");
+        } else if (strcmp(env_value, "false") == 0 || strcmp(env_value, "0") == 0) {
+            config->client_id_documents = 0;
+            log_info("Config override from AUTH_CLIENT_ID_DOCUMENTS: disabled");
+        } else {
+            log_warn("Invalid AUTH_CLIENT_ID_DOCUMENTS value '%s', must be true/false or 1/0. "
+                     "Keeping current: %d", env_value, config->client_id_documents);
+        }
+    }
+
     /* CLEANER_ENABLED */
     env_value = getenv("AUTH_CLEANER_ENABLED");
     if (env_value && *env_value) {
@@ -1323,6 +1349,7 @@ config_t *config_load(const char *config_file) {
 
     /* OAuth2 token limits */
     config->max_access_token_ttl_seconds = DEFAULT_MAX_ACCESS_TOKEN_TTL_SECONDS;
+    config->client_id_documents = 0;  /* off until the operator registers documents */
 
     /* JWT settings */
     config->jwt_clock_skew_seconds = DEFAULT_JWT_CLOCK_SKEW_SECONDS;

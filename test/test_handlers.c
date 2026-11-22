@@ -2891,6 +2891,229 @@ static int test_client_documents(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Signing in with a document's URL as the client ID
+ * ============================================================================ */
+
+#define SIGNIN_URL_ENC "https%3A%2F%2Fclaude.ai%2Foauth%2Fclaude-code-client-metadata"
+#define SIGNIN_RS_ENC "https%3A%2F%2Fmcp.signin.example%2Fmcp"
+#define SIGNIN_REDIRECT_ENC "http%3A%2F%2Flocalhost%3A54321%2Fcallback"
+/* A sign-in's /authorize, for the client ID (encoded) given first; the redirect URI and
+   the resource follow it as arguments, since their encoding holds '%' */
+#define SIGNIN_QUERY "/authorize?response_type=code&client_id=%s&redirect_uri=%s&state=s1" \
+                     "&code_challenge=" PKCE_CHALLENGE "&code_challenge_method=S256" \
+                     "&scope=read&resource=%s"
+#define CLICKED "Sec-Fetch-Site: same-origin\r\nSec-Fetch-User: ?1\r\n"
+
+/* The link on a consent page whose token carries verdict, its &amp; unescaped: 0 or -1 */
+static int consent_link(const char *page, const char *verdict, char *out, size_t size) {
+    char want[32];
+    snprintf(want, sizeof(want), "consent=%s.", verdict);
+    for (const char *p = page; (p = strstr(p, "href=\"")) != NULL; p += 6) {
+        const char *end = strchr(p + 6, '"');
+        if (!end) return -1;
+        size_t n = 0;
+        for (const char *q = p + 6; q < end && n + 1 < size; ) {
+            if (strncmp(q, "&amp;", 5) == 0) { out[n++] = '&'; q += 5; } else { out[n++] = *q++; }
+        }
+        out[n] = '\0';
+        if (strstr(out, want)) return 0;
+    }
+    return -1;
+}
+
+/* The status of a token-endpoint form, the reply's body in body */
+static int token_form(const char *path, const char *form, char *body, size_t size) {
+    Reply r = request("POST", path, NULL, NULL, "application/x-www-form-urlencoded", form);
+    int status = r.status;
+    if (body) snprintf(body, size, "%s", r.body ? r.body : "");
+    reply_free(&r);
+    return status;
+}
+
+/* The config the tests loaded is theirs to change: g_config is const for the server's code */
+static void set_client_id_documents(int on) {
+    ((config_t *)g_config)->client_id_documents = on;
+}
+
+static int url_sign_in_checks(void) {
+    char json[1024], rs[33], target[2048], link[4096], body[4096], form[4096];
+
+    /* 0. The metadata says MCP clients may send their URL */
+    Reply r = request("GET", "/.well-known/oauth-authorization-server", NULL, NULL, NULL, NULL);
+    int advertised = r.body && strstr(r.body, "\"client_id_metadata_document_supported\":true") != NULL;
+    reply_free(&r);
+    if (!advertised) FAIL("the metadata doesn't advertise client_id_metadata_document_supported");
+
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"signin_mcp\","
+             "\"display_name\":\"Signin MCP\",\"address\":\"https://mcp.signin.example/mcp\"}", g_org_id);
+    if (admin_create("/api/admin/resource-servers", json, "id", rs, sizeof(rs)) != 0) return 1;
+    char doc[1024], query[320], client[33] = "";
+    claude_doc(doc, sizeof(doc), "Claude <script>x</script>", "\"http://localhost/callback\"");
+    snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", rs);
+    if (register_status(query, doc, body, sizeof(body)) != 200) FAIL("registering for sign-in: %s", body);
+    char *id = json_get_string(body, "client_id");
+    if (id) snprintf(client, sizeof(client), "%s", id);
+    free(id);
+
+    /* 1. Consent: the client ID's host first, the document's name escaped, and the warning
+          for a redirect to a program on this computer */
+    snprintf(target, sizeof(target), SIGNIN_QUERY, SIGNIN_URL_ENC, SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int page_status = r.status;
+    snprintf(body, sizeof(body), "%s", r.body ? r.body : "");
+    reply_free(&r);
+    int host_first = strstr(body, "<h1>claude.ai</h1>") != NULL;
+    int name_escaped = strstr(body, "Claude &lt;script&gt;x&lt;/script&gt;") && !strstr(body, "<script>");
+    int warned = strstr(body, "a program on this computer") != NULL;
+    if (page_status != 200 || !host_first || !name_escaped || !warned ||
+        consent_link(body, "allow", link, sizeof(link)) != 0) {
+        FAIL("the consent page answered %d (host first %d, name escaped %d, warned %d): %s",
+             page_status, host_first, name_escaped, warned, strstr(body, "<body>"));
+    }
+    char deny[4096];
+    if (consent_link(body, "deny", deny, sizeof(deny)) != 0) FAIL("no Deny link on the consent page");
+
+    /* 2. Refused, each without a redirect: a tampered token, a click a browser didn't vouch
+          for, a parameter after consent, and the token in another session */
+    char tampered[4096];
+    snprintf(tampered, sizeof(tampered), "%s", link);
+    /* Inside the MAC: its last character also carries bits a decoder drops */
+    size_t inside = strlen(tampered) - 10;
+    tampered[inside] = tampered[inside] == 'A' ? 'g' : 'A';
+    char after[4200];
+    snprintf(after, sizeof(after), "%s&x=1", link);
+    struct { const char *target, *cookie, *headers; } refused[] = {
+        { tampered, g_admin_cookie, CLICKED },
+        { link, g_admin_cookie, "Sec-Fetch-Site: same-origin\r\n" },
+        { link, g_admin_cookie, CLICKED "Sec-Purpose: prefetch\r\n" },
+        { after, g_admin_cookie, CLICKED },
+        { link, "__Host-session=0123456789abcdef", CLICKED },
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        r = request("GET", refused[i].target, refused[i].cookie, refused[i].headers, NULL, NULL);
+        int status = r.status, redirected = r.location != NULL;
+        reply_free(&r);
+        if (status != 400 || redirected) FAIL("consent %zu answered %d%s, not 400", i, status,
+                                              redirected ? " with a redirect" : "");
+    }
+
+    /* 3. Deny: access_denied at the redirect URI */
+    r = request("GET", deny, g_admin_cookie, CLICKED, NULL, NULL);
+    int denied = r.status == 302 && r.location && strstr(r.location, "error=access_denied");
+    reply_free(&r);
+    if (!denied) FAIL("Deny didn't answer access_denied");
+
+    /* 4. Allow: a code at the redirect URI, with state and iss */
+    r = request("GET", link, g_admin_cookie, CLICKED, NULL, NULL);
+    char code[2048] = "";
+    const char *c = r.location ? strstr(r.location, "?code=") : NULL;
+    if (c) snprintf(code, sizeof(code), "%.*s", (int)strcspn(c + 6, "&"), c + 6);
+    int allowed = r.status == 302 && code[0] && strncmp(r.location, "http://localhost:54321/callback?", 32) == 0 &&
+                  strstr(r.location, "&state=s1") && strstr(r.location, "&iss=");
+    reply_free(&r);
+    if (!allowed) FAIL("Allow didn't answer a code with state and iss");
+
+    /* 5. The code under another URL is refused, and under its own exchanges; the refresh
+          token then rotates without resource, and revoked, refreshes no more. A URL client
+          that sends a secret is invalid_client. */
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC,
+             "https%3A%2F%2Fevil.example%2Fclient");
+    int other_url = token_form("/token", form, body, sizeof(body));
+    int other_refused = other_url == 400 && strstr(body, "invalid_grant") != NULL;
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER "&resource=%s", code, SIGNIN_REDIRECT_ENC,
+             SIGNIN_URL_ENC, SIGNIN_RS_ENC);
+    int exchanged = token_form("/token", form, body, sizeof(body));
+    char *rt = json_get_string(body, "refresh_token");
+    if (!other_refused || exchanged != 200 || !rt) {
+        free(rt);
+        FAIL("the code under another URL answered %d, and under its own %d: %s", other_url, exchanged, body);
+    }
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s"
+             "&client_secret=x", rt, SIGNIN_URL_ENC);
+    int with_secret = token_form("/token", form, NULL, 0);
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s", rt,
+             SIGNIN_URL_ENC);
+    free(rt);
+    int refreshed = token_form("/token", form, body, sizeof(body));
+    char *rt2 = json_get_string(body, "refresh_token");
+    if (with_secret != 401 || refreshed != 200 || !rt2) {
+        free(rt2);
+        FAIL("a refresh with a secret answered %d, and without resource %d: %s", with_secret, refreshed, body);
+    }
+    snprintf(form, sizeof(form), "token=%s&client_id=%s", rt2, SIGNIN_URL_ENC);
+    int revoked = token_form("/revoke", form, NULL, 0);
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s", rt2,
+             SIGNIN_URL_ENC);
+    free(rt2);
+    int after_revoke = token_form("/token", form, NULL, 0);
+    if (revoked != 200 || after_revoke != 400) {
+        FAIL("revoking answered %d, and refreshing after %d", revoked, after_revoke);
+    }
+
+    /* 6. The document client's UUID can't sign in the ordinary way, which has no consent */
+    snprintf(target, sizeof(target), SIGNIN_QUERY, client, SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int by_uuid = r.status, uuid_redirected = r.location != NULL;
+    reply_free(&r);
+    if (by_uuid != 400 || uuid_redirected) FAIL("the document client's UUID answered %d", by_uuid);
+
+    /* 7. A URL nobody registered gets the page that says so, never a redirect */
+    snprintf(target, sizeof(target), SIGNIN_QUERY, "https%3A%2F%2Fother.example%2Fclient",
+             SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int unregistered = r.status == 400 && !r.location && r.body && strstr(r.body, "https://other.example/client");
+    reply_free(&r);
+    if (!unregistered) FAIL("an unregistered URL didn't get its page");
+
+    /* 8. The lookup failing is the server's failure, not an unknown client */
+    db_handle_t *conn = db_pool_get_connection();
+    if (db_execute_direct(conn, HIDE_TABLE(SECURITY_, "client_document")) != 0) FAIL("could not hide documents");
+    snprintf(target, sizeof(target), SIGNIN_QUERY, SIGNIN_URL_ENC, SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int failed = r.status;
+    reply_free(&r);
+    if (db_execute_direct(conn, SHOW_TABLE(SECURITY_, "client_document")) != 0) FAIL("could not show documents");
+    if (failed != 500) FAIL("a failed URL lookup answered %d", failed);
+
+    /* 9. With the setting off, a URL is no client at all */
+    set_client_id_documents(0);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int off_authorize = r.status;
+    reply_free(&r);
+    int off_token = token_form("/token", "grant_type=refresh_token&refresh_token=x&client_id=" SIGNIN_URL_ENC,
+                               body, sizeof(body));
+    set_client_id_documents(1);
+    if (off_authorize != 400 || off_token != 400 || !strstr(body, "invalid_client")) {
+        FAIL("with the setting off /authorize answered %d and /token %d", off_authorize, off_token);
+    }
+
+    printf("✓ a registered agent signs in by its URL, only with the user's consent\n");
+    printf("✓ consent is refused tampered, in another session, unclicked, prefetched or not last\n");
+    printf("✓ its codes and tokens are its own: another URL, a secret or a revoked token is refused\n");
+    printf("✓ an unregistered URL gets a page, and the agent's UUID can't skip consent\n");
+    return 0;
+}
+
+/*
+ * An agent the operator registered signs in with its document's URL as client_id, and
+ * the user consents on a page that leads with the URL's host. The consent link's token
+ * holds for this session and this request only, on a click a browser vouches for. Its
+ * codes and refresh tokens are redeemed under that URL alone, and the agent's client
+ * UUID can't sign in past consent. With client_id_documents off, a URL is no client.
+ */
+static int test_url_sign_in(void) {
+    printf("\n=== Signing in by a document's URL ===\n");
+    int was = g_config->client_id_documents;
+    set_client_id_documents(1);
+    int rc = oauth_metadata_init() != 0 ? 1 : url_sign_in_checks();
+    set_client_id_documents(was);
+    if (oauth_metadata_init() != 0) rc = 1;
+    return rc;
+}
+
 /*
  * A password's length is checked where it arrives, before anything is made,
  * and a refused one answers 400 with the reason. Bootstrap and create-user
@@ -3477,6 +3700,7 @@ int main(void) {
                  test_failed_mfa_completion() ||
                  test_operator_addresses() ||
                  test_client_documents() ||
+                 test_url_sign_in() ||
                  test_password_length() ||
 #ifdef EMAIL_SUPPORT
                  test_email_links() ||

@@ -102,9 +102,48 @@ int client_document_redirect_uri_remove(db_handle_t *db, long long document_pin,
 
 /*
  * Whether a client is a document client, and its URL if it is: 0 it is (out_url set),
- * 1 it isn't, -1 failed. Read by the organization API's guard, and where a URL client
- * presents a credential.
+ * 1 it isn't, -1 failed. Read by the organization API's guard.
  */
 int client_document_url_of(db_handle_t *db, long long client_pin, char *out_url, size_t url_size);
+
+/* A sign-in's URL client, as /authorize finds it */
+typedef struct {
+    unsigned char client_id[16];     /* the client row's UUID, which tokens carry */
+    long long document_pin;
+    char client_name[256];           /* the document's client_name, as registered */
+    char resource_name[256];         /* the resource server's display_name */
+} client_document_signin_t;
+
+/*
+ * The registration a URL and a resource address name, if the client, the resource server
+ * and the organization are active: 0 found, 1 not, 2 if two answer (registration and the
+ * organization API keep a pair to one row, so that's a fault, and none is picked), -1
+ * failed. The one query /authorize adds for a URL client.
+ */
+int client_document_resolve(db_handle_t *db, const char *url, const char *resource,
+                            client_document_signin_t *out);
+
+/*
+ * Whether a redirect URI is one of the document's: an exact match, or a loopback one on
+ * any port (redirect_uri_loopback_match), as oauth_redirect_uri_allowed answers for an
+ * ordinary client. 1 yes, 0 no, -1 failed.
+ */
+int client_document_redirect_uri_allowed(db_handle_t *db, long long document_pin,
+                                         const char *redirect_uri);
+
+/*
+ * The URL of a document client, by the client's UUID: 0 found (out_url set), 1 not a
+ * document client, -1 failed. For an authorization code, whose claims name the client.
+ */
+int client_document_url_by_client_id(db_handle_t *db, const unsigned char *client_id,
+                                     char *out_url, size_t url_size);
+
+/*
+ * The document client a token belongs to, by the token's SHA-256 hex: a refresh token,
+ * or, unless refresh_only, an access token too. 0 found (out_client_id and out_url set),
+ * 1 no such token or not a document client's, -1 failed.
+ */
+int client_document_by_token(db_handle_t *db, const char *token_hash, int refresh_only,
+                             unsigned char *out_client_id, char *out_url, size_t url_size);
 
 #endif /* DB_QUERIES_CLIENT_DOCUMENT_H */

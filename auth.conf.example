@@ -165,6 +165,16 @@ machine_secret_pattern = ^.{32,}$
 # Default: 5097600 (59 days)
 max_access_token_ttl_seconds = 5097600
 
+# Client ID Metadata Documents: an MCP agent signs in with a client ID that is the URL
+# of its own client document, once the operator has registered that document for a
+# resource server (POST /api/admin/client-documents; see api/README.md). This turns on
+# that path at /authorize and /token, and client_id_metadata_document_supported in the
+# metadata, which MCP clients read to decide whether to send their URL. A URL the
+# operator hasn't registered is refused as an unknown client: auth-server never fetches
+# one. An existing database needs the client_document tables first (sql/README.md).
+# Default: false
+client_id_documents = false
+
 # JWT clock skew tolerance (in seconds)
 # Allows tokens to be accepted if expired within this tolerance window
 # Default: 0 (strict validation, recommended for single-server deployments)

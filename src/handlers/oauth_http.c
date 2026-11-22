@@ -7,12 +7,17 @@
 #include "db/db_pool.h"
 #include "db/queries/oauth.h"
 #include "db/queries/client.h"
+#include "db/queries/client_document.h"
+#include "handlers/client_document.h"
 #include "db/queries/resource_server.h"
 #include "db/queries/user.h"
 #include "db/queries/mfa.h"
 #include "crypto/signing_keys.h"
 #include "crypto/jwt.h"
 #include "crypto/random.h"
+#include "crypto/hmac.h"
+#include "crypto/sha256.h"
+#include "util/template.h"
 #include "util/log.h"
 #include "util/data.h"
 #include "util/str.h"
@@ -227,6 +232,99 @@ static HttpResponse *grant_not_credential(int rc) {
 }
 
 /*
+ * A client_id that is a URL, at /token or /revoke. The credential presented already names
+ * the client row, so there's no lookup by URL: the client is the one the code's claims or
+ * the token's row names, and the URL must be that client's document's. The setting must
+ * be on, and a URL client sends no client authentication (CIMD: one whose auth method is
+ * none and sends any is refused with invalid_client).
+ *
+ * Returns: NULL to go on, or the response to give
+ */
+static HttpResponse *url_client_refused(const HttpRequest *req, const char *body) {
+    if (!g_config->client_id_documents) {
+        return response_oauth_error(400, "invalid_client", "Client not found");
+    }
+    char *secret = form_get_param(body, "client_secret");
+    char *key_id = form_get_param(body, "client_key_id");
+    int authenticates = secret || key_id || http_request_get_header(req, "Authorization");
+    cleanse_free(secret);
+    free(key_id);
+    if (authenticates) {
+        log_info("A URL client sent client authentication");
+        return response_oauth_error(401, "invalid_client",
+                                    "A client identified by its URL sends no client authentication");
+    }
+    return NULL;
+}
+
+/* The URL client a token belongs to, its URL checked: 0 with out_client_id set, 1 if it's
+   no document client's token or another URL's (logged), -1 if the lookup failed */
+static int url_client_by_token(db_handle_t *db, const char *token, int refresh_only,
+                               const char *url, unsigned char *out_client_id) {
+    char hash[SHA256_HEX_LENGTH];
+    char registered[CLIENT_DOCUMENT_URL_MAX + 1];
+    if (crypto_sha256_hex(token, strlen(token), hash, sizeof(hash)) != 0) {
+        log_error("Failed to hash a URL client's token");
+        return -1;
+    }
+    int rc = client_document_by_token(db, hash, refresh_only, out_client_id, registered,
+                                      sizeof(registered));
+    if (rc != 0) return rc;
+    if (strcmp(registered, url) != 0) {
+        log_warn("A token presented with a URL client_id that isn't its client's");
+        return 1;
+    }
+    return 0;
+}
+
+/* At /token: the client a URL client_id stands for, through the grant's credential */
+static HttpResponse *url_client_at_token(db_handle_t *db, const HttpRequest *req, const char *body,
+                                         const char *grant_type, const char *url,
+                                         unsigned char *out_client_id) {
+    HttpResponse *refused = url_client_refused(req, body);
+    if (refused) return refused;
+
+    if (strcmp(grant_type, "authorization_code") == 0) {
+        char *code = form_get_param(body, "code");
+        if (!code) {
+            return response_oauth_error(400, "invalid_request",
+                                        "code and redirect_uri required for authorization_code grant");
+        }
+        signing_key_t *key = NULL;
+        if (signing_key_get_or_rotate(db, SIGNING_KEY_AUTH_REQUEST, &key) != 0) {
+            cleanse_free(code);
+            log_error("Failed to get the auth request key for a URL client's code");
+            return response_json_error(500, "Internal server error");
+        }
+        auth_request_claims_t claims;
+        int decoded = jwt_decode_auth_request(code, key->current_secret, key->prior_secret, &claims);
+        signing_key_free(key);
+        cleanse_free(code);
+        if (decoded != 0) return response_oauth_error(400, "invalid_grant", "Invalid authorization code");
+
+        char registered[CLIENT_DOCUMENT_URL_MAX + 1];
+        int rc = client_document_url_by_client_id(db, claims.client_id, registered, sizeof(registered));
+        if (rc < 0) return response_json_error(500, "Internal server error");  /* logged */
+        if (rc != 0 || strcmp(registered, url) != 0) {
+            log_warn("A code presented with a URL client_id that isn't its client's");
+            return response_oauth_error(400, "invalid_grant", "Invalid authorization code");
+        }
+        memcpy(out_client_id, claims.client_id, 16);
+        return NULL;
+    }
+    if (strcmp(grant_type, "refresh_token") == 0) {
+        char *token = form_get_param(body, "refresh_token");
+        if (!token) return response_oauth_error(400, "invalid_request", "refresh_token parameter is required");
+        int rc = url_client_by_token(db, token, 1, url, out_client_id);
+        cleanse_free(token);
+        if (rc < 0) return response_json_error(500, "Internal server error");  /* logged */
+        return rc == 0 ? NULL : response_oauth_error(400, "invalid_grant", "Invalid refresh token");
+    }
+    return response_oauth_error(400, "unauthorized_client",
+                                "A client identified by its URL signs in with authorization_code only");
+}
+
+/*
  * POST /token
  *
  * OAuth2 token endpoint (RFC 6749 Section 3.2)
@@ -276,14 +374,23 @@ HttpResponse *token_handler(const HttpRequest *req) {
         return response_oauth_error(400, "invalid_request", "client_id parameter is required");
     }
 
-    /* Decode client_id from hex */
+    /* Decode client_id from hex, or find the client a URL stands for, through the grant's
+       credential. The prefix decides, so the hex path costs nothing more. */
     unsigned char client_id[16];
-    if (hex_to_bytes(client_id_str, client_id, sizeof(client_id)) != 0) {
+    if (strncmp(client_id_str, "https://", 8) == 0) {
+        HttpResponse *url_err = url_client_at_token(db, req, body, grant_type, client_id_str, client_id);
+        free(client_id_str);
+        if (url_err) {
+            free(grant_type);
+            return url_err;
+        }
+    } else if (hex_to_bytes(client_id_str, client_id, sizeof(client_id)) != 0) {
         free(grant_type);
         free(client_id_str);
         return response_oauth_error(400, "invalid_request", "Invalid client_id format");
+    } else {
+        free(client_id_str);
     }
-    free(client_id_str);
 
     HttpResponse *resp = NULL;
 
@@ -593,7 +700,14 @@ int oauth_metadata_init(void) {
         ",\"code_challenge_methods_supported\":[\"S256\"]"
         ",\"token_endpoint_auth_methods_supported\":[\"none\"]"
         ",\"revocation_endpoint_auth_methods_supported\":[\"none\"]"
-        ",\"authorization_response_iss_parameter_supported\":true}");
+        ",\"authorization_response_iss_parameter_supported\":true");
+    /* MCP clients send their document's URL as client_id only where this is advertised.
+       Here a URL signs in only once the operator has registered it; one that isn't gets a
+       page saying so (authorize_handler). */
+    if (g_config->client_id_documents) {
+        jsonbuf_appendf(jb, ",\"client_id_metadata_document_supported\":true");
+    }
+    jsonbuf_appendf(jb, "}");
     if (jb->error) {
         jsonbuf_free(jb);
         log_error("Failed to build the authorization server metadata");
@@ -722,6 +836,259 @@ static HttpResponse *authorize_error_redirect(const char *redirect_uri, const ch
 }
 
 /* ============================================================================
+ * Clients named by their document's URL, and their consent
+ * ========================================================================== */
+
+/* A page from templates/, with values the caller has escaped already */
+static HttpResponse *html_page(int status, const char *name, const char **keys,
+                               const char **vals, int n) {
+    char *html = template_render_pairs(name, keys, vals, n);
+    HttpResponse *resp = html ? http_response_new(status) : NULL;
+    if (!resp) {
+        free(html);
+        log_error("Failed to render %s", name);
+        return response_json_error(500, "Internal server error");
+    }
+    http_response_set_header(resp, "Content-Type", CONTENT_TYPE_HTML);
+    http_response_set_header(resp, "Cache-Control", "no-store");
+    http_response_set_body_owned(resp, html, strlen(html));
+    return resp;
+}
+
+/* text, HTML-escaped into out (an attribute's value too); "" if it doesn't fit */
+static const char *escaped(const char *text, char *out, size_t size) {
+    if (str_html_escape(out, size, text) == 0) out[0] = '\0';
+    return out;
+}
+
+/* The host of an https URL, read plainly: after "https://", up to the first '/', '?' or
+   '#', and before a port. Registration refused '@', '%' and '\' in it, so this is the
+   host a browser goes to. An IPv6 literal keeps its brackets. */
+static void https_host(const char *url, char *out, size_t size) {
+    const char *host = url + 8;
+    size_t len = strcspn(host, "/?#");
+    const char *close = host[0] == '[' ? memchr(host, ']', len) : NULL;
+    const char *colon = memchr(close ? close : host, ':', len - (size_t)((close ? close : host) - host));
+    if (colon) len = (size_t)(colon - host);
+    snprintf(out, size, "%.*s", (int)len, host);
+}
+
+/*
+ * The consent token a page's Allow or Deny link carries: "<verdict>.<time>.<mac>", the
+ * MAC an HMAC-SHA256, under the auth-request key, over the session cookie, the time,
+ * the verdict and the raw query the user saw, byte for byte. So it's good for this
+ * browser's session, this request and ten minutes only, and nothing is re-encoded before
+ * it's checked.
+ */
+#define CONSENT_TTL_SECONDS 600
+
+static int consent_mac(const char *secret_b64, const char *session_token, long long when,
+                       const char *verdict, const char *query, size_t query_len,
+                       unsigned char mac[HMAC_SHA256_LENGTH]) {
+    unsigned char secret[256];
+    int secret_len = crypto_base64url_decode(secret_b64, strlen(secret_b64), secret, sizeof(secret));
+    if (secret_len <= 0) {
+        OPENSSL_cleanse(secret, sizeof(secret));
+        return -1;
+    }
+    /* "consent" first, so no MAC here can pass for a code's, whose input never holds a
+       newline */
+    size_t head_size = strlen(session_token) + 64;
+    char *data = malloc(head_size + query_len + 1);
+    int rc = -1;
+    if (data) {
+        int n = snprintf(data, head_size, "consent\n%s\n%lld\n%s\n", session_token, when, verdict);
+        if (n > 0 && (size_t)n < head_size) {
+            memcpy(data + n, query, query_len);
+            rc = crypto_hmac_sha256(secret, (size_t)secret_len, (const unsigned char *)data,
+                                    (size_t)n + query_len, mac, HMAC_SHA256_LENGTH) == 0 ? 0 : -1;
+        }
+        OPENSSL_cleanse(data, head_size + query_len);
+        free(data);
+    }
+    OPENSSL_cleanse(secret, sizeof(secret));
+    return rc;
+}
+
+/* A link's token, under the current key. Returns 0, or -1. */
+static int consent_token(const signing_key_t *key, const char *session_token, const char *verdict,
+                         const char *query, size_t query_len, char *out, size_t size) {
+    long long now = (long long)time(NULL);
+    unsigned char mac[HMAC_SHA256_LENGTH];
+    char mac_b64[64];
+    if (consent_mac(key->current_secret, session_token, now, verdict, query, query_len, mac) != 0 ||
+        crypto_base64url_encode(mac, sizeof(mac), mac_b64, sizeof(mac_b64)) == 0) {
+        return -1;
+    }
+    int n = snprintf(out, size, "%s.%lld.%s", verdict, now, mac_b64);
+    return n > 0 && (size_t)n < size ? 0 : -1;
+}
+
+/*
+ * The consent parameter of a raw query: 1 with the value and where it starts (the query
+ * before "&consent=" is what its token covers), 0 if there's none, -1 if it isn't the
+ * last parameter or comes more than once. http_query_get_param reads the first match,
+ * so one before the last would be the one checked, and one after it unsigned.
+ */
+static int consent_param(const char *query, size_t *out_before, const char **out_value) {
+    int seen = 0;
+    for (const char *p = query; *p; ) {
+        size_t len = strcspn(p, "&");
+        if ((len >= 8 && strncmp(p, "consent=", 8) == 0) || (len == 7 && strncmp(p, "consent", 7) == 0)) {
+            if (seen++ || p[len] != '\0' || p == query) return -1;
+            *out_before = (size_t)(p - query) - 1;
+            *out_value = p + (len >= 8 ? 8 : 7);
+        }
+        p += len;
+        if (*p == '&') p++;
+    }
+    return seen;
+}
+
+/*
+ * Whether a consent token is good: 1 allowed, -1 declined, 0 refused (malformed, out of
+ * date, or another session's or request's), -2 if it couldn't be checked
+ */
+static int consent_check(db_handle_t *db, const char *value, const char *session_token,
+                         const char *query, size_t query_len) {
+    char verdict[8];
+    long long when = 0;
+    char mac_b64[64];
+    int end = 0;
+    if (!session_token || strlen(value) >= 128 ||
+        sscanf(value, "%7[a-z].%lld.%63[A-Za-z0-9_-]%n", verdict, &when, mac_b64, &end) != 3 ||
+        value[end] != '\0' || (strcmp(verdict, "allow") != 0 && strcmp(verdict, "deny") != 0)) {
+        return 0;
+    }
+    long long now = (long long)time(NULL);
+    if (when > now + 60 || now - when > CONSENT_TTL_SECONDS) return 0;
+
+    /* One spelling only: base64url's last character carries bits a decoder drops, so
+       another spelling of the same MAC would decode alike */
+    unsigned char given[HMAC_SHA256_LENGTH];
+    char canonical[64];
+    if (crypto_base64url_decode(mac_b64, strlen(mac_b64), given, sizeof(given)) != (int)sizeof(given) ||
+        crypto_base64url_encode(given, sizeof(given), canonical, sizeof(canonical)) == 0 ||
+        strcmp(canonical, mac_b64) != 0) {
+        return 0;
+    }
+    signing_key_t *key = NULL;
+    if (signing_key_get_or_rotate(db, SIGNING_KEY_AUTH_REQUEST, &key) != 0) {
+        log_error("Failed to get the auth request key to check a consent");
+        return -2;
+    }
+    const char *secrets[] = { key->current_secret, key->prior_secret };
+    int good = 0;
+    for (int i = 0; i < 2 && !good; i++) {
+        unsigned char mac[HMAC_SHA256_LENGTH];
+        good = secrets[i] && consent_mac(secrets[i], session_token, when, verdict, query, query_len, mac) == 0 &&
+               crypto_hmac_compare(mac, given, sizeof(mac));
+    }
+    signing_key_free(key);
+    if (!good) {
+        log_warn("A consent token didn't check out for this session and request");
+        return 0;
+    }
+    return strcmp(verdict, "allow") == 0 ? 1 : -1;
+}
+
+/* Whether this request is a user's own click on a page of this server's, in a browser
+   that says so: Fetch Metadata, sent on a real click and not on a script's navigation or
+   a prefetch */
+static int user_clicked(const HttpRequest *req) {
+    const char *site = http_request_get_header(req, "Sec-Fetch-Site");
+    const char *user = http_request_get_header(req, "Sec-Fetch-User");
+    return site && strcmp(site, "same-origin") == 0 && user && strcmp(user, "?1") == 0 &&
+           !http_request_get_header(req, "Sec-Purpose") && !http_request_get_header(req, "Purpose");
+}
+
+/* The page a URL client's request gets when it names no registration: never a redirect,
+   since nothing vouches for the redirect URI (CIMD: the server SHOULD tell the user) */
+static HttpResponse *unregistered_page(const char *url, const char *resource) {
+    char url_html[1024], resource_html[2048];
+    const char *keys[] = { "CLIENT_URL", "RESOURCE" };
+    const char *vals[] = { escaped(url, url_html, sizeof(url_html)),
+                           escaped(resource, resource_html, sizeof(resource_html)) };
+    return html_page(400, "pages/authorize-unregistered.html", keys, vals, 2);
+}
+
+/* The consent page: the client ID's host first, as the operator registered it; the
+   document's own name for the app, labeled as such; where the code goes, and a warning
+   when that's a program on this computer, which nothing can identify; the resource and
+   the scopes. Allow and Deny are links back to this request, each with its token. */
+static HttpResponse *consent_page(db_handle_t *db, const char *client_url,
+                                  const client_document_signin_t *signin,
+                                  const char *redirect_uri, const char *scope,
+                                  const char *session_token, const char *query) {
+    signing_key_t *key = NULL;
+    if (signing_key_get_or_rotate(db, SIGNING_KEY_AUTH_REQUEST, &key) != 0) {
+        log_error("Failed to get the auth request key for a consent page");
+        return response_json_error(500, "Internal server error");
+    }
+    size_t query_len = strlen(query);
+    char allow[160], deny[160];
+    int tokens = consent_token(key, session_token, "allow", query, query_len, allow, sizeof(allow)) |
+                 consent_token(key, session_token, "deny", query, query_len, deny, sizeof(deny));
+    signing_key_free(key);
+    if (tokens != 0) {
+        log_error("Failed to make a consent page's tokens");
+        return response_json_error(500, "Internal server error");
+    }
+
+    char *allow_href = NULL, *deny_href = NULL;
+    size_t href_size = query_len + sizeof(allow) + 32;
+    allow_href = malloc(href_size);
+    deny_href = malloc(href_size);
+    char *allow_html = malloc(href_size * 6), *deny_html = malloc(href_size * 6);
+    HttpResponse *resp = NULL;
+    if (!allow_href || !deny_href || !allow_html || !deny_html) {
+        log_error("Failed to allocate a consent page's links");
+        resp = response_json_error(500, "Internal server error");
+        goto done;
+    }
+    snprintf(allow_href, href_size, "/authorize?%s&consent=%s", query, allow);
+    snprintf(deny_href, href_size, "/authorize?%s&consent=%s", query, deny);
+
+    char host[256], host_html[1024], name_html[1536], resource_html[1536], scope_html[1536];
+    char redirect_host[256], redirect_html[2048];
+    https_host(client_url, host, sizeof(host));
+    escaped(host, host_html, sizeof(host_html));
+    escaped(signin->client_name, name_html, sizeof(name_html));
+    escaped(signin->resource_name, resource_html, sizeof(resource_html));
+    escaped(scope && scope[0] ? scope : "none named", scope_html, sizeof(scope_html));
+    if (strncmp(redirect_uri, "https://", 8) == 0) {
+        char where[1024];
+        https_host(redirect_uri, redirect_host, sizeof(redirect_host));
+        snprintf(redirect_html, sizeof(redirect_html), "The sign-in finishes at <strong>%s</strong>.",
+                 escaped(redirect_host, where, sizeof(where)));
+    } else {
+        /* Loopback, or a reverse-domain scheme: an app on this device, any app */
+        snprintf(redirect_html, sizeof(redirect_html),
+                 "The sign-in finishes in <strong>a program on this computer</strong>. Nothing can "
+                 "prove which program that is: allow only if you just started signing in with "
+                 "%s yourself.", host_html);
+    }
+
+    const char *keys[] = { "CLIENT_HOST", "CLIENT_NAME", "RESOURCE_NAME", "SCOPES", "REDIRECT",
+                           "ALLOW_HREF", "DENY_HREF" };
+    const char *vals[] = { host_html, name_html, resource_html, scope_html, redirect_html,
+                           escaped(allow_href, allow_html, href_size * 6),
+                           escaped(deny_href, deny_html, href_size * 6) };
+    if (!allow_html[0] || !deny_html[0]) {
+        resp = response_json_error(500, "Internal server error");
+        goto done;
+    }
+    resp = html_page(200, "pages/authorize-consent.html", keys, vals, 7);
+
+done:
+    free(allow_href);
+    free(deny_href);
+    free(allow_html);
+    free(deny_html);
+    return resp;
+}
+
+/* ============================================================================
  * Authorization Endpoint
  * ========================================================================== */
 
@@ -779,9 +1146,10 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
         return response_json_error(400, "response_type, client_id, and redirect_uri required");
     }
 
-    /* URL decode required parameters */
+    /* URL decode required parameters. client_id is hex, or an https URL of at most 255
+       bytes (CIMD), which the decode refuses past its buffer rather than cutting */
     char response_type[64];
-    char client_id_str[128];
+    char client_id_str[256];
     char redirect_uri[512];
     char state[512];
 
@@ -817,9 +1185,36 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
         return response_json_error(400, "Only response_type=code is supported");
     }
 
-    /* Parse client_id UUID (before we trust redirect_uri) */
+    /* Parse client_id (before we trust redirect_uri): a UUID, or, with client_id_documents
+       on, the URL of an MCP agent's document, which names a client the operator registered
+       for the resource server the request names. Hex IDs can't start "https://", so the
+       prefix decides, and the hex path costs nothing more. */
     unsigned char client_id[16];
-    if (hex_to_bytes(client_id_str, client_id, 16) != 0) {
+    int url_client = strncmp(client_id_str, "https://", 8) == 0;
+    client_document_signin_t signin;
+    memset(&signin, 0, sizeof(signin));
+    long long document_pin = 0;
+    if (url_client) {
+        if (!g_config->client_id_documents) {
+            return response_json_error(400, "Invalid client_id or redirect_uri");
+        }
+        char resource[2048];
+        char *resource_enc = http_query_get_param(query_string, "resource");
+        int decoded = resource_enc ? str_url_decode(resource, sizeof(resource), resource_enc) : -1;
+        free(resource_enc);
+        if (decoded < 0) {
+            return response_json_error(400, "A client_id that is a URL needs resource: the address "
+                                            "of the server it signs in to");
+        }
+        int found = client_document_resolve(db, client_id_str, resource, &signin);
+        if (found == 1) {
+            log_info("A URL client the operator hasn't registered for this resource");
+            return unregistered_page(client_id_str, resource);
+        }
+        if (found != 0) return response_json_error(500, "Internal server error");  /* logged */
+        memcpy(client_id, signin.client_id, 16);
+        document_pin = signin.document_pin;
+    } else if (hex_to_bytes(client_id_str, client_id, 16) != 0) {
         return response_json_error(400, "Invalid client_id format");
     }
 
@@ -880,6 +1275,38 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
         session_token = http_cookie_get_value(cookie_header, SESSION_COOKIE_NAME);
     }
 
+    /* A document client's consent comes back as this request again, with consent= last.
+       Its token covers the query before it, which is also what a sign-in returns to:
+       a consent made before a sign-in it interrupted is asked again after. */
+    int consent = 0;
+    size_t query_len = strlen(query_string);
+    if (url_client) {
+        size_t before = 0;
+        const char *value = NULL;
+        int has = consent_param(query_string, &before, &value);
+        if (has < 0) {
+            cleanse_free(session_token);
+            return response_json_error(400, "consent must be the last parameter, and come once");
+        }
+        if (has > 0) {
+            if (!user_clicked(req)) {
+                cleanse_free(session_token);
+                return response_json_error(400, "Consent needs a click in a current browser");
+            }
+            consent = consent_check(db, value, session_token, query_string, before);
+            if (consent == -2) {
+                cleanse_free(session_token);
+                return response_json_error(500, "Internal server error");  /* logged */
+            }
+            if (consent == 0) {
+                cleanse_free(session_token);
+                return response_json_error(400, "This consent link is out of date or isn't this "
+                                                "browser's: start signing in again");
+            }
+            query_len = before;
+        }
+    }
+
     /* Call business logic (this validates redirect_uri is registered) */
     oauth_authorize_response_t auth_response;
     int rc = oauth_authorize(db, client_id,
@@ -889,23 +1316,42 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
                              code_challenge_method[0] ? code_challenge_method : NULL,
                              state[0] ? state : NULL,
                              session_token,
+                             document_pin, consent,
                              &auth_response);
-
-    cleanse_free(session_token);
 
     /* After this point, redirect_uri is validated - use OAuth2 error redirects */
 
+    if (rc == -8) {
+        /* A document client, and the user hasn't answered yet */
+        HttpResponse *page = consent_page(db, client_id_str, &signin, redirect_uri, scope,
+                                          session_token, query_string);
+        cleanse_free(session_token);
+        return page;
+    }
+    cleanse_free(session_token);
+
+    if (rc == -9) {
+        return authorize_error_redirect(redirect_uri, "access_denied", "The user declined",
+                                        state[0] ? state : NULL);
+    }
+
+    /* Where a sign-in returns to: this request, without a consent it carried. A request too
+       long to return to is refused, never cut short. */
+    char current_url[2048];
+    if (rc == -2 || rc == -3) {
+        int n = snprintf(current_url, sizeof(current_url), "%s?%.*s", req->path,
+                         (int)query_len, query_string);
+        if (n < 0 || (size_t)n >= sizeof(current_url)) {
+            return authorize_error_redirect(redirect_uri, "invalid_request",
+                                            "The request is too long to sign in with",
+                                            state[0] ? state : NULL);
+        }
+    }
+
     if (rc == -2) {
         /* Not authenticated - redirect to login page */
-        char current_url[2048];
         char encoded_url[4096];
         char login_location[4112];  /* encoded_url + "/login?return=" prefix */
-
-        /* Build current request URL (path + query string) */
-        snprintf(current_url, sizeof(current_url), "%s%s%s",
-                 req->path,
-                 req->query_string ? "?" : "",
-                 req->query_string ? req->query_string : "");
 
         /* URL-encode the return parameter */
         if (str_url_encode(encoded_url, sizeof(encoded_url), current_url) < 0) {
@@ -938,14 +1384,8 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
 
         if (mfa_count > 0) {
             /* User has MFA methods - redirect to login page MFA challenge */
-            char current_url[2048];
             char encoded_url[4096];
             char login_location[4128];  /* encoded_url + "/login?mfa_step=1&return=" prefix */
-
-            snprintf(current_url, sizeof(current_url), "%s%s%s",
-                     req->path,
-                     req->query_string ? "?" : "",
-                     req->query_string ? req->query_string : "");
 
             if (str_url_encode(encoded_url, sizeof(encoded_url), current_url) < 0) {
                 log_error("Failed to URL-encode return parameter");
@@ -1388,17 +1828,32 @@ HttpResponse *revoke_handler(const HttpRequest *req) {
                                      "token and client_id required");
     }
 
-    /* Parse client_id UUID */
+    /* Parse client_id UUID, or find the client a URL stands for through the token: a
+       token that isn't that URL's client's is answered as any token that isn't the
+       client's, with 200 and nothing revoked (RFC 7009 Section 2.2) */
     unsigned char client_id[16];
-    if (hex_to_bytes(client_id_str, client_id, 16) != 0) {
+    if (strncmp(client_id_str, "https://", 8) == 0) {
+        HttpResponse *url_err = url_client_refused(req, body);
+        int rc = url_err ? 0 : url_client_by_token(db, token, 0, client_id_str, client_id);
+        free(client_id_str);
+        if (url_err || rc != 0) {
+            cleanse_free(token);
+            free(client_key_id_str);
+            cleanse_free(client_secret);
+            free(token_type_hint);
+            if (url_err) return url_err;
+            return rc < 0 ? response_json_error(503, "Service unavailable") : response_json_ok("{}");
+        }
+    } else if (hex_to_bytes(client_id_str, client_id, 16) != 0) {
         cleanse_free(token);
         free(client_id_str);
         free(client_key_id_str);
         cleanse_free(client_secret);
         free(token_type_hint);
         return response_oauth_error(400, "invalid_request", "Invalid client_id format");
+    } else {
+        free(client_id_str);
     }
-    free(client_id_str);
 
     /* Authenticate: enforced for confidential clients, waved through for public ones.
      *
