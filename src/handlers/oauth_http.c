@@ -1052,17 +1052,34 @@ static int consent_param(const char *query, size_t *out_before, const char **out
  */
 static int consent_check(db_handle_t *db, const char *value, const char *session_token,
                          const char *query, size_t query_len) {
+    if (!session_token || strlen(value) >= 128) return 0;
+
+    /* "<verdict>.<time>.<mac>", each with one spelling: the verdict allow or deny; the time
+       1 to 18 digits with no sign or leading zero, read by hand, so it can't overflow; the
+       MAC base64url, checked canonical below */
+    const char *dot = strchr(value, '.');
+    size_t verdict_len = dot ? (size_t)(dot - value) : 0;
     char verdict[8];
+    if (verdict_len == 0 || verdict_len >= sizeof(verdict)) return 0;
+    memcpy(verdict, value, verdict_len);
+    verdict[verdict_len] = '\0';
+    if (strcmp(verdict, "allow") != 0 && strcmp(verdict, "deny") != 0) return 0;
+    const char *digits = dot + 1;
+    size_t ndigits = strspn(digits, "0123456789");
+    if (ndigits == 0 || ndigits > 18 || digits[0] == '0' || digits[ndigits] != '.') return 0;
     long long when = 0;
-    char mac_b64[64];
-    int end = 0;
-    if (!session_token || strlen(value) >= 128 ||
-        sscanf(value, "%7[a-z].%lld.%63[A-Za-z0-9_-]%n", verdict, &when, mac_b64, &end) != 3 ||
-        value[end] != '\0' || (strcmp(verdict, "allow") != 0 && strcmp(verdict, "deny") != 0)) {
+    for (size_t i = 0; i < ndigits; i++) when = when * 10 + (digits[i] - '0');
+    const char *mac_b64 = digits + ndigits + 1;
+    size_t mac_len = strlen(mac_b64);
+    if (mac_len == 0 || mac_len >= 64 ||
+        strspn(mac_b64, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != mac_len) {
         return 0;
     }
+
+    /* The token's time is never subtracted: now is a current Unix time and when has at
+       most 18 digits, so neither side can overflow */
     long long now = (long long)time(NULL);
-    if (when > now + 60 || now - when > CONSENT_TTL_SECONDS) return 0;
+    if (when > now + 60 || when < now - CONSENT_TTL_SECONDS) return 0;
 
     /* One spelling only: base64url's last character carries bits a decoder drops, so
        another spelling of the same MAC would decode alike */
@@ -1101,6 +1118,19 @@ static int user_clicked(const HttpRequest *req) {
     const char *user = http_request_get_header(req, "Sec-Fetch-User");
     return site && strcmp(site, "same-origin") == 0 && user && strcmp(user, "?1") == 0 &&
            !http_request_get_header(req, "Sec-Purpose") && !http_request_get_header(req, "Purpose");
+}
+
+/* Whether a host names this computer: localhost or a name under it (RFC 6761), [::1], or
+   an IPv4 loopback address. A trailing dot names the same host. */
+static int host_is_this_computer(const char *host) {
+    size_t n = strlen(host);
+    if (n > 0 && host[n - 1] == '.') n--;
+    if ((n == 9 && strncasecmp(host, "localhost", 9) == 0) ||
+        (n > 10 && strncasecmp(host + n - 10, ".localhost", 10) == 0)) {
+        return 1;
+    }
+    if (strcmp(host, "[::1]") == 0) return 1;
+    return strncmp(host, "127.", 4) == 0 && strspn(host, "0123456789.") == strlen(host);
 }
 
 /* The page a URL client's request gets when it names no registration: never a redirect,
@@ -1173,13 +1203,18 @@ static HttpResponse *consent_page(db_handle_t *db, const char *client_url,
     escaped(signin->client_name, name_html, sizeof(name_html));
     escaped(signin->resource_name, resource_html, sizeof(resource_html));
     escaped(scope && scope[0] ? scope : "none named", scope_html, sizeof(scope_html));
+    int elsewhere = 0;
     if (strncmp(redirect_uri, "https://", 8) == 0) {
-        char where[1024];
         https_host(redirect_uri, redirect_host, sizeof(redirect_host));
+        elsewhere = !host_is_this_computer(redirect_host);
+    }
+    if (elsewhere) {
+        char where[1024];
         snprintf(redirect_html, sizeof(redirect_html), "The sign-in finishes at <strong>%s</strong>.",
                  escaped(redirect_host, where, sizeof(where)));
     } else {
-        /* Loopback, or a reverse-domain scheme: an app on this device, any app */
+        /* Loopback over http or https, or a reverse-domain scheme: an app on this device,
+           any app */
         snprintf(redirect_html, sizeof(redirect_html),
                  "The sign-in finishes in <strong>a program on this computer</strong>. Nothing can "
                  "prove which program that is: allow only if you just started signing in with "

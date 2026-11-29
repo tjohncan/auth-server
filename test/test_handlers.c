@@ -3069,6 +3069,24 @@ static int url_sign_in_checks(void) {
     char deny[4096];
     if (consent_link(body, "deny", deny, sizeof(deny)) != 0) FAIL("no Deny link on the consent page");
 
+    /* 1b. A redirect over https to this computer gets the warning too: the document is
+           registered for a second resource server, with https://localhost:8443/callback */
+    char rs2[33], doc2[1024], query2[320], body2[4096], target2[2048];
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"signin_mcp2\","
+             "\"display_name\":\"Signin MCP 2\",\"address\":\"https://mcp2.signin.example/mcp\"}", g_org_id);
+    if (admin_create("/api/admin/resource-servers", json, "id", rs2, sizeof(rs2)) != 0) return 1;
+    claude_doc(doc2, sizeof(doc2), "Claude", "\"https://localhost:8443/callback\"");
+    snprintf(query2, sizeof(query2), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", rs2);
+    if (register_status(query2, doc2, body2, sizeof(body2)) != 200) {
+        FAIL("registering with an https redirect to localhost: %s", body2);
+    }
+    snprintf(target2, sizeof(target2), SIGNIN_QUERY, SIGNIN_URL_ENC,
+             "https%3A%2F%2Flocalhost%3A8443%2Fcallback", "https%3A%2F%2Fmcp2.signin.example%2Fmcp");
+    r = request("GET", target2, g_admin_cookie, NULL, NULL, NULL);
+    int https_warned = r.status == 200 && r.body && strstr(r.body, "a program on this computer") != NULL;
+    reply_free(&r);
+    if (!https_warned) FAIL("an https redirect to localhost got no warning on the consent page");
+
     /* 2. Refused, each without a redirect: a tampered token, a click a browser didn't vouch
           for, a parameter after consent, and the token in another session */
     char tampered[4096];
@@ -3078,12 +3096,25 @@ static int url_sign_in_checks(void) {
     tampered[inside] = tampered[inside] == 'A' ? 'g' : 'A';
     char after[4200];
     snprintf(after, sizeof(after), "%s&x=1", link);
+    /* The time has one spelling: with a sign or a leading zero it's refused, though it's
+       the same number, and one out of any time's range is refused without overflowing */
+    char plus[4200], zero[4200], huge[4200];
+    const char *verdict_at = strstr(link, "consent=allow.");
+    size_t time_at = verdict_at ? (size_t)(verdict_at - link) + strlen("consent=allow.") : 0;
+    const char *mac_at = verdict_at ? strchr(link + time_at, '.') : NULL;
+    if (!mac_at) FAIL("no time in the Allow link: %s", link);
+    snprintf(plus, sizeof(plus), "%.*s+%s", (int)time_at, link, link + time_at);
+    snprintf(zero, sizeof(zero), "%.*s0%s", (int)time_at, link, link + time_at);
+    snprintf(huge, sizeof(huge), "%.*s-9223372036854775808%s", (int)time_at, link, mac_at);
     struct { const char *target, *cookie, *headers; } refused[] = {
         { tampered, g_admin_cookie, CLICKED },
         { link, g_admin_cookie, "Sec-Fetch-Site: same-origin\r\n" },
         { link, g_admin_cookie, CLICKED "Sec-Purpose: prefetch\r\n" },
         { after, g_admin_cookie, CLICKED },
         { link, "__Host-session=0123456789abcdef", CLICKED },
+        { plus, g_admin_cookie, CLICKED },
+        { zero, g_admin_cookie, CLICKED },
+        { huge, g_admin_cookie, CLICKED },
     };
     for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
         r = request("GET", refused[i].target, refused[i].cookie, refused[i].headers, NULL, NULL);
@@ -3225,6 +3256,8 @@ static int url_sign_in_checks(void) {
 
     printf("✓ a registered agent signs in by its URL, only with the user's consent\n");
     printf("✓ consent is refused tampered, in another session, unclicked, prefetched or not last\n");
+    printf("✓ a consent token's time has one spelling, and one out of range is refused\n");
+    printf("✓ a redirect to this computer gets the warning, over https too\n");
     printf("✓ its codes and tokens are its own: another URL, a secret or a revoked token is refused\n");
     printf("✓ an unregistered URL gets a page, and the agent's UUID can't skip consent\n");
     printf("✓ the account lists the connected agent, and disconnecting it revokes its grant\n");
