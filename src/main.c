@@ -424,6 +424,7 @@ static const char *const rendered_templates[] = {
     "pages/accept-invitation-invalid.html",
     "pages/accept-invitation-success.html",
     "pages/authorize-consent.html",
+    "pages/authorize-consent-app.html",
     "pages/authorize-unregistered.html",
 #ifdef EMAIL_SUPPORT
     "pages/passwordless-login.html",

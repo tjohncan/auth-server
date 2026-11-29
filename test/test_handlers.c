@@ -630,6 +630,26 @@ static int test_authorization_code_flow(void) {
  * Redirect URIs
  * ============================================================================ */
 
+/* The headers of a user's own click on a link, which a consent link needs */
+#define CLICKED "Sec-Fetch-Site: same-origin\r\nSec-Fetch-User: ?1\r\n"
+
+/* The link on a consent page whose token carries verdict, its &amp; unescaped: 0 or -1 */
+static int consent_link(const char *page, const char *verdict, char *out, size_t size) {
+    char want[32];
+    snprintf(want, sizeof(want), "consent=%s.", verdict);
+    for (const char *p = page; (p = strstr(p, "href=\"")) != NULL; p += 6) {
+        const char *end = strchr(p + 6, '"');
+        if (!end) return -1;
+        size_t n = 0;
+        for (const char *q = p + 6; q < end && n + 1 < size; ) {
+            if (strncmp(q, "&amp;", 5) == 0) { out[n++] = '&'; q += 5; } else { out[n++] = *q++; }
+        }
+        out[n] = '\0';
+        if (strstr(out, want)) return 0;
+    }
+    return -1;
+}
+
 /*
  * A redirect URI never has a fragment, which the code would land inside. Plain
  * http is the client deployer's call, to any host. Adding one the client has
@@ -683,7 +703,9 @@ static int test_redirect_uris(void) {
     /* A loopback redirect URI matches on any port, since a native client picks its port
        when it runs, and the code exchanges with the port it went to. Nothing else about
        the URI may differ, and no other URI gets the leniency. http://localhost:3000/callback
-       is registered above.
+       is registered above. Any program on the computer could listen on a port the client
+       didn't register exactly, so this public client's user is asked first, on a page that
+       names the client. A URI registered exactly is asked nothing.
 
        Registering stays exact: the same URI without its port is another URI, stored, and
        not taken for the one with it */
@@ -702,14 +724,15 @@ static int test_redirect_uris(void) {
     }
 
     static const struct { const char *presented; int status; } loopback[] = {
-        { "http%3A%2F%2Flocalhost%3A54321%2Fcallback", 302 },
-        { "http%3A%2F%2Flocalhost%2Fcallback", 302 },
+        { "http%3A%2F%2Flocalhost%3A54321%2Fcallback", 200 },  /* another port: asked */
+        { "http%3A%2F%2Flocalhost%2Fcallback", 302 },          /* registered exactly */
         { "http%3A%2F%2Flocalhost%3A54321%2Fcallback%2F", 400 },
         { "http%3A%2F%2F127.0.0.1%3A54321%2Fcallback", 400 },
         { "http%3A%2F%2Flocalhost.evil.example%3A3000%2Fcallback", 400 },
         { "https%3A%2F%2Fapp.example.com%3A8443%2Fcallback", 400 },
     };
-    char code[2048] = "";
+    static char page[16384];
+    page[0] = '\0';
     for (size_t i = 0; i < sizeof(loopback) / sizeof(loopback[0]); i++) {
         char authorize_target[512];
         snprintf(authorize_target, sizeof(authorize_target),
@@ -722,17 +745,41 @@ static int test_redirect_uris(void) {
         str_url_decode(presented, sizeof(presented), loopback[i].presented);
         int to_it = r.location && strncmp(r.location, presented, strlen(presented)) == 0 &&
                     r.location[strlen(presented)] == '?';
-        if (i == 0 && to_it) {
-            char *c = http_query_get_param(strchr(r.location, '?') + 1, "code");
-            if (c) snprintf(code, sizeof(code), "%s", c);
-            free(c);
-        }
+        if (i == 0 && r.body) snprintf(page, sizeof(page), "%s", r.body);
         reply_free(&r);
         if (status != loopback[i].status || (status == 302 && !to_it)) {
             FAIL("/authorize with %s answered %d, not %d%s", presented, status,
                  loopback[i].status, status == 302 && !to_it ? ", or redirected elsewhere" : "");
         }
     }
+
+    /* The page names the client and warns. Deny answers access_denied at the port, and
+       Allow sends a code there, which exchanges with it */
+    const char *port_uri = "http://localhost:54321/callback";
+    size_t port_len = strlen(port_uri);
+    char allow[4096], deny[4096], code[2048] = "";
+    int named = strstr(page, "<h1>Management UI</h1>") != NULL;
+    int warned = strstr(page, "a program on this computer") != NULL;
+    if (!named || !warned || consent_link(page, "allow", allow, sizeof(allow)) != 0 ||
+        consent_link(page, "deny", deny, sizeof(deny)) != 0) {
+        FAIL("the page for a loopback port the client didn't register: named %d, warned %d: %s",
+             named, warned, strstr(page, "<body>") ? strstr(page, "<body>") : page);
+    }
+    r = request("GET", deny, g_admin_cookie, CLICKED, NULL, NULL);
+    int denied = r.status == 302 && r.location && strncmp(r.location, port_uri, port_len) == 0 &&
+                 r.location[port_len] == '?' && strstr(r.location, "error=access_denied") != NULL;
+    reply_free(&r);
+    if (!denied) FAIL("Deny on a loopback port didn't answer access_denied there");
+    r = request("GET", allow, g_admin_cookie, CLICKED, NULL, NULL);
+    if (r.status == 302 && r.location && strncmp(r.location, port_uri, port_len) == 0 &&
+        r.location[port_len] == '?') {
+        char *c = http_query_get_param(r.location + port_len + 1, "code");
+        if (c) snprintf(code, sizeof(code), "%s", c);
+        free(c);
+    }
+    status = r.status;
+    reply_free(&r);
+    if (!code[0]) FAIL("Allow on a loopback port answered %d, with no code there", status);
     char form[4096];
     snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
              "&client_id=%s&code_verifier=%s", code, loopback[0].presented, g_ui_client,
@@ -742,6 +789,7 @@ static int test_redirect_uris(void) {
     reply_free(&r);
     if (status != 200) FAIL("the code sent to a loopback port exchanged with %d", status);
     printf("✓ a loopback redirect URI matches on any port, and nothing else gets the leniency\n");
+    printf("✓ a port the public client didn't register exactly asks the user first; Allow and Deny answer there\n");
 
     return 0;
 }
@@ -2977,24 +3025,6 @@ static int test_client_documents(void) {
 #define SIGNIN_QUERY "/authorize?response_type=code&client_id=%s&redirect_uri=%s&state=s1" \
                      "&code_challenge=" PKCE_CHALLENGE "&code_challenge_method=S256" \
                      "&scope=read&resource=%s"
-#define CLICKED "Sec-Fetch-Site: same-origin\r\nSec-Fetch-User: ?1\r\n"
-
-/* The link on a consent page whose token carries verdict, its &amp; unescaped: 0 or -1 */
-static int consent_link(const char *page, const char *verdict, char *out, size_t size) {
-    char want[32];
-    snprintf(want, sizeof(want), "consent=%s.", verdict);
-    for (const char *p = page; (p = strstr(p, "href=\"")) != NULL; p += 6) {
-        const char *end = strchr(p + 6, '"');
-        if (!end) return -1;
-        size_t n = 0;
-        for (const char *q = p + 6; q < end && n + 1 < size; ) {
-            if (strncmp(q, "&amp;", 5) == 0) { out[n++] = '&'; q += 5; } else { out[n++] = *q++; }
-        }
-        out[n] = '\0';
-        if (strstr(out, want)) return 0;
-    }
-    return -1;
-}
 
 /* The config the tests loaded is theirs to change: g_config is const for the server's code */
 static void set_client_id_documents(int on) {

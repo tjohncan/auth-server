@@ -185,11 +185,40 @@ int oauth_redirect_uri_allowed(db_handle_t *db, long long client_pin,
     /* RFC 8252 Section 7.3: a native client listens on a port the system picks when
        it runs, so a loopback redirect URI matches one registered with any port, or
        none. Only a request the exact match refused gets this far, so the second query
-       costs nothing that succeeds without it. */
+       costs nothing that succeeds without it. It answers 2, not 1: any program on the
+       computer could be listening there, and the caller asks the user (Section 8.6). */
     if (!redirect_uri_is_loopback(redirect_uri)) {
         return 0;
     }
-    return loopback_redirect_registered(db, client_pin, redirect_uri);
+    int loopback = loopback_redirect_registered(db, client_pin, redirect_uri);
+    return loopback == 1 ? 2 : loopback;
+}
+
+int oauth_client_display_name(db_handle_t *db, long long client_pin,
+                              char *out, size_t out_size) {
+    if (!db || !out || out_size == 0) {
+        log_error("Invalid arguments to oauth_client_display_name");
+        return -1;
+    }
+    out[0] = '\0';
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, "SELECT display_name FROM " TBL_CLIENT " WHERE pin = " P"1") != 0) {
+        log_error("Failed to prepare oauth_client_display_name statement");
+        return -1;
+    }
+    db_bind_int64(stmt, 1, client_pin);
+    int rc = db_step(stmt);
+    if (rc == DB_ROW) {
+        const char *name = (const char *)db_column_text(stmt, 0);
+        snprintf(out, out_size, "%s", name ? name : "");
+        db_finalize(stmt);
+        return 0;
+    }
+    db_finalize(stmt);
+    if (rc == DB_DONE) return 1;
+    log_error("Error reading a client's display name");
+    return -1;
 }
 
 int oauth_client_user_check(db_handle_t *db, long long client_pin,

@@ -39,6 +39,8 @@ typedef struct {
     char *code;  /* Authorization code (stateless JWT) - caller must free */
     char *state; /* State parameter (CSRF protection) - caller must free */
     long long user_account_pin;  /* Set on rc=-3 (MFA required) for method lookup */
+    char client_name[1024];      /* Set on rc=-8 for a client named by its ID: its
+                                    display name, for the consent page */
 } oauth_authorize_response_t;
 
 /*
@@ -65,8 +67,10 @@ void oauth_authorize_response_free(oauth_authorize_response_t *resp);
  *   session_token   - Browser session token from cookie
  *   document_pin    - For a client named by its document's URL, the document (its
  *                     redirect URIs are the document's); 0 for a client named by its ID
- *   consent         - For a document client, the user's answer on the consent page: 1
- *                     allowed, -1 declined, 0 not asked yet. Ignored for any other client.
+ *   consent         - The user's answer on the consent page, for a request that asks
+ *                     one: 1 allowed, -1 declined, 0 not asked yet. A document client's
+ *                     request asks, and so does a public client's whose loopback
+ *                     redirect URI matched only on another port. Ignored for any other.
  *   out_response    - Output: Authorization response (caller must free)
  *
  * Returns: 0 on success,
@@ -77,7 +81,8 @@ void oauth_authorize_response_free(oauth_authorize_response_t *resp);
  *          -5 if user is not linked to this client (access denied),
  *          -6 if the server failed before redirect_uri was trusted (do NOT redirect),
  *          -7 if the server failed after it was,
- *          -8 if a document client's consent is still to be asked,
+ *          -8 if the user's consent is still to be asked (out_response->client_name
+ *             names a client named by its ID),
  *          -9 if the user declined it
  */
 int oauth_authorize(db_handle_t *db,

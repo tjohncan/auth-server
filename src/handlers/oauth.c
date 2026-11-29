@@ -195,10 +195,18 @@ int oauth_authorize(db_handle_t *db,
         : document_pin > 0 ? client_document_redirect_uri_allowed(db, document_pin, redirect_uri)
         : oauth_redirect_uri_allowed(db, client.pin, redirect_uri);
     if (uri_valid < 0) return -6;  /* logged */
-    if (uri_valid != 1) {
+    if (uri_valid != 1 && uri_valid != 2) {
         log_info("Redirect URI not registered for client");
         return -4;  /* Pre-trust: do NOT redirect to unverified URI */
     }
+
+    /* Who asks the user (step 8b): a document client, every time; and a public client
+       whose loopback redirect URI matched only on another port. Any program on the
+       computer can listen on that port and redeem the code with its own PKCE, so the
+       user says whether this sign-in is theirs (RFC 8252 Section 8.6). A port registered
+       exactly is asked nothing, and a confidential client's code needs its secret. */
+    int ask_user = document_pin > 0 ||
+                   (uri_valid == 2 && strcmp(client.client_type, "public") == 0);
 
     /* Step 3: Validate session */
     if (!session_token) {
@@ -280,12 +288,21 @@ int oauth_authorize(db_handle_t *db,
         return -1;
     }
 
-    /* Step 8b: A document client asks the user first, every time: the operator vouched
-       for the URL, and the user says whether this sign-in is theirs (the handler renders
-       the page, and checks the answer it links back with) */
-    if (document_pin > 0 && consent == 0) return -8;
-    if (document_pin > 0 && consent < 0) {
-        log_info("The user declined a document client's sign-in");
+    /* Step 8b: Ask the user first (see step 2). For a document client, the operator
+       vouched for the URL; either way, the user says whether this sign-in is theirs. The
+       handler renders the page, and checks the answer it links back with. A client named
+       by its ID is named on the page by its display name. */
+    if (ask_user && consent == 0) {
+        if (document_pin == 0 &&
+            oauth_client_display_name(db, client.pin, out_response->client_name,
+                                      sizeof(out_response->client_name)) != 0) {
+            log_error("Failed to read the client's name for the consent page");
+            return -7;
+        }
+        return -8;
+    }
+    if (ask_user && consent < 0) {
+        log_info("The user declined the sign-in");
         return -9;
     }
 

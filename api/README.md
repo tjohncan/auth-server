@@ -945,7 +945,11 @@ The URI must use http or https, in either case (RFC 3986 §3.1), and must not co
 answers `400`. `/authorize` compares a URI exactly, so a client sends it as registered, with
 one exception: a loopback URI, `http://` and `127.0.0.1`, `[::1]` or `localhost` spelled just so,
 matches on any port, since a native app picks its port when it runs (RFC 8252 §7.3). Register
-it with no port, or any one, and everything but the port must still match. URIs registered
+it with no port, or any one, and everything but the port must still match. Any program on
+the computer could be listening on a port the client didn't register, so for a public client
+a match on another port asks the user first: a page names the client, warns that nothing can
+prove which program finishes the sign-in, and offers Allow and Deny (RFC 8252 §8.6). A URI
+registered with the very port the app uses is asked nothing. URIs registered
 before the fragment rule aren't rechecked. Plain http is allowed to any host: it
 exposes the code and state on the wire to that client's own users only, PKCE keeps a code seen
 there from being redeemed, and it's the client deployer's call. (OAuth 2.1 and RFC 9700 §2.6
@@ -1974,11 +1978,13 @@ and signs its user in with the authorization code flow and PKCE. The MCP server'
 **An MCP client that takes a client ID** signs in with one the operator creates: a public
 client with the `authorization_code` grant, linked to the MCP server's resource server. A
 desktop client listens on a port it picks when it runs, so register its redirect URI without
-a port and it matches any (see [Client Redirect URIs](#client-redirect-uris)). Claude Code, given
-`--client-id`, calls back to `http://localhost/callback` on its own port. Several apps can share
-one such client, with every redirect URI they use, but then auth-server can't tell them apart:
-revoking or deactivating the client cuts off all of them. A client of their own each keeps them
-apart.
+a port and it matches any (see [Client Redirect URIs](#client-redirect-uris)). Each such sign-in
+then asks the user first, on a page that names the client, since nothing can prove which
+program is listening on that port. Claude Code, given `--client-id`, calls back to
+`http://localhost/callback` on its own port. Several apps can share one such client, with every
+redirect URI they use, but then auth-server can't tell them apart: the page names the one
+client whichever app is signing in, and revoking or deactivating the client cuts off all of
+them. A client of their own each keeps them apart.
 
 ---
 

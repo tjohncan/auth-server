@@ -67,10 +67,20 @@ int oauth_redirect_uri_validate(db_handle_t *db, long long client_pin,
  * client's registered with any port, or none (RFC 8252 Section 7.3). Nothing else
  * about it may differ.
  *
- * Returns: 1 if allowed, 0 if not, -1 on error
+ * Returns: 1 if registered exactly, 2 if it matched only as a loopback URI on another
+ * port (any program on the computer could be listening, so a public client's user is
+ * asked), 0 if not allowed, -1 on error
  */
 int oauth_redirect_uri_allowed(db_handle_t *db, long long client_pin,
                                const char *redirect_uri);
+
+/*
+ * A client's display name, for the page that asks the user about a sign-in.
+ *
+ * Returns: 0 found, 1 no such client, -1 on error
+ */
+int oauth_client_display_name(db_handle_t *db, long long client_pin,
+                              char *out, size_t out_size);
 
 /*
  * Check if a user account is linked to a client (client_user membership)

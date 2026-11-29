@@ -1113,12 +1113,14 @@ static HttpResponse *unregistered_page(const char *url, const char *resource) {
     return html_page(400, "pages/authorize-unregistered.html", keys, vals, 2);
 }
 
-/* The consent page: the client ID's host first, as the operator registered it; the
-   document's own name for the app, labeled as such; where the code goes, and a warning
-   when that's a program on this computer, which nothing can identify; the resource and
-   the scopes. Allow and Deny are links back to this request, each with its token. */
+/* The consent page. For a document client: the client ID's host first, as the operator
+   registered it; the document's own name for the app, labeled as such; where the code
+   goes, and a warning when that's a program on this computer, which nothing can identify;
+   the resource and the scopes. For a public client named by its ID whose loopback
+   redirect URI matched only on another port (no signin): its display name, the scopes,
+   and that warning. Allow and Deny are links back to this request, each with its token. */
 static HttpResponse *consent_page(db_handle_t *db, const char *client_url,
-                                  const client_document_signin_t *signin,
+                                  const client_document_signin_t *signin, const char *app_name,
                                   const char *redirect_uri, const char *scope,
                                   const char *session_token, const char *query) {
     signing_key_t *key = NULL;
@@ -1149,6 +1151,20 @@ static HttpResponse *consent_page(db_handle_t *db, const char *client_url,
     }
     snprintf(allow_href, href_size, "/authorize?%s&consent=%s", query, allow);
     snprintf(deny_href, href_size, "/authorize?%s&consent=%s", query, deny);
+
+    if (!signin) {
+        char app_html[6144], app_scope_html[1536];
+        escaped(app_name ? app_name : "", app_html, sizeof(app_html));
+        escaped(scope && scope[0] ? scope : "none named", app_scope_html, sizeof(app_scope_html));
+        const char *app_keys[] = { "CLIENT_NAME", "SCOPES", "ALLOW_HREF", "DENY_HREF" };
+        const char *app_vals[] = { app_html, app_scope_html,
+                                   escaped(allow_href, allow_html, href_size * 6),
+                                   escaped(deny_href, deny_html, href_size * 6) };
+        resp = !allow_html[0] || !deny_html[0]
+             ? response_json_error(500, "Internal server error")
+             : html_page(200, "pages/authorize-consent-app.html", app_keys, app_vals, 4);
+        goto done;
+    }
 
     char host[256], host_html[1024], name_html[1536], resource_html[1536], scope_html[1536];
     char redirect_host[256], redirect_html[2048];
@@ -1376,12 +1392,14 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
         session_token = http_cookie_get_value(cookie_header, SESSION_COOKIE_NAME);
     }
 
-    /* A document client's consent comes back as this request again, with consent= last.
-       Its token covers the query before it, which is also what a sign-in returns to:
-       a consent made before a sign-in it interrupted is asked again after. */
+    /* Consent comes back as this request again, with consent= last, whatever the client:
+       a document client's, or a public client's on a loopback port it didn't register.
+       Its token covers the query before it, which is also what a sign-in returns to: a
+       consent made before a sign-in it interrupted is asked again after. A request with
+       no consent parameter goes on as before. */
     int consent = 0;
     size_t query_len = strlen(query_string);
-    if (url_client) {
+    {
         size_t before = 0;
         const char *value = NULL;
         int has = consent_param(query_string, &before, &value);
@@ -1423,8 +1441,9 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
     /* After this point, redirect_uri is validated - use OAuth2 error redirects */
 
     if (rc == -8) {
-        /* A document client, and the user hasn't answered yet */
-        HttpResponse *page = consent_page(db, client_id_str, &signin, redirect_uri, scope,
+        /* The user hasn't answered yet */
+        HttpResponse *page = consent_page(db, client_id_str, url_client ? &signin : NULL,
+                                          auth_response.client_name, redirect_uri, scope,
                                           session_token, query_string);
         cleanse_free(session_token);
         return page;
