@@ -1,6 +1,7 @@
 #include "handlers/client_document.h"
 #include "handlers.h"
 #include "db/db_sql.h"
+#include "db/queries/client.h"
 #include "db/queries/client_document.h"
 #include "crypto/sha256.h"
 #include "util/json.h"
@@ -141,6 +142,64 @@ static int lists(const char *body, const char *key, const char *wanted, const ch
     return 0;
 }
 
+/* Past a JSON string at its opening quote, escapes included; NULL if it doesn't end */
+static const char *past_string(const char *p) {
+    for (p++; *p && *p != '"'; p += (*p == '\\' && p[1]) ? 2 : 1) {}
+    return *p ? p + 1 : NULL;
+}
+
+static const char *past_space(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return p;
+}
+
+/* Whether the document's jwks holds a private key's member at any depth: d, p, q, dp, dq,
+   qi or oth (RSA's and EC's private parts), or k (a symmetric key). The document was
+   checked well-formed, so a scan of its strings and brackets is enough; a member is a
+   string followed by ':', its name as written. 0 if there's no jwks. */
+static int jwks_private_member(const char *body) {
+    static const char *const private_names[] = { "d", "p", "q", "dp", "dq", "qi", "oth", "k" };
+    const char *value = NULL;
+    int depth = 0;
+    for (const char *p = body; *p && !value; ) {
+        if (*p == '"') {
+            const char *end = past_string(p);
+            if (!end) return 0;
+            const char *after = past_space(end);
+            if (depth == 1 && *after == ':' && end - p == 6 && memcmp(p, "\"jwks\"", 6) == 0) {
+                value = past_space(after + 1);
+            }
+            p = end;
+        } else {
+            depth += (*p == '{' || *p == '[') - (*p == '}' || *p == ']');
+            p++;
+        }
+    }
+    if (!value || (*value != '{' && *value != '[')) return 0;
+
+    depth = 0;
+    const char *p = value;
+    do {
+        if (*p == '"') {
+            const char *end = past_string(p);
+            if (!end) return 0;
+            if (*past_space(end) == ':') {
+                size_t len = (size_t)(end - p) - 2;
+                for (size_t i = 0; i < sizeof(private_names) / sizeof(private_names[0]); i++) {
+                    if (strlen(private_names[i]) == len && memcmp(p + 1, private_names[i], len) == 0) {
+                        return 1;
+                    }
+                }
+            }
+            p = end;
+        } else {
+            depth += (*p == '{' || *p == '[') - (*p == '}' || *p == ']');
+            p++;
+        }
+    } while (*p && depth > 0);
+    return 0;
+}
+
 int client_document_read(const char *body, client_document_t *out, char *err, size_t err_size) {
     memset(out, 0, sizeof(*out));
     if (!body || !err) return -1;
@@ -180,6 +239,25 @@ int client_document_read(const char *body, client_document_t *out, char *err, si
         }
     }
     if (auth_method_none(body, err, err_size) != 0) goto refuse;
+
+    /* The draft (Section 4.1): public keys only, and not both jwks and jwks_uri. auth-server
+       never reads either, since a document client's method is none. But a document that
+       breaks the rule is malformed, or its publisher has leaked a key, and the operator
+       should hear that rather than register it. */
+    char *jwks = NULL, *jwks_uri = NULL;
+    int has_jwks = json_get_text(body, "jwks", &jwks) != 1;
+    int has_jwks_uri = json_get_text(body, "jwks_uri", &jwks_uri) != 1;
+    free(jwks);
+    free(jwks_uri);
+    if (has_jwks && has_jwks_uri) {
+        snprintf(err, err_size, "A client document must not contain both jwks and jwks_uri");
+        goto refuse;
+    }
+    if (has_jwks && jwks_private_member(body)) {
+        snprintf(err, err_size, "A client document's jwks must hold public keys only: it has a "
+                 "private key's member (d, p, q, dp, dq, qi, oth or k)");
+        goto refuse;
+    }
 
     int authorization_code = 0, code = 0;
     if (lists(body, "grant_types", "authorization_code", "authorization_code",
@@ -339,7 +417,20 @@ int client_document_register(db_handle_t *db, const client_document_t *doc,
 
     if (rc == 1) {
         char code_name[64];
-        if (document_code_name(doc->url, rs_pin, code_name, sizeof(code_name)) != 0 ||
+        if (document_code_name(doc->url, rs_pin, code_name, sizeof(code_name)) != 0) {
+            rc = -1;
+            goto end;
+        }
+        /* A tenant's own active client may hold the name already: that's said here, since
+           the insert would fail on uix_client_org_code */
+        int taken = client_active_code_name_taken(db, org_pin, -1, code_name);
+        if (taken == 1) {
+            snprintf(err, err_size, "An active client in the resource server's organization has "
+                     "the code name %s: rename or deactivate it, then register again", code_name);
+            rc = 2;
+            goto end;
+        }
+        if (taken != 0 ||
             client_document_create(db, org_pin, rs_pin, doc->url, code_name, &fields,
                                    out_client_id, &document_pin) != 0 ||
             sync_redirect_uris(db, document_pin, doc) < 0) {

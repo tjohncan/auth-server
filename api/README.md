@@ -436,6 +436,9 @@ deactivated stays deactivated.
   anywhere;
 - no `client_secret`, and an auth method of `none`: from `token_endpoint_auth_methods_supported`
   if it's there, else `token_endpoint_auth_method`, else `none`;
+- not both `jwks` and `jwks_uri`, and no private key in `jwks`: no `d`, `p`, `q`, `dp`, `dq`,
+  `qi`, `oth` or `k` member. auth-server reads neither, but a document holding a private key
+  has leaked it;
 - `authorization_code` among its `grant_types` and `code` among its `response_types`, where
   they're there. `refresh_token` among its grant types gives the client refresh tokens.
 
@@ -457,7 +460,9 @@ deactivated stays deactivated.
 - **403 Forbidden** (not on the admin listener, or not from this host)
 - **404 Not Found** (the resource server isn't there, or isn't active)
 - **409 Conflict** (the URL is a resource server's address, or is registered for another
-  resource server at the same address, where a URL and a resource would name two clients)
+  resource server at the same address, where a URL and a resource would name two clients; or
+  an active client in the resource server's organization already has the code name the new
+  client would take, `doc-` and 32 hex digits)
 - **500 Internal Server Error** (the server failed; nothing is left made)
 
 **Example**:

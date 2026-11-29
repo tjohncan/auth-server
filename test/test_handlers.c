@@ -2817,6 +2817,13 @@ static int test_client_documents(void) {
         /* An '@' in an http one, even after its host, which the database refuses too */
         "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
         "\"redirect_uris\":[\"http://localhost/cb?u=a@b\"]}",
+        /* Keys: not both forms, and no private key's member in jwks */
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"],"
+        "\"jwks_uri\":\"https://claude.ai/jwks.json\",\"jwks\":{\"keys\":[]}}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"],"
+        "\"jwks\":{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"AA\",\"y\":\"AA\",\"d\":\"PRIVATE\"}]}}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"],"
+        "\"jwks\":{\"keys\":[{\"kty\":\"oct\",\"k\":\"c2VjcmV0\"}]}}",
         big,
     };
     for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
@@ -2825,6 +2832,12 @@ static int test_client_documents(void) {
             FAIL("document %zu was answered %d, not 400 for what it says: %s", i, status, body);
         }
     }
+    /* Public keys alone are taken: auth-server reads none, and a document may publish them */
+    char with_jwks[2048];
+    snprintf(with_jwks, sizeof(with_jwks), "%.*s,\"jwks\":{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\","
+             "\"x\":\"AA\",\"y\":\"AA\",\"use\":\"sig\"}]}}", (int)strlen(doc) - 1, doc);
+    status = register_status(query, with_jwks, body, sizeof(body));
+    if (status != 200) FAIL("a document with public keys only was answered %d: %s", status, body);
     snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s", rs);
     int no_any_user = register_status(query, doc, NULL, 0);
     int unknown_rs = register_status("url=" CLAUDE_DOC_URL "&resource_server_id="
@@ -3003,6 +3016,34 @@ static int test_client_documents(void) {
         if (db_execute_direct(conn, insert) != 0) FAIL("could not remove %s", takes[i]);
     }
 
+    /* 11. A tenant's own active client may hold the code name a new registration would give
+           its client, "doc-" and the start of SHA-256 over the URL and the resource server's
+           pin: the registration answers 409, naming it, and makes nothing */
+    char rs_named[33], rs_pin[24], code_input[512], code_hash[SHA256_HEX_LENGTH], code_name[64];
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_named\","
+             "\"display_name\":\"Named\",\"address\":\"https://mcp.named.example/mcp\"}", g_org_id);
+    if (admin_create("/api/admin/resource-servers", json, "id", rs_named, sizeof(rs_named)) != 0) return 1;
+    snprintf(sql, sizeof(sql), "SELECT pin FROM " TBL_RESOURCE_SERVER " WHERE " ID_HEX("id") " = '%s'", rs_named);
+    if (query_text(sql, rs_pin, sizeof(rs_pin)) != 0) FAIL("could not read the resource server's pin");
+    int code_len = snprintf(code_input, sizeof(code_input), CLAUDE_DOC_URL "\n%s", rs_pin);
+    if (crypto_sha256_hex(code_input, (size_t)code_len, code_hash, sizeof(code_hash)) != 0) {
+        FAIL("could not hash the code name's input");
+    }
+    snprintf(code_name, sizeof(code_name), "doc-%.32s", code_hash);
+    char squatter[33];
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"%s\",\"display_name\":\"Squatter\","
+             "\"client_type\":\"public\",\"grant_type\":\"authorization_code\",\"access_token_ttl_seconds\":600}",
+             g_org_id, code_name);
+    if (admin_create("/api/admin/clients", json, "id", squatter, sizeof(squatter)) != 0) return 1;
+    snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", rs_named);
+    status = register_status(query, doc, body, sizeof(body));
+    snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM " TBL_CLIENT " WHERE code_name = '%s'", code_name);
+    query_text(sql, got, sizeof(got));
+    if (status != 409 || !strstr(body, code_name) || strcmp(got, "1") != 0) {
+        FAIL("registering over a tenant's client named %s answered %d, leaving %s clients of that "
+             "name: %s", code_name, status, got, body);
+    }
+
     printf("✓ the operator registers a document as a client of its own; a broken one, a "
            "colliding URL or a failure makes nothing\n");
     printf("✓ registering again keeps the settings it leaves out\n");
@@ -3010,6 +3051,8 @@ static int test_client_documents(void) {
     printf("✓ a tenant may deactivate a document client, and not change it otherwise\n");
     printf("✓ a tenant's resource server can't take an address that undoes a registration\n");
     printf("✓ the database's own check on a document's redirect URIs holds alike on both\n");
+    printf("✓ a document with a private key, or both jwks and jwks_uri, is refused; public keys are taken\n");
+    printf("✓ a code name a tenant's client holds makes registration answer 409, naming it\n");
     return 0;
 }
 
