@@ -648,12 +648,6 @@ cleanup:
 }
 
 /*
- * DELETE /api/user/emails
- *
- * Removes an email address from the authenticated user's account.
- * Idempotent: returns success even if the email was already gone.
- */
-/*
  * GET /api/user/connected-apps
  *
  * The MCP agents the user has connected: the document clients they hold a live refresh
@@ -732,6 +726,12 @@ HttpResponse *delete_connected_app_handler(const HttpRequest *req) {
     return response_json_ok("{\"message\":\"App disconnected\"}");
 }
 
+/*
+ * DELETE /api/user/emails
+ *
+ * Removes an email address from the authenticated user's account.
+ * Idempotent: returns success even if the email was already gone.
+ */
 HttpResponse *delete_email_handler(const HttpRequest *req) {
     HttpResponse *ct_err = require_content_type(req, "application/json");
     if (ct_err) return ct_err;
