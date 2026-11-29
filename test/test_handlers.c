@@ -3249,9 +3249,24 @@ static int url_sign_in_checks(void) {
              "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
     int second = token_form("/token", form, body, sizeof(body));
     char *rt3 = json_get_string(body, "refresh_token");
+    /* When the user connected the app is when its grant began, which a refresh doesn't
+       move: the grant's tokens are set ten days back, and after one refresh it still
+       reads so */
+    char back[512];
+    snprintf(back, sizeof(back), "UPDATE " TBL_REFRESH_TOKEN " SET issued_at = " DAYS_AGO("10")
+             " WHERE client_pin = (SELECT pin FROM " TBL_CLIENT " WHERE " ID_HEX("id") " = '%s')", client);
+    int backdated = db_execute_direct(db_pool_get_connection(), back) == 0;
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt3 ? rt3 : "", SIGNIN_URL_ENC);
+    free(rt3);
+    int rotated = token_form("/token", form, body, sizeof(body));
+    char *rt4 = json_get_string(body, "refresh_token");
     r = request("GET", "/api/user/connected-apps", g_admin_cookie, NULL, NULL, NULL);
     int listed = r.status == 200 && r.body && strstr(r.body, client) &&
                  strstr(r.body, "\"url\":\"" CLAUDE_DOC_URL "\"") && strstr(r.body, "Signin MCP");
+    const char *at = listed ? strstr(r.body, "\"connected_at\":") : NULL;
+    long long connected_at = at ? atoll(at + strlen("\"connected_at\":")) : 0;
+    long long connected_ago = (long long)time(NULL) - connected_at;
     reply_free(&r);
     snprintf(json, sizeof(json), "{\"client_id\":\"%s\"}", client);
     r = request("DELETE", "/api/user/connected-apps", g_admin_cookie, NULL, "application/json", json);
@@ -3261,18 +3276,21 @@ static int url_sign_in_checks(void) {
     int emptied = r.status == 200 && r.body && strstr(r.body, "\"connected_apps\":[]");
     reply_free(&r);
     snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
-             rt3 ? rt3 : "", SIGNIN_URL_ENC);
-    free(rt3);
+             rt4 ? rt4 : "", SIGNIN_URL_ENC);
+    free(rt4);
     int after_disconnect = token_form("/token", form, NULL, 0);
     snprintf(json, sizeof(json), "{\"client_id\":\"%s\"}", g_ui_client);
     r = request("DELETE", "/api/user/connected-apps", g_admin_cookie, NULL, "application/json", json);
     int ordinary = r.status;
     reply_free(&r);
-    if (second != 200 || !listed || disconnected != 200 || !emptied || after_disconnect != 400 ||
-        ordinary != 404) {
-        FAIL("a second code exchanged %d, listed %d, disconnecting answered %d, emptied %d, its "
-             "refresh after %d, and an ordinary client %d", second, listed, disconnected, emptied,
-             after_disconnect, ordinary);
+    if (second != 200 || !backdated || rotated != 200 || !listed || disconnected != 200 ||
+        !emptied || after_disconnect != 400 || ordinary != 404) {
+        FAIL("a second code exchanged %d, backdated %d, refreshed %d, listed %d, disconnecting "
+             "answered %d, emptied %d, its refresh after %d, and an ordinary client %d", second,
+             backdated, rotated, listed, disconnected, emptied, after_disconnect, ordinary);
+    }
+    if (connected_ago < 9 * 86400) {
+        FAIL("a grant begun ten days back, refreshed since, lists as connected %lld s ago", connected_ago);
     }
 
     /* 6. The document client's UUID can't sign in the ordinary way, which has no consent */
@@ -3320,6 +3338,7 @@ static int url_sign_in_checks(void) {
     printf("✓ an assertion is client authentication too, and any grant but its two is refused, naming them\n");
     printf("✓ an unregistered URL gets a page, and the agent's UUID can't skip consent\n");
     printf("✓ the account lists the connected agent, and disconnecting it revokes its grant\n");
+    printf("✓ an agent lists as connected since its grant began, which a refresh doesn't move\n");
     return 0;
 }
 

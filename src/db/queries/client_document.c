@@ -563,11 +563,15 @@ int client_document_connected_apps(db_handle_t *db, long long user_account_pin, 
     *out = NULL;
     *out_count = 0;
     /* By idx_refresh_token_user_client. A grant's newest refresh token is the one not
-       exchanged; an older one, exchanged, doesn't make a connection of its own. */
+       exchanged; an older one, exchanged, doesn't make a connection of its own. When the
+       user connected the app is when its grant began: the issue time of the chain's first
+       token (O), which the cleaner keeps while the chain lives. The newest token's time is
+       only the last refresh. */
     const char *sql =
         "SELECT C.id, C.pin, D.url, C.display_name, MIN(RS.display_name), "
-        UNIX_TS("MIN(T.issued_at)") " "
+        UNIX_TS("MIN(O.issued_at)") " "
         "FROM " TBL_REFRESH_TOKEN " T "
+        "JOIN " TBL_REFRESH_TOKEN " O ON O.id = COALESCE(T.origin_refresh_token_id, T.id) "
         "JOIN " TBL_CLIENT " C ON C.pin = T.client_pin "
         "JOIN " TBL_CLIENT_DOCUMENT " D ON D.client_pin = C.pin "
         "JOIN " TBL_CLIENT_RESOURCE_SERVER " L ON L.client_pin = C.pin "
@@ -576,7 +580,7 @@ int client_document_connected_apps(db_handle_t *db, long long user_account_pin, 
         "AND T.is_exchanged = " BOOL_FALSE " "
         "AND (T.expected_expiry IS NULL OR T.expected_expiry > " NOW ") "
         "GROUP BY C.id, C.pin, D.url, C.display_name "
-        "ORDER BY MIN(T.issued_at) "
+        "ORDER BY MIN(O.issued_at) "
         "LIMIT " P"2";
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {

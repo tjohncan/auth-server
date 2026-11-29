@@ -2281,8 +2281,8 @@ its grant. The account page lists them.
 ```
 
 `url`'s host is who the operator registered; `client_name` is the app's own name for itself.
-`connected_at` is the Unix time of the oldest live grant. At most 100 are listed, the oldest
-first.
+`connected_at` is when the user first connected the app: the Unix time its oldest live grant
+began, which a refresh doesn't move. At most 100 are listed, the oldest first.
 
 ---
 

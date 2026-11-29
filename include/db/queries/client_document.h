@@ -145,7 +145,7 @@ typedef struct {
     char url[256];
     char client_name[256];
     char resource_name[256];
-    long long connected_at;          /* Unix time of the oldest live refresh token */
+    long long connected_at;          /* Unix time its oldest live grant began */
 } client_document_connected_t;
 
 /*
