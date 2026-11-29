@@ -413,7 +413,8 @@ typedef client_key_data_t admin_client_key_t;
 /*
  * Create a confidential client's key under the key ID the caller chose (see
  * client_key_create_with_id). Returns: 0, 1 if nothing was made (no such client, not
- * confidential, or not the caller's), -2 for a secret out of range, -1 on error.
+ * confidential, or not the caller's), 3 for a client registered from its document, -2
+ * for a secret out of range, -1 on error.
  */
 int admin_create_client_key(db_handle_t *db,
                              long long user_account_pin,

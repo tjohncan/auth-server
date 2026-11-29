@@ -2004,6 +2004,8 @@ HttpResponse *admin_create_client_key_handler(const HttpRequest *req) {
                  "Secret must be between %d and %d characters",
                  crypto_password_min_length(), PASSWORD_MAX_LENGTH);
         resp = response_json_error(400, msg);
+    } else if (result == 3) {
+        resp = response_json_error(409, "This client is registered from its document: the operator changes it by registering the document again");
     } else if (result == 1) {
         resp = response_json_error(409, "Key creation failed: client not found, or not a confidential client");
     } else if (result != 0) {

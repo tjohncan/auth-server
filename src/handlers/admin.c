@@ -501,9 +501,9 @@ int admin_get_client(db_handle_t *db, long long user_account_pin,
  * document again: a tenant who could add a redirect URI could send that agent's codes to
  * an address of their own, under its name, and could use the client's UUID through the
  * ordinary sign-in path, which has no consent step. A tenant may still deactivate it, or
- * link users to it: who uses their resource server is theirs to decide. Client keys need
- * no check: only a confidential client takes one (client_key_create), and a document
- * client is public.
+ * link users to it: who uses their resource server is theirs to decide. A client key is
+ * refused here too, though client_key_create takes keys only for confidential clients and
+ * a document client is public: the answer then says why, whatever that rule becomes.
  *
  * Returns: 3 if it's a document client, 0 if not, -1 if that couldn't be checked
  */
@@ -816,6 +816,14 @@ int admin_create_client_key(db_handle_t *db,
         log_error("Invalid arguments to admin_create_client_key");
         return -1;
     }
+
+    /* The caller's client found first, as for a redirect URI, then refused if it's a
+       document client */
+    client_data_t client;
+    int found = client_get_by_id(db, client_id, user_account_pin, organization_key_pin, &client);
+    if (found != 0) return found > 0 ? 1 : -1;
+    int document = document_client_refused(db, client.pin);
+    if (document != 0) return document;
 
     int rc = client_key_create_with_id(db, user_account_pin, organization_key_pin,
                                        client_id, key_id, secret, note);

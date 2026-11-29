@@ -2828,8 +2828,8 @@ static int test_client_documents(void) {
     }
 
     /* 7. The organization's own admin may deactivate the agent's client, and nothing more:
-          not add a redirect URI, rename it or relink it, which only the operator's next
-          registration does */
+          not add a redirect URI, rename it, relink it or give it a key. Only the operator's
+          next registration changes it */
     char target[256];
     snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"redirect_uri\":\"https://evil.example/cb\"}", client);
     r = post_json("/api/admin/client-redirect-uris", g_admin_cookie, json);
@@ -2848,6 +2848,11 @@ static int test_client_documents(void) {
     r = request("DELETE", target, g_admin_cookie, NULL, NULL, NULL);
     int unlink = r.status;
     reply_free(&r);
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\"}", client);
+    r = post_json("/api/admin/client-keys", g_admin_cookie, json);
+    int add_key = r.status;
+    int key_says_document = r.body && strstr(r.body, "registered from its document") != NULL;
+    reply_free(&r);
     snprintf(target, sizeof(target), "/api/admin/clients?id=%s", client);
     r = request("PUT", target, g_admin_cookie, NULL, "application/json", "{\"is_active\":false}");
     int deactivate = r.status;
@@ -2860,6 +2865,10 @@ static int test_client_documents(void) {
         FAIL("on a document client the organization's admin got %d adding a redirect URI, %d "
              "renaming, %d relinking, %d unlinking, %d deactivating and %d reactivating",
              add_redirect, rename, relink, unlink, deactivate, reactivate);
+    }
+    if (add_key != 409 || !key_says_document) {
+        FAIL("a client key for a document client answered %d, %s the document", add_key,
+             key_says_document ? "naming" : "not naming");
     }
 
     /* 8. Nor may a tenant's resource server take an address that undoes a registration:

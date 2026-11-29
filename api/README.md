@@ -1075,7 +1075,9 @@ Response: Same format as resource server keys (with generated secret shown once,
     or confirmation message for user-provided)
 
 Returns `409` if the client doesn't exist, isn't the caller's, or isn't confidential; no key
-is created and no secret is returned.
+is created and no secret is returned. A client registered from its document
+([`POST /api/admin/client-documents`](#post-apiadminclient-documents)) answers `409` saying so:
+it's public, and the operator's to change.
 
 **GET /api/admin/client-keys**
 List client API keys.
