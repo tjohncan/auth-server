@@ -330,11 +330,18 @@ static HttpResponse *url_client_refused(const HttpRequest *req, const char *body
     if (!g_config->client_id_documents) {
         return response_oauth_error(400, "invalid_client", "Client not found");
     }
+    /* Any client authentication: a secret, a key ID, an Authorization header, or an
+       assertion (RFC 7523, as private_key_jwt sends it) */
     char *secret = form_get_param(body, "client_secret");
     char *key_id = form_get_param(body, "client_key_id");
-    int authenticates = secret || key_id || http_request_get_header(req, "Authorization");
+    char *assertion = form_get_param(body, "client_assertion");
+    char *assertion_type = form_get_param(body, "client_assertion_type");
+    int authenticates = secret || key_id || assertion || assertion_type ||
+                        http_request_get_header(req, "Authorization");
     cleanse_free(secret);
     free(key_id);
+    cleanse_free(assertion);
+    free(assertion_type);
     if (authenticates) {
         log_info("A URL client sent client authentication");
         return response_oauth_error(401, "invalid_client",
@@ -407,7 +414,8 @@ static HttpResponse *url_client_at_token(db_handle_t *db, const HttpRequest *req
         return rc == 0 ? NULL : response_oauth_error(400, "invalid_grant", "Invalid refresh token");
     }
     return response_oauth_error(400, "unauthorized_client",
-                                "A client identified by its URL signs in with authorization_code only");
+                                "A client identified by its URL uses authorization_code and "
+                                "refresh_token only");
 }
 
 /*

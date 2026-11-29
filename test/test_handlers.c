@@ -3203,14 +3203,29 @@ static int url_sign_in_checks(void) {
     snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s"
              "&client_secret=x", rt, SIGNIN_URL_ENC);
     int with_secret = token_form("/token", form, NULL, 0);
+    /* An assertion (RFC 7523, as private_key_jwt sends it) is client authentication too */
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s"
+             "&client_assertion_type=urn%%3Aietf%%3Aparams%%3Aoauth%%3Aclient-assertion-type%%3Ajwt-bearer"
+             "&client_assertion=eyJhbGciOiJub25lIn0.e30.", rt, SIGNIN_URL_ENC);
+    int with_assertion = token_form("/token", form, NULL, 0);
     snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s", rt,
              SIGNIN_URL_ENC);
     free(rt);
     int refreshed = token_form("/token", form, body, sizeof(body));
     char *rt2 = json_get_string(body, "refresh_token");
-    if (with_secret != 401 || refreshed != 200 || !rt2) {
+    if (with_secret != 401 || with_assertion != 401 || refreshed != 200 || !rt2) {
         free(rt2);
-        FAIL("a refresh with a secret answered %d, and without resource %d: %s", with_secret, refreshed, body);
+        FAIL("a refresh with a secret answered %d, with an assertion %d, and without resource %d: %s",
+             with_secret, with_assertion, refreshed, body);
+    }
+    /* Any other grant is refused, saying which two it may use */
+    char other_grant[512];
+    snprintf(form, sizeof(form), "grant_type=client_credentials&client_id=%s", SIGNIN_URL_ENC);
+    int credentials = token_form("/token", form, other_grant, sizeof(other_grant));
+    if (credentials != 400 || !strstr(other_grant, "unauthorized_client") ||
+        !strstr(other_grant, "refresh_token")) {
+        free(rt2);
+        FAIL("a URL client's client_credentials request answered %d: %s", credentials, other_grant);
     }
     snprintf(form, sizeof(form), "token=%s&client_id=%s", rt2, SIGNIN_URL_ENC);
     int revoked = token_form("/revoke", form, NULL, 0);
@@ -3302,6 +3317,7 @@ static int url_sign_in_checks(void) {
     printf("✓ a consent token's time has one spelling, and one out of range is refused\n");
     printf("✓ a redirect to this computer gets the warning, over https too\n");
     printf("✓ its codes and tokens are its own: another URL, a secret or a revoked token is refused\n");
+    printf("✓ an assertion is client authentication too, and any grant but its two is refused, naming them\n");
     printf("✓ an unregistered URL gets a page, and the agent's UUID can't skip consent\n");
     printf("✓ the account lists the connected agent, and disconnecting it revokes its grant\n");
     return 0;
