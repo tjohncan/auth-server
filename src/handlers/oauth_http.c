@@ -26,6 +26,7 @@
 #include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <arpa/inet.h>
 #include <openssl/crypto.h>
 #include <openssl/pem.h>
 #include <openssl/bn.h>
@@ -1145,8 +1146,54 @@ static int user_clicked(const HttpRequest *req) {
            !http_request_get_header(req, "Sec-Purpose") && !http_request_get_header(req, "Purpose");
 }
 
-/* Whether a host names this computer: localhost or a name under it (RFC 6761), [::1], or
-   an IPv4 loopback address. A trailing dot names the same host. */
+/* An IPv4 address as a browser reads a host (the WHATWG URL Standard's IPv4 parser): one
+   to four numbers joined by dots, each decimal, 0x-led hex or 0-led octal, the last filling
+   the bytes the others leave. So 127.1, 0x7f.1 and 2130706433 are all 127.0.0.1. 1 with
+   *out set, or 0 if the host's first n bytes aren't one. */
+static int browser_ipv4(const char *host, size_t n, unsigned long long *out) {
+    unsigned long long part[4];
+    int parts = 0;
+    size_t i = 0;
+    for (;;) {
+        if (parts == 4) return 0;
+        int base = 10;
+        if (n - i >= 2 && host[i] == '0' && (host[i + 1] == 'x' || host[i + 1] == 'X')) {
+            base = 16;
+            i += 2;
+        } else if (n - i >= 2 && host[i] == '0' && host[i + 1] != '.') {
+            base = 8;
+            i += 1;
+        }
+        unsigned long long value = 0;
+        size_t digits = 0;
+        for (; i < n && host[i] != '.'; i++, digits++) {
+            int c = (unsigned char)host[i], digit;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (base == 16 && (c | 0x20) >= 'a' && (c | 0x20) <= 'f') digit = (c | 0x20) - 'a' + 10;
+            else return 0;
+            if (digit >= base) return 0;
+            value = value * (unsigned)base + (unsigned)digit;
+            if (value > 0xFFFFFFFFULL) return 0;
+        }
+        if (digits == 0 && base == 10) return 0;  /* an empty part; "0x" alone is 0 */
+        part[parts++] = value;
+        if (i == n) break;
+        if (++i == n) return 0;  /* a dot with nothing after it */
+    }
+    for (int k = 0; k < parts - 1; k++) {
+        if (part[k] > 255) return 0;
+    }
+    if (part[parts - 1] >= 1ULL << (8 * (5 - parts))) return 0;
+    unsigned long long address = part[parts - 1];
+    for (int k = 0; k < parts - 1; k++) address |= part[k] << (24 - 8 * k);
+    *out = address;
+    return 1;
+}
+
+/* Whether a host names this computer: localhost or a name under it (RFC 6761), or an IP
+   address that reaches it, however it's spelled: 127.0.0.0/8 or 0.0.0.0, and in IPv6 ::1,
+   ::, or one of those IPv4 addresses mapped (::ffff:127.0.0.1). A trailing dot names the
+   same host. */
 static int host_is_this_computer(const char *host) {
     size_t n = strlen(host);
     if (n > 0 && host[n - 1] == '.') n--;
@@ -1154,8 +1201,19 @@ static int host_is_this_computer(const char *host) {
         (n > 10 && strncasecmp(host + n - 10, ".localhost", 10) == 0)) {
         return 1;
     }
-    if (strcmp(host, "[::1]") == 0) return 1;
-    return strncmp(host, "127.", 4) == 0 && strspn(host, "0123456789.") == strlen(host);
+    unsigned long long ipv4;
+    if (n > 0 && browser_ipv4(host, n, &ipv4)) return (ipv4 >> 24) == 127 || ipv4 == 0;
+    char literal[INET6_ADDRSTRLEN];
+    unsigned char a[16];
+    if (n < 2 || host[0] != '[' || host[n - 1] != ']' || n - 2 >= sizeof(literal)) return 0;
+    memcpy(literal, host + 1, n - 2);
+    literal[n - 2] = '\0';
+    if (inet_pton(AF_INET6, literal, a) != 1) return 0;
+    static const unsigned char zeros[15] = { 0 };
+    static const unsigned char mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+    if (memcmp(a, zeros, 15) == 0) return a[15] <= 1;  /* :: or ::1 */
+    if (memcmp(a, mapped, 12) != 0) return 0;
+    return a[12] == 127 || (a[12] | a[13] | a[14] | a[15]) == 0;
 }
 
 /* The page a URL client's request gets when it names no registration: never a redirect,

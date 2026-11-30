@@ -3216,23 +3216,50 @@ static int url_sign_in_checks(void) {
     char deny[4096];
     if (consent_link(body, "deny", deny, sizeof(deny)) != 0) FAIL("no Deny link on the consent page");
 
-    /* 1b. A redirect over https to this computer gets the warning too: the document is
-           registered for a second resource server, with https://localhost:8443/callback */
+    /* 1b. A redirect over https to this computer gets the warning too, however its address
+           is spelled, as a browser reads it: the document is registered for a second
+           resource server, with an https redirect URI for each spelling, and one elsewhere,
+           which the page names instead */
     char rs2[33], doc2[1024], query2[320], body2[4096], target2[2048];
     snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"signin_mcp2\","
              "\"display_name\":\"Signin MCP 2\",\"address\":\"https://mcp2.signin.example/mcp\"}", g_org_id);
     if (admin_create("/api/admin/resource-servers", json, "id", rs2, sizeof(rs2)) != 0) return 1;
-    claude_doc(doc2, sizeof(doc2), "Claude", "\"https://localhost:8443/callback\"");
+    static const struct { const char *uri, *encoded; int computer; } https_redirects[] = {
+        { "https://localhost:8443/callback", "https%3A%2F%2Flocalhost%3A8443%2Fcallback", 1 },
+        { "https://0.0.0.0/cb", "https%3A%2F%2F0.0.0.0%2Fcb", 1 },
+        { "https://127.1/cb", "https%3A%2F%2F127.1%2Fcb", 1 },
+        { "https://0x7f.1/cb", "https%3A%2F%2F0x7f.1%2Fcb", 1 },
+        { "https://2130706433/cb", "https%3A%2F%2F2130706433%2Fcb", 1 },
+        { "https://[0:0:0:0:0:0:0:1]/cb", "https%3A%2F%2F%5B0%3A0%3A0%3A0%3A0%3A0%3A0%3A1%5D%2Fcb", 1 },
+        { "https://[::ffff:127.0.0.1]/cb", "https%3A%2F%2F%5B%3A%3Affff%3A127.0.0.1%5D%2Fcb", 1 },
+        { "https://[::]:8443/cb", "https%3A%2F%2F%5B%3A%3A%5D%3A8443%2Fcb", 1 },
+        { "https://128.0.0.1/cb", "https%3A%2F%2F128.0.0.1%2Fcb", 0 },
+        { "https://[::2]/cb", "https%3A%2F%2F%5B%3A%3A2%5D%2Fcb", 0 },
+        { "https://app.example/cb", "https%3A%2F%2Fapp.example%2Fcb", 0 },
+    };
+    char redirect_list[640] = "";
+    for (size_t i = 0; i < sizeof(https_redirects) / sizeof(https_redirects[0]); i++) {
+        size_t used = strlen(redirect_list);
+        snprintf(redirect_list + used, sizeof(redirect_list) - used, "%s\"%s\"", i ? "," : "",
+                 https_redirects[i].uri);
+    }
+    claude_doc(doc2, sizeof(doc2), "Claude", redirect_list);
     snprintf(query2, sizeof(query2), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", rs2);
     if (register_status(query2, doc2, body2, sizeof(body2)) != 200) {
-        FAIL("registering with an https redirect to localhost: %s", body2);
+        FAIL("registering with https redirects to this computer: %s", body2);
     }
-    snprintf(target2, sizeof(target2), SIGNIN_QUERY, SIGNIN_URL_ENC,
-             "https%3A%2F%2Flocalhost%3A8443%2Fcallback", "https%3A%2F%2Fmcp2.signin.example%2Fmcp");
-    r = request("GET", target2, g_admin_cookie, NULL, NULL, NULL);
-    int https_warned = r.status == 200 && r.body && strstr(r.body, "a program on this computer") != NULL;
-    reply_free(&r);
-    if (!https_warned) FAIL("an https redirect to localhost got no warning on the consent page");
+    for (size_t i = 0; i < sizeof(https_redirects) / sizeof(https_redirects[0]); i++) {
+        snprintf(target2, sizeof(target2), SIGNIN_QUERY, SIGNIN_URL_ENC, https_redirects[i].encoded,
+                 "https%3A%2F%2Fmcp2.signin.example%2Fmcp");
+        r = request("GET", target2, g_admin_cookie, NULL, NULL, NULL);
+        int page = r.status == 200 && r.body != NULL;
+        int warned = page && strstr(r.body, "a program on this computer") != NULL;
+        reply_free(&r);
+        if (!page || warned != https_redirects[i].computer) {
+            FAIL("an https redirect to %s answered a page %d, %s the warning", https_redirects[i].uri,
+                 page, warned ? "with" : "without");
+        }
+    }
 
     /* 2. Refused, each without a redirect: a tampered token, a click a browser didn't vouch
           for, a parameter after consent, and the token in another session */
