@@ -145,6 +145,7 @@ static char *form_get_param(const char *body, const char *key) {
 static HttpResponse *authenticate_token_client(db_handle_t *db,
                                                 const HttpRequest *req,
                                                 const unsigned char *client_id,
+                                                const char *code_url,
                                                 const char *client_key_id_str,
                                                 const char *client_secret,
                                                 const char *operation,
@@ -153,8 +154,18 @@ static HttpResponse *authenticate_token_client(db_handle_t *db,
      * ignored the error and read it anyway would otherwise get uninitialized stack. */
     if (out_client) memset(out_client, 0, sizeof(*out_client));
 
+    /* code_url: a URL client's code exchange, whose client the code names unchecked
+       (url_client_at_token). The client's document URL comes from the same lookup, and
+       must be the URL presented; the exchange then checks the code in full. */
     oauth_client_info_t client;
-    int lookup = oauth_client_lookup(db, client_id, &client);
+    char registered[CLIENT_DOCUMENT_URL_MAX + 1];
+    int lookup = code_url
+        ? oauth_client_lookup_with_url(db, client_id, &client, registered, sizeof(registered))
+        : oauth_client_lookup(db, client_id, &client);
+    if (lookup == 0 && code_url && strcmp(registered, code_url) != 0) {
+        log_warn("A code presented with a URL client_id that isn't its client's");
+        return response_oauth_error(400, "invalid_grant", "Invalid authorization code");
+    }
     if (lookup == -2) {
         /* The database failed — do not blame the caller for it. Telling a client with a
          * perfectly good client_id "Client not found" over a transient DB fault would send
@@ -326,8 +337,10 @@ static HttpResponse *client_credentials(const HttpRequest *req, const char *body
  *
  * Returns: NULL to go on, or the response to give
  */
-static HttpResponse *url_client_refused(const HttpRequest *req, const char *body) {
-    if (!g_config->client_id_documents) {
+static HttpResponse *url_client_refused(const HttpRequest *req, const char *body,
+                                        const char *url) {
+    /* Longer than any registered URL can be: no client */
+    if (!g_config->client_id_documents || strlen(url) > CLIENT_DOCUMENT_URL_MAX) {
         return response_oauth_error(400, "invalid_client", "Client not found");
     }
     /* Any client authentication: a secret, a key ID, an Authorization header, or an
@@ -374,7 +387,7 @@ static int url_client_by_token(db_handle_t *db, const char *token, int refresh_o
 static HttpResponse *url_client_at_token(db_handle_t *db, const HttpRequest *req, const char *body,
                                          const char *grant_type, const char *url,
                                          unsigned char *out_client_id) {
-    HttpResponse *refused = url_client_refused(req, body);
+    HttpResponse *refused = url_client_refused(req, body, url);
     if (refused) return refused;
 
     if (strcmp(grant_type, "authorization_code") == 0) {
@@ -383,26 +396,14 @@ static HttpResponse *url_client_at_token(db_handle_t *db, const HttpRequest *req
             return response_oauth_error(400, "invalid_request",
                                         "code and redirect_uri required for authorization_code grant");
         }
-        signing_key_t *key = NULL;
-        if (signing_key_get_or_rotate(db, SIGNING_KEY_AUTH_REQUEST, &key) != 0) {
-            cleanse_free(code);
-            log_error("Failed to get the auth request key for a URL client's code");
-            return response_json_error(500, "Internal server error");
-        }
-        auth_request_claims_t claims;
-        int decoded = jwt_decode_auth_request(code, key->current_secret, key->prior_secret, &claims);
-        signing_key_free(key);
+        /* The client the code names, read without its signature: it only picks the row
+           whose document URL authenticate_token_client compares with this one, in the
+           client lookup the request makes anyway. The exchange then checks the code in
+           full, its signature and that its client is this one, so a forged payload gains
+           nothing, and no key or HMAC is spent here. */
+        int peeked = jwt_peek_auth_request_client_id(code, out_client_id);
         cleanse_free(code);
-        if (decoded != 0) return response_oauth_error(400, "invalid_grant", "Invalid authorization code");
-
-        char registered[CLIENT_DOCUMENT_URL_MAX + 1];
-        int rc = client_document_url_by_client_id(db, claims.client_id, registered, sizeof(registered));
-        if (rc < 0) return response_json_error(500, "Internal server error");  /* logged */
-        if (rc != 0 || strcmp(registered, url) != 0) {
-            log_warn("A code presented with a URL client_id that isn't its client's");
-            return response_oauth_error(400, "invalid_grant", "Invalid authorization code");
-        }
-        memcpy(out_client_id, claims.client_id, 16);
+        if (peeked != 0) return response_oauth_error(400, "invalid_grant", "Invalid authorization code");
         return NULL;
     }
     if (strcmp(grant_type, "refresh_token") == 0) {
@@ -478,8 +479,13 @@ HttpResponse *token_handler(const HttpRequest *req) {
     /* Decode client_id from hex, or find the client a URL stands for, through the grant's
        credential. The prefix decides, so the hex path costs nothing more. */
     unsigned char client_id[16];
+    char code_url[CLIENT_DOCUMENT_URL_MAX + 1] = "";
     if (strncmp(client_id_str, "https://", 8) == 0) {
         HttpResponse *url_err = url_client_at_token(db, req, body, grant_type, client_id_str, client_id);
+        /* A code's URL is compared in the client lookup authenticate_token_client makes */
+        if (!url_err && strcmp(grant_type, "authorization_code") == 0) {
+            str_copy(code_url, sizeof(code_url), client_id_str);
+        }
         free(client_id_str);
         if (url_err) {
             free(grant_type);
@@ -523,6 +529,7 @@ HttpResponse *token_handler(const HttpRequest *req) {
 
         /* Authenticate the client before consuming the auth code */
         HttpResponse *auth_err = authenticate_token_client(db, req, client_id,
+                                                            code_url[0] ? code_url : NULL,
                                                             client_key_id_str, client_secret,
                                                             "authorization_code", NULL);
         if (auth_err) {
@@ -608,7 +615,7 @@ HttpResponse *token_handler(const HttpRequest *req) {
         }
 
         /* Authenticate the client before rotating the refresh token */
-        HttpResponse *auth_err = authenticate_token_client(db, req, client_id,
+        HttpResponse *auth_err = authenticate_token_client(db, req, client_id, NULL,
                                                             client_key_id_str, client_secret,
                                                             "refresh_token", NULL);
         if (auth_err) {
@@ -1056,10 +1063,12 @@ static int consent_param(const char *query, size_t *out_before, const char **out
 
 /*
  * Whether a consent token is good: 1 allowed, -1 declined, 0 refused (malformed, out of
- * date, or another session's or request's), -2 if it couldn't be checked
+ * date, or another session's or request's), -2 if it couldn't be checked. The auth
+ * request key is fetched into *key, only once the token's form checks out; the caller
+ * frees it, and hands it to oauth_authorize, so a consent costs one fetch.
  */
-static int consent_check(db_handle_t *db, const char *value, const char *session_token,
-                         const char *query, size_t query_len) {
+static int consent_check(db_handle_t *db, signing_key_t **key, const char *value,
+                         const char *session_token, const char *query, size_t query_len) {
     if (!session_token || strlen(value) >= 128) return 0;
 
     /* "<verdict>.<time>.<mac>", each with one spelling: the verdict allow or deny; the time
@@ -1098,19 +1107,17 @@ static int consent_check(db_handle_t *db, const char *value, const char *session
         strcmp(canonical, mac_b64) != 0) {
         return 0;
     }
-    signing_key_t *key = NULL;
-    if (signing_key_get_or_rotate(db, SIGNING_KEY_AUTH_REQUEST, &key) != 0) {
+    if (!*key && signing_key_get_or_rotate(db, SIGNING_KEY_AUTH_REQUEST, key) != 0) {
         log_error("Failed to get the auth request key to check a consent");
         return -2;
     }
-    const char *secrets[] = { key->current_secret, key->prior_secret };
+    const char *secrets[] = { (*key)->current_secret, (*key)->prior_secret };
     int good = 0;
     for (int i = 0; i < 2 && !good; i++) {
         unsigned char mac[HMAC_SHA256_LENGTH];
         good = secrets[i] && consent_mac(secrets[i], session_token, when, verdict, query, query_len, mac) == 0 &&
                crypto_hmac_compare(mac, given, sizeof(mac));
     }
-    signing_key_free(key);
     if (!good) {
         log_warn("A consent token didn't check out for this session and request");
         return 0;
@@ -1442,6 +1449,7 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
        no consent parameter goes on as before. */
     int consent = 0;
     size_t query_len = strlen(query_string);
+    signing_key_t *auth_key = NULL;  /* a consent check's, reused by oauth_authorize */
     {
         size_t before = 0;
         const char *value = NULL;
@@ -1455,12 +1463,13 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
                 cleanse_free(session_token);
                 return response_json_error(400, "Consent needs a click in a current browser");
             }
-            consent = consent_check(db, value, session_token, query_string, before);
+            consent = consent_check(db, &auth_key, value, session_token, query_string, before);
             if (consent == -2) {
                 cleanse_free(session_token);
                 return response_json_error(500, "Internal server error");  /* logged */
             }
             if (consent == 0) {
+                signing_key_free(auth_key);
                 cleanse_free(session_token);
                 return response_json_error(400, "This consent link is out of date or isn't this "
                                                 "browser's: start signing in again");
@@ -1478,8 +1487,9 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
                              code_challenge_method[0] ? code_challenge_method : NULL,
                              state[0] ? state : NULL,
                              session_token,
-                             document_pin, consent,
+                             document_pin, consent, auth_key,
                              &auth_response);
+    signing_key_free(auth_key);
 
     /* After this point, redirect_uri is validated - use OAuth2 error redirects */
 
@@ -1997,7 +2007,7 @@ HttpResponse *revoke_handler(const HttpRequest *req) {
        client's, with 200 and nothing revoked (RFC 7009 Section 2.2) */
     unsigned char client_id[16];
     if (strncmp(client_id_str, "https://", 8) == 0) {
-        HttpResponse *url_err = url_client_refused(req, body);
+        HttpResponse *url_err = url_client_refused(req, body, client_id_str);
         int rc = url_err ? 0 : url_client_by_token(db, token, 0, client_id_str, client_id);
         free(client_id_str);
         if (url_err || rc != 0) {
@@ -2028,7 +2038,7 @@ HttpResponse *revoke_handler(const HttpRequest *req) {
      * be self-harm. Guessing is infeasible. The residual concern is that this is an
      * unauthenticated write path, which the edge rate-limits (see deployment/nginx/). */
     oauth_client_info_t client;
-    HttpResponse *auth_err = authenticate_token_client(db, req, client_id,
+    HttpResponse *auth_err = authenticate_token_client(db, req, client_id, NULL,
                                                         client_key_id_str, client_secret,
                                                         "revoke", &client);
     free(client_key_id_str);

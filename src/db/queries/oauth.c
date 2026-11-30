@@ -12,24 +12,37 @@
 #include <string.h>
 #include <stdio.h>
 
-int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
-                        oauth_client_info_t *out_client) {
+#define CLIENT_LOOKUP_COLUMNS \
+    "SELECT C.id, C.pin, C.organization_pin, C.code_name, C.client_type, C.grant_type, " \
+    "C.require_mfa, C.access_token_ttl_seconds, C.issue_refresh_tokens, " \
+    "C.refresh_token_ttl_seconds, C.maximum_session_seconds, C.secret_rotation_seconds, " \
+    "C.is_universal"
+#define CLIENT_LOOKUP_WHERE \
+    "WHERE C.id = " P"1 " \
+    "AND C.is_active = " BOOL_TRUE " " \
+    "AND O.is_active = " BOOL_TRUE " " \
+    "LIMIT 1"
+
+/* oauth_client_lookup, and with out_url its document's URL from the same row ("" for a
+   client with no document), so a URL client's lookup is one query, as a hex client's is.
+   The hex path's query is unchanged. */
+static int client_lookup(db_handle_t *db, const unsigned char *client_id,
+                         oauth_client_info_t *out_client, char *out_url, size_t url_size) {
     if (!db || !client_id || !out_client) {
         log_error("Invalid arguments to oauth_client_lookup");
         return -2;
     }
 
-    const char *sql =
-        "SELECT C.id, C.pin, C.organization_pin, C.code_name, C.client_type, C.grant_type, "
-        "C.require_mfa, C.access_token_ttl_seconds, C.issue_refresh_tokens, "
-        "C.refresh_token_ttl_seconds, C.maximum_session_seconds, C.secret_rotation_seconds, "
-        "C.is_universal "
-        "FROM " TBL_CLIENT " C "
-        "JOIN " TBL_ORGANIZATION " O ON O.pin = C.organization_pin "
-        "WHERE C.id = " P"1 "
-        "AND C.is_active = " BOOL_TRUE " "
-        "AND O.is_active = " BOOL_TRUE " "
-        "LIMIT 1";
+    const char *sql = out_url
+        ? CLIENT_LOOKUP_COLUMNS ", D.url "
+          "FROM " TBL_CLIENT " C "
+          "JOIN " TBL_ORGANIZATION " O ON O.pin = C.organization_pin "
+          "LEFT JOIN " TBL_CLIENT_DOCUMENT " D ON D.client_pin = C.pin "
+          CLIENT_LOOKUP_WHERE
+        : CLIENT_LOOKUP_COLUMNS " "
+          "FROM " TBL_CLIENT " C "
+          "JOIN " TBL_ORGANIZATION " O ON O.pin = C.organization_pin "
+          CLIENT_LOOKUP_WHERE;
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -97,6 +110,11 @@ int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
 
         out_client->is_universal = db_column_int(stmt, 12);
 
+        if (out_url) {
+            const char *url = (const char *)db_column_text(stmt, 13);
+            str_copy(out_url, url_size, url ? url : "");
+        }
+
         db_finalize(stmt);
         return 0;
     } else if (rc == DB_DONE) {
@@ -108,6 +126,17 @@ int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
         db_finalize(stmt);
         return -2;  /* Database failure — nothing is wrong with the caller's request */
     }
+}
+
+int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
+                        oauth_client_info_t *out_client) {
+    return client_lookup(db, client_id, out_client, NULL, 0);
+}
+
+int oauth_client_lookup_with_url(db_handle_t *db, const unsigned char *client_id,
+                                 oauth_client_info_t *out_client, char *out_url, size_t url_size) {
+    if (!out_url || url_size == 0) return -2;
+    return client_lookup(db, client_id, out_client, out_url, url_size);
 }
 
 /* Whether a loopback redirect URI matches one of the client's on any port

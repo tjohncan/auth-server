@@ -171,6 +171,7 @@ int oauth_authorize(db_handle_t *db,
                     const char *session_token,
                     long long document_pin,
                     int consent,
+                    const signing_key_t *auth_key,
                     oauth_authorize_response_t *out_response) {
     if (!db || !client_id || !out_response) {
         log_error("Invalid arguments to oauth_authorize");
@@ -306,11 +307,16 @@ int oauth_authorize(db_handle_t *db,
         return -9;
     }
 
-    /* Step 9: Get signing key for auth request JWTs */
-    signing_key_t *auth_signing_key = NULL;
-    if (signing_key_get_or_rotate(db, SIGNING_KEY_AUTH_REQUEST, &auth_signing_key) != 0) {
-        log_error("Failed to get auth request signing key");
-        return -7;
+    /* Step 9: Get signing key for auth request JWTs: the caller's, when its consent check
+       fetched it already (not freed here), else fetched here */
+    signing_key_t *owned_key = NULL;
+    const signing_key_t *auth_signing_key = auth_key;
+    if (!auth_signing_key) {
+        if (signing_key_get_or_rotate(db, SIGNING_KEY_AUTH_REQUEST, &owned_key) != 0) {
+            log_error("Failed to get auth request signing key");
+            return -7;
+        }
+        auth_signing_key = owned_key;
     }
 
     /* Step 10: Build JWT claims */
@@ -336,7 +342,7 @@ int oauth_authorize(db_handle_t *db,
     /* Generate random nonce (16 bytes = 32 hex chars) */
     unsigned char nonce_bytes[16];
     if (crypto_random_bytes(nonce_bytes, sizeof(nonce_bytes)) != 0) {
-        signing_key_free(auth_signing_key);
+        signing_key_free(owned_key);
         log_error("Failed to generate nonce");
         return -7;
     }
@@ -357,12 +363,12 @@ int oauth_authorize(db_handle_t *db,
 
     if (secret_len <= 0) {
         OPENSSL_cleanse(secret_bytes, sizeof(secret_bytes));
-        signing_key_free(auth_signing_key);
+        signing_key_free(owned_key);
         log_error("Failed to decode signing secret");
         return -7;
     }
 
-    signing_key_free(auth_signing_key);
+    signing_key_free(owned_key);
 
     /* Step 12: Encode JWT authorization code */
     char *code_jwt = malloc(JWT_MAX_TOKEN_LENGTH);

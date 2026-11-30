@@ -3229,14 +3229,25 @@ static int url_sign_in_checks(void) {
              "https%3A%2F%2Fevil.example%2Fclient");
     int other_url = token_form("/token", form, body, sizeof(body));
     int other_refused = other_url == 400 && strstr(body, "invalid_grant") != NULL;
+    /* The code with its signature altered, under its own URL: what names the client is
+       read before the signature is checked, and the exchange still refuses it */
+    char forged[2048];
+    snprintf(forged, sizeof(forged), "%s", code);
+    size_t forged_len = strlen(forged);
+    if (forged_len > 12) forged[forged_len - 12] = forged[forged_len - 12] == 'A' ? 'B' : 'A';
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, forged, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int forged_status = token_form("/token", form, body, sizeof(body));
+    int forged_refused = forged_status == 400 && strstr(body, "invalid_grant") != NULL;
     snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
              "&client_id=%s&code_verifier=" PKCE_VERIFIER "&resource=%s", code, SIGNIN_REDIRECT_ENC,
              SIGNIN_URL_ENC, SIGNIN_RS_ENC);
     int exchanged = token_form("/token", form, body, sizeof(body));
     char *rt = json_get_string(body, "refresh_token");
-    if (!other_refused || exchanged != 200 || !rt) {
+    if (!other_refused || !forged_refused || exchanged != 200 || !rt) {
         free(rt);
-        FAIL("the code under another URL answered %d, and under its own %d: %s", other_url, exchanged, body);
+        FAIL("the code under another URL answered %d, forged under its own %d, and under its own "
+             "%d: %s", other_url, forged_status, exchanged, body);
     }
     snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s"
              "&client_secret=x", rt, SIGNIN_URL_ENC);
@@ -3427,6 +3438,7 @@ static int url_sign_in_checks(void) {
     printf("✓ a redirect to this computer gets the warning, over https too\n");
     printf("✓ its codes and tokens are its own: another URL, a secret or a revoked token is refused\n");
     printf("✓ an assertion is client authentication too, and any grant but its two is refused, naming them\n");
+    printf("✓ a code with its signature altered is refused under its own URL\n");
     printf("✓ an unregistered URL gets a page, and the agent's UUID can't skip consent\n");
     printf("✓ the account lists the connected agent, and disconnecting it revokes its grant\n");
     printf("✓ an agent lists as connected since its grant began, which a refresh doesn't move\n");

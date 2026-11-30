@@ -862,6 +862,26 @@ int jwt_decode_auth_request(const char *token,
     return -1;
 }
 
+int jwt_peek_auth_request_client_id(const char *token, unsigned char *out_client_id) {
+    if (!token || !out_client_id) return -1;
+    const char *payload_b64 = strchr(token, '.');
+    if (!payload_b64) return -1;
+    payload_b64++;
+    const char *end = strchr(payload_b64, '.');
+    size_t len = end ? (size_t)(end - payload_b64) : 0;
+    unsigned char payload_json[2048];
+    if (len == 0 || len > 4 * (sizeof(payload_json) / 3)) return -1;
+    int n = crypto_base64url_decode(payload_b64, len, payload_json, sizeof(payload_json) - 1);
+    if (n <= 0) return -1;
+    payload_json[n] = '\0';
+    char client_id_hex[65];
+    if (parse_json_string((const char *)payload_json, "client_id", client_id_hex,
+                          sizeof(client_id_hex)) != 0) {
+        return -1;
+    }
+    return hex_to_bytes(client_id_hex, out_client_id, 16) == 0 ? 0 : -1;
+}
+
 /* Helper: Decode auth request JWT with a specific secret */
 static int jwt_decode_auth_request_with_secret(const char *token,
                                                  const char *secret_b64,

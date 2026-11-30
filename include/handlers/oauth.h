@@ -2,6 +2,7 @@
 #define HANDLERS_OAUTH_H
 
 #include "db/db.h"
+#include "crypto/signing_keys.h"
 
 /*
  * OAuth2 Handler Functions
@@ -71,6 +72,8 @@ void oauth_authorize_response_free(oauth_authorize_response_t *resp);
  *                     one: 1 allowed, -1 declined, 0 not asked yet. A document client's
  *                     request asks, and so does a public client's whose loopback
  *                     redirect URI matched only on another port. Ignored for any other.
+ *   auth_key        - The auth request key, when the caller fetched it already to check
+ *                     a consent (the caller frees it); NULL to fetch it here
  *   out_response    - Output: Authorization response (caller must free)
  *
  * Returns: 0 on success,
@@ -95,6 +98,7 @@ int oauth_authorize(db_handle_t *db,
                     const char *session_token,
                     long long document_pin,
                     int consent,
+                    const signing_key_t *auth_key,
                     oauth_authorize_response_t *out_response);
 
 /*

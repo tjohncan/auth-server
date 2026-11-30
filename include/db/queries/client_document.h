@@ -145,12 +145,6 @@ int client_document_resolve(db_handle_t *db, const char *url, const char *resour
 int client_document_redirect_uri_allowed(db_handle_t *db, long long document_pin,
                                          const char *redirect_uri);
 
-/*
- * The URL of a document client, by the client's UUID: 0 found (out_url set), 1 not a
- * document client, -1 failed. For an authorization code, whose claims name the client.
- */
-int client_document_url_by_client_id(db_handle_t *db, const unsigned char *client_id,
-                                     char *out_url, size_t url_size);
 
 /* An agent a user has connected: a document client they hold a live refresh token for */
 typedef struct {

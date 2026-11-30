@@ -45,6 +45,16 @@ int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
                         oauth_client_info_t *out_client);
 
 /*
+ * oauth_client_lookup, with the client's document URL from the same row in out_url ("" if
+ * it has none): what a URL client's token request compares its client_id with, in the one
+ * query a hex client's lookup costs.
+ *
+ * Returns: as oauth_client_lookup
+ */
+int oauth_client_lookup_with_url(db_handle_t *db, const unsigned char *client_id,
+                                 oauth_client_info_t *out_client, char *out_url, size_t url_size);
+
+/*
  * Validate redirect URI is registered for client
  *
  * Performs exact string match validation: whether the client has this exact URI,

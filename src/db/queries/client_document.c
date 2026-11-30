@@ -551,30 +551,6 @@ int client_document_redirect_uri_allowed(db_handle_t *db, long long document_pin
     return match;
 }
 
-int client_document_url_by_client_id(db_handle_t *db, const unsigned char *client_id,
-                                     char *out_url, size_t url_size) {
-    const char *sql =
-        "SELECT D.url FROM " TBL_CLIENT_DOCUMENT " D "
-        "JOIN " TBL_CLIENT " C ON C.pin = D.client_pin WHERE C.id = " P"1";
-    db_stmt_t *stmt = NULL;
-    if (db_prepare(db, &stmt, sql) != 0) {
-        log_error("Failed to prepare the URL lookup for a client's code");
-        return -1;
-    }
-    db_bind_blob(stmt, 1, client_id, 16);
-    int rc = db_step(stmt);
-    if (rc == DB_ROW) {
-        const char *url = (const char *)db_column_text(stmt, 0);
-        str_copy(out_url, url_size, url ? url : "");
-        db_finalize(stmt);
-        return 0;
-    }
-    db_finalize(stmt);
-    if (rc == DB_DONE) return 1;
-    log_error("Error looking up the URL for a client's code");
-    return -1;
-}
-
 int client_document_by_token(db_handle_t *db, const char *token_hash, int refresh_only,
                              unsigned char *out_client_id, char *out_url, size_t url_size) {
     const char *refresh_sql =
