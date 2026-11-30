@@ -241,6 +241,7 @@ async function loadEmails() {
 async function loadConnectedApps() {
     const container = document.getElementById('connectedAppsContent');
     if (!container) return;
+    container.innerHTML = '<p>Loading connected apps...</p>';
     try {
         const response = await fetch(`${API_URL}/user/connected-apps`, { credentials: 'include' });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);

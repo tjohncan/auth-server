@@ -3076,10 +3076,26 @@ static int test_client_documents(void) {
         set_client_id_documents(was);
         FAIL("with client_id_documents off, registering answered %d: %s", off, body);
     }
+    /* The account page learns whether agents sign in from the profile it loads anyway:
+       the field is there only with the setting on, so a server without agents sends the
+       same response as one that never knew of them */
+    Reply r = request("GET", "/api/user/profile", g_admin_cookie, NULL, NULL, NULL);
+    int off_silent = r.status == 200 && r.body && !strstr(r.body, "client_id_documents");
+    reply_free(&r);
     set_client_id_documents(1);
+    r = request("GET", "/api/user/profile", g_admin_cookie, NULL, NULL, NULL);
+    int on_says = r.status == 200 && r.body && strstr(r.body, "\"client_id_documents\":true") != NULL;
+    reply_free(&r);
+    if (!off_silent || !on_says) {
+        set_client_id_documents(was);
+        FAIL("the profile without the setting has no field %d, and with it says so %d", off_silent, on_says);
+    }
     int rc = client_documents_checks();
     set_client_id_documents(was);
-    if (rc == 0) printf("✓ an agent is registered only with client_id_documents on\n");
+    if (rc == 0) {
+        printf("✓ an agent is registered only with client_id_documents on\n");
+        printf("✓ the profile says client_id_documents only when it's on\n");
+    }
     return rc;
 }
 

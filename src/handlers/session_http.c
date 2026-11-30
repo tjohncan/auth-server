@@ -383,7 +383,9 @@ HttpResponse *management_setups_handler(const HttpRequest *req) {
  * GET /api/user/profile
  *
  * Returns profile information for the authenticated user.
- * Requires valid session cookie.
+ * Requires valid session cookie. With client_id_documents on, it also carries
+ * "client_id_documents":true, which the account page reads to offer Connected Apps; a
+ * server without agents sends the response without that field.
  */
 HttpResponse *profile_handler(const HttpRequest *req) {
 
@@ -412,10 +414,11 @@ HttpResponse *profile_handler(const HttpRequest *req) {
     jsonbuf_appendf(jb, "{\"user_id\":\"%s\",\"username\":\"", user_id_hex);
     jsonbuf_append_escaped(jb, profile.username);
     jsonbuf_appendf(jb, "\",\"has_mfa\":%s,\"require_mfa\":%s,"
-                    "\"allow_passwordless_login\":%s}",
+                    "\"allow_passwordless_login\":%s%s}",
                     profile.has_mfa ? "true" : "false",
                     profile.require_mfa ? "true" : "false",
-                    profile.allow_passwordless_login ? "true" : "false");
+                    profile.allow_passwordless_login ? "true" : "false",
+                    g_config->client_id_documents ? ",\"client_id_documents\":true" : "");
 
     return jsonbuf_to_response(jb, 200);
 }

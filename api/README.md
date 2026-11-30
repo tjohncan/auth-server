@@ -2077,6 +2077,11 @@ Get current user's profile information.
 | has_mfa                  | boolean | True if user has at least one confirmed MFA method |
 | require_mfa              | boolean | True if user opted in to enforce MFA on themselves |
 | allow_passwordless_login | boolean | True if user allows login via emailed link         |
+| client_id_documents      | boolean | Present, true, only while the server's `client_id_documents` is on |
+
+`client_id_documents` tells the account page to offer Connected Apps. A server without agents
+sends the response without it, and the page then makes no request for them; with it, the page
+asks for the list only when the user opens that section.
 
 **Error Response** (401 Unauthorized):
 ```json
