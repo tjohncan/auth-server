@@ -486,20 +486,23 @@ publisher or the registration was made in error. A tenant can't undo it, as a te
 deactivating the client. In one transaction:
 - the document's redirect URIs are removed, so nothing signs in through the client, whatever its
   active flag says;
+- its codes not yet exchanged are spent, so a code issued just before is refused at `/token`
+  afterwards, as a replayed one is;
 - every grant any user holds for it is revoked: refresh tokens and the access tokens issued from
-  them.
+  them, and the access token of a sign-in that issued no refresh token.
 
 The registration itself stays, so the organization API still guards the client, and registering
 the document again restores its redirect URIs.
 
 **Query Parameters**: `url` and `resource_server_id`, both required.
 
-**Response** (200 OK):
+**Response** (200 OK): how many grants were revoked, and how many codes spent.
 ```json
 {
   "client_id": "8c2f0e1d4b5a49c7a1e2f3d4c5b6a798",
   "url": "https://claude.ai/oauth/claude-code-client-metadata",
-  "grants_revoked": 3
+  "grants_revoked": 3,
+  "codes_voided": 0
 }
 ```
 

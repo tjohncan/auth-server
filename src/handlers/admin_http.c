@@ -644,7 +644,8 @@ HttpResponse *admin_register_client_document_handler(const HttpRequest *req) {
  *
  * Query: url and resource_server_id, both required.
  *
- * Response: 200 {"client_id","url","grants_revoked"}; 400 for a parameter missing; 404 if
+ * Response: 200 {"client_id","url","grants_revoked","codes_voided"}; 400 for a parameter
+ * missing; 404 if
  * the URL isn't registered for that resource server; 500 if the server failed
  */
 HttpResponse *admin_withdraw_client_document_handler(const HttpRequest *req) {
@@ -673,8 +674,8 @@ HttpResponse *admin_withdraw_client_document_handler(const HttpRequest *req) {
     }
 
     unsigned char client_id[16];
-    int grants = 0;
-    int rc = client_document_withdraw(db, url, rs_id, client_id, &grants);
+    int grants = 0, codes = 0;
+    int rc = client_document_withdraw(db, url, rs_id, client_id, &grants, &codes);
     if (rc == 1) {
         return response_json_error(404, "That URL isn't registered for that resource server");
     }
@@ -686,7 +687,7 @@ HttpResponse *admin_withdraw_client_document_handler(const HttpRequest *req) {
     JsonBuf *jb = jsonbuf_new(1024);
     jsonbuf_appendf(jb, "{\"client_id\":\"%s\",\"url\":\"", client_id_hex);
     jsonbuf_append_escaped(jb, url);
-    jsonbuf_appendf(jb, "\",\"grants_revoked\":%d}", grants);
+    jsonbuf_appendf(jb, "\",\"grants_revoked\":%d,\"codes_voided\":%d}", grants, codes);
     return jsonbuf_to_response(jb, 200);
 }
 

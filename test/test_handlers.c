@@ -3353,7 +3353,9 @@ static int url_sign_in_checks(void) {
 
     /* 5c. The operator withdraws the registration: the grant is revoked, and the URL signs
            in no more, though the client is still active; registering again restores it.
-           Withdrawing a URL that isn't registered there is a 404. */
+           It also cuts a code not yet exchanged, and the access token of a sign-in that
+           issued no refresh token, as a document without refresh_token gets. Withdrawing
+           a URL that isn't registered there is a 404. */
     r = request("GET", link, g_admin_cookie, CLICKED, NULL, NULL);
     c = r.location ? strstr(r.location, "?code=") : NULL;
     code[0] = '\0';
@@ -3363,18 +3365,59 @@ static int url_sign_in_checks(void) {
              "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
     int third = token_form("/token", form, body, sizeof(body));
     char *rt5 = json_get_string(body, "refresh_token");
+    snprintf(back, sizeof(back), "UPDATE " TBL_CLIENT " SET issue_refresh_tokens = " BOOL_FALSE
+             " WHERE " ID_HEX("id") " = '%s'", client);
+    int alone_set = db_execute_direct(db_pool_get_connection(), back) == 0;
+    r = request("GET", link, g_admin_cookie, CLICKED, NULL, NULL);
+    c = r.location ? strstr(r.location, "?code=") : NULL;
+    code[0] = '\0';
+    if (c) snprintf(code, sizeof(code), "%.*s", (int)strcspn(c + 6, "&"), c + 6);
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int alone_exchanged = token_form("/token", form, body, sizeof(body));
+    char *alone = json_get_string(body, "access_token");
+    int alone_only = alone && !strstr(body, "refresh_token");
+    snprintf(back, sizeof(back), "UPDATE " TBL_CLIENT " SET issue_refresh_tokens = " BOOL_TRUE
+             " WHERE " ID_HEX("id") " = '%s'", client);
+    alone_set = db_execute_direct(db_pool_get_connection(), back) == 0 && alone_set;
+    int alone_before = userinfo_status(alone ? alone : "");
+    char pending[2048] = "";
+    r = request("GET", link, g_admin_cookie, CLICKED, NULL, NULL);
+    c = r.location ? strstr(r.location, "?code=") : NULL;
+    if (c) snprintf(pending, sizeof(pending), "%.*s", (int)strcspn(c + 6, "&"), c + 6);
+    reply_free(&r);
+    if (third != 200 || !alone_set || alone_exchanged != 200 || !alone_only ||
+        alone_before != 200 || !pending[0]) {
+        FAIL("before withdrawing: a code exchanged %d; a sign-in without refresh tokens (set %d) "
+             "exchanged %d, an access token alone %d, at /userinfo %d; a code left pending %d",
+             third, alone_set, alone_exchanged, alone_only, alone_before, pending[0] != '\0');
+    }
     char withdraw[256];
     snprintf(withdraw, sizeof(withdraw), "/api/admin/client-documents?url=" CLAUDE_DOC_URL
              "&resource_server_id=%s", rs);
     r = admin_port("DELETE", withdraw, NULL, NULL);
     int withdrawn = r.status;
-    int revoked_some = r.body && strstr(r.body, "\"grants_revoked\":") &&
-                       !strstr(r.body, "\"grants_revoked\":0");
+    const char *counted = r.body ? strstr(r.body, "\"grants_revoked\":") : NULL;
+    int grants_revoked = counted ? atoi(counted + strlen("\"grants_revoked\":")) : 0;
+    counted = r.body ? strstr(r.body, "\"codes_voided\":") : NULL;
+    int codes_voided = counted ? atoi(counted + strlen("\"codes_voided\":")) : 0;
+    int revoked_some = grants_revoked >= 2 && codes_voided >= 1;
     reply_free(&r);
     snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
              rt5 ? rt5 : "", SIGNIN_URL_ENC);
     free(rt5);
     int refresh_after = token_form("/token", form, NULL, 0);
+    int alone_after = userinfo_status(alone ? alone : "");
+    free(alone);
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, pending, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int pending_after = token_form("/token", form, NULL, 0);
+    if (alone_after != 401 || pending_after != 400) {
+        FAIL("after withdrawing (grants revoked %d, codes voided %d): an access token alone at "
+             "/userinfo %d, the code left pending exchanged %d", grants_revoked, codes_voided,
+             alone_after, pending_after);
+    }
     snprintf(target, sizeof(target), SIGNIN_QUERY, SIGNIN_URL_ENC, SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
     r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
     int signin_after = r.status, redirected_after = r.location != NULL;
@@ -3387,12 +3430,12 @@ static int url_sign_in_checks(void) {
                    "&resource_server_id=0123456789abcdef0123456789abcdef", NULL, NULL);
     int unknown = r.status;
     reply_free(&r);
-    if (third != 200 || withdrawn != 200 || !revoked_some || refresh_after != 400 ||
+    if (withdrawn != 200 || !revoked_some || refresh_after != 400 ||
         signin_after != 400 || redirected_after || registered_again != 200 || !restored ||
         unknown != 404) {
-        FAIL("a third code exchanged %d; withdrawing answered %d (grants revoked %d); its refresh "
-             "after %d; signing in after %d%s; registering again %d, restoring consent %d; an "
-             "unknown URL %d", third, withdrawn, revoked_some, refresh_after, signin_after,
+        FAIL("withdrawing answered %d (grants revoked %d, codes voided %d); its refresh after "
+             "%d; signing in after %d%s; registering again %d, restoring consent %d; an unknown "
+             "URL %d", withdrawn, grants_revoked, codes_voided, refresh_after, signin_after,
              redirected_after ? " with a redirect" : "", registered_again, restored, unknown);
     }
 

@@ -551,8 +551,9 @@ int client_documents_live(void) {
 
 int client_document_withdraw(db_handle_t *db, const char *url,
                              const unsigned char *resource_server_id,
-                             unsigned char *out_client_id, int *out_grants) {
+                             unsigned char *out_client_id, int *out_grants, int *out_codes) {
     *out_grants = 0;
+    *out_codes = 0;
     if (db_execute_trusted(db, BEGIN_WRITE) != 0) {
         log_error("Failed to begin withdrawing a client document");
         return -1;
@@ -565,17 +566,14 @@ int client_document_withdraw(db_handle_t *db, const char *url,
     int rc = client_document_find_for_withdraw(db, url, resource_server_id, &document_pin,
                                                &client_pin, out_client_id);
     if (rc == 0) rc = client_document_redirect_uris_clear(db, document_pin);
-    if (rc == 0) {
-        int grants = oauth_revoke_client_grants_in(db, client_pin);
-        if (grants < 0) {
-            rc = -1;
-        } else {
-            *out_grants = grants;
-        }
+    if (rc == 0 &&
+        oauth_revoke_client_credentials_in(db, client_pin, out_grants, out_codes) != 0) {
+        rc = -1;
     }
     if (rc == 0) {
         if (db_execute_trusted(db, "COMMIT") == 0) {
-            log_info("Withdrew a client document's registration: %d grant(s) revoked", *out_grants);
+            log_info("Withdrew a client document's registration: %d grant(s) revoked, %d "
+                     "code(s) spent", *out_grants, *out_codes);
             return 0;
         }
         log_error("Failed to commit withdrawing a client document");
@@ -584,5 +582,6 @@ int client_document_withdraw(db_handle_t *db, const char *url,
     /* After a failed COMMIT too: on SQLite it leaves the transaction open */
     db_execute_trusted(db, "ROLLBACK");
     *out_grants = 0;
+    *out_codes = 0;
     return rc;
 }

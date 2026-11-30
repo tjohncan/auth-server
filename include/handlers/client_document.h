@@ -102,16 +102,16 @@ int client_documents_live(void);
 /*
  * Withdraw a registration, in one transaction: the operator's "no" to the registration's
  * "yes", which a tenant can't undo. The document's redirect URIs are removed, so nothing
- * signs in through the client whatever its active flag says, and every grant any user holds
- * for it is revoked: refresh tokens and the access tokens issued from them. The
- * registration itself stays, so the client is still guarded, and registering the document
- * again restores it.
+ * signs in through the client whatever its active flag says. Every credential any user
+ * holds for it is cut (oauth_revoke_client_credentials_in): its unexchanged codes, and every
+ * grant, refresh tokens and access tokens alike. The registration itself stays, so the
+ * client is still guarded, and registering the document again restores it.
  *
- * Returns: 0 done (out_grants says how many grants were revoked); 1 url isn't registered
- * for that resource server; -1 failed (logged)
+ * Returns: 0 done (out_grants and out_codes say how many grants were revoked and codes
+ * spent); 1 url isn't registered for that resource server; -1 failed (logged)
  */
 int client_document_withdraw(db_handle_t *db, const char *url,
                              const unsigned char *resource_server_id,
-                             unsigned char *out_client_id, int *out_grants);
+                             unsigned char *out_client_id, int *out_grants, int *out_codes);
 
 #endif /* HANDLERS_CLIENT_DOCUMENT_H */

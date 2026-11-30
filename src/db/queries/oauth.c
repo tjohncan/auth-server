@@ -1989,8 +1989,63 @@ int oauth_revoke_user_client_grants(db_handle_t *db, long long user_account_pin,
     return count;
 }
 
-int oauth_revoke_client_grants_in(db_handle_t *db, long long client_pin) {
-    return revoke_client_grants_in(db, -1, client_pin);
+/* Run an UPDATE ... RETURNING bound to one client's pin. Returns how many rows it changed,
+   or -1 (logged) */
+static int update_client_rows(db_handle_t *db, const char *sql, long long client_pin,
+                              const char *what) {
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the statement to %s", what);
+        return -1;
+    }
+    db_bind_int64(stmt, 1, client_pin);
+    int count = 0, rc;
+    while ((rc = db_step(stmt)) == DB_ROW) count++;
+    db_finalize(stmt);
+    if (rc != DB_DONE) {
+        log_error("Failed to %s", what);
+        return -1;
+    }
+    return count;
+}
+
+int oauth_revoke_client_credentials_in(db_handle_t *db, long long client_pin,
+                                       int *out_grants, int *out_codes) {
+    *out_grants = 0;
+    *out_codes = 0;
+
+    /* The codes first. An exchange under way holds its code's row until it commits, so on
+       PostgreSQL this waits for it, and the statements below see the tokens it made; one
+       that comes later finds its code spent and is refused as a replay. Only the last
+       minute's codes are unexpired, which the expiry index finds. */
+    const char *codes_sql =
+        "UPDATE " TBL_AUTHORIZATION_CODE " "
+        "SET is_exchanged = " BOOL_TRUE ", exchanged_at = " NOW ", updated_at = " NOW " "
+        "WHERE client_pin = " P"1 AND is_exchanged = " BOOL_FALSE " "
+        "AND expected_expiry > " NOW " "
+        "RETURNING id";
+    int codes = update_client_rows(db, codes_sql, client_pin, "spend a client's codes");
+    if (codes < 0) return -1;
+
+    int grants = revoke_client_grants_in(db, -1, client_pin);
+    if (grants < 0) return -1;
+
+    /* A live access token no refresh token reached came from a sign-in that issued none:
+       a grant of its own */
+    const char *access_sql =
+        "UPDATE " TBL_ACCESS_TOKEN " "
+        "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
+        "WHERE client_pin = " P"1 AND is_revoked = " BOOL_FALSE " "
+        "AND expected_expiry > " NOW " "
+        "RETURNING id";
+    int alone = update_client_rows(db, access_sql, client_pin, "revoke a client's access tokens");
+    if (alone < 0) return -1;
+
+    *out_grants = grants + alone;
+    *out_codes = codes;
+    log_info("Revoked a client's credentials: %d grant(s), %d of them access tokens alone, "
+             "and %d unexchanged code(s)", grants + alone, alone, codes);
+    return 0;
 }
 
 int oauth_revoke_token_chain(db_handle_t *db,
