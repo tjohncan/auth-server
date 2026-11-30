@@ -1149,13 +1149,20 @@ static int host_is_this_computer(const char *host) {
 }
 
 /* The page a URL client's request gets when it names no registration: never a redirect,
-   since nothing vouches for the redirect URI (CIMD: the server SHOULD tell the user) */
-static HttpResponse *unregistered_page(const char *url, const char *resource) {
-    char url_html[1024], resource_html[2048];
-    const char *keys[] = { "CLIENT_URL", "RESOURCE" };
-    const char *vals[] = { escaped(url, url_html, sizeof(url_html)),
-                           escaped(resource, resource_html, sizeof(resource_html)) };
-    return html_page(400, "pages/authorize-unregistered.html", keys, vals, 2);
+   since nothing vouches for the redirect URI (CIMD: the server SHOULD tell the user). The
+   page is on this server's origin and anyone can link to it, so it repeats nothing a link
+   chose but the client ID's host, and that only when it's a plain host name: letters,
+   digits, dots and hyphens, which can't make a sentence. */
+static HttpResponse *unregistered_page(const char *url) {
+    char host[256], from[320] = "";
+    https_host(url, host, sizeof(host));
+    if (host[0] && strspn(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                "0123456789.-") == strlen(host)) {
+        snprintf(from, sizeof(from), " from <strong>%s</strong>", host);
+    }
+    const char *keys[] = { "CLIENT_HOST" };
+    const char *vals[] = { from };
+    return html_page(400, "pages/authorize-unregistered.html", keys, vals, 1);
 }
 
 /* The consent page. For a document client: the client ID's host first, as the operator
@@ -1376,7 +1383,7 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
         int found = client_document_resolve(db, client_id_str, resource, &signin);
         if (found == 1) {
             log_info("A URL client the operator hasn't registered for this resource");
-            return unregistered_page(client_id_str, resource);
+            return unregistered_page(client_id_str);
         }
         if (found != 0) return response_json_error(500, "Internal server error");  /* logged */
         memcpy(client_id, signin.client_id, 16);

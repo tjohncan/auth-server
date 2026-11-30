@@ -3401,13 +3401,24 @@ static int url_sign_in_checks(void) {
     reply_free(&r);
     if (by_uuid != 400 || uuid_redirected) FAIL("the document client's UUID answered %d", by_uuid);
 
-    /* 7. A URL nobody registered gets the page that says so, never a redirect */
+    /* 7. A URL nobody registered gets the page that says so, never a redirect. The page
+          names the client ID's host when it's a plain host name, and repeats nothing else
+          a link chose: not the resource, and not a "host" that is words */
     snprintf(target, sizeof(target), SIGNIN_QUERY, "https%3A%2F%2Fother.example%2Fclient",
+             SIGNIN_REDIRECT_ENC, "Example+Bank.+Your+account+is+locked%3B+call+555+0100");
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int unregistered = r.status == 400 && !r.location && r.body &&
+                       strstr(r.body, "<strong>other.example</strong>") && !strstr(r.body, "locked");
+    reply_free(&r);
+    snprintf(target, sizeof(target), SIGNIN_QUERY, "https%3A%2F%2FYour%20account%20is%20locked%2Fx",
              SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
     r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
-    int unregistered = r.status == 400 && !r.location && r.body && strstr(r.body, "https://other.example/client");
+    int words_dropped = r.status == 400 && r.body && !strstr(r.body, "locked");
     reply_free(&r);
-    if (!unregistered) FAIL("an unregistered URL didn't get its page");
+    if (!unregistered || !words_dropped) {
+        FAIL("an unregistered URL's page: named its host and dropped the resource %d, dropped a "
+             "host of words %d", unregistered, words_dropped);
+    }
 
     /* 8. The lookup failing is the server's failure, not an unknown client */
     db_handle_t *conn = db_pool_get_connection();
@@ -3448,6 +3459,7 @@ static int url_sign_in_checks(void) {
     printf("✓ a code with its signature altered is refused under its own URL\n");
     printf("✓ the consent page's Allow and Deny wait until the page has been in front of the user\n");
     printf("✓ an unregistered URL gets a page, and the agent's UUID can't skip consent\n");
+    printf("✓ that page repeats no words a link chose, only a plain host name\n");
     printf("✓ the account lists the connected agent, and disconnecting it revokes its grant\n");
     printf("✓ an agent lists as connected since its grant began, which a refresh doesn't move\n");
     printf("✓ the operator withdraws a registration: its grants revoked, its URL signing in no more, "
