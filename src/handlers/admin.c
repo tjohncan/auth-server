@@ -1,4 +1,5 @@
 #include "handlers/admin.h"
+#include "handlers/client_document.h"
 #include "db/queries/client_document.h"
 #include "db/db_sql.h"
 #include "db/queries/org.h"
@@ -335,7 +336,7 @@ int admin_update_resource_server(db_handle_t *db, long long user_account_pin,
     /* Registration made sure an agent's URL was no server's address, and that a URL and a
        resource name one row. A new address mustn't undo either, whether or not the server
        is active: registration counts every server, and one can be reactivated. */
-    if (address && strcmp(address, existing.address) != 0) {
+    if (address && strcmp(address, existing.address) != 0 && client_documents_live()) {
         int conflict = client_document_address_conflict(db, existing.pin, address);
         if (conflict != 0) {
             if (conflict > 0) {
@@ -414,8 +415,8 @@ int admin_create_resource_server(db_handle_t *db, long long user_account_pin,
         return clash;
     }
     /* Registration refuses an agent's URL that is a server's address, so no server may
-       take one as its address afterwards */
-    int conflict = client_document_address_conflict(db, -1, address);
+       take one as its address afterwards (in a run where agents can exist) */
+    int conflict = client_documents_live() ? client_document_address_conflict(db, -1, address) : 0;
     if (conflict != 0) {
         if (conflict > 0) {
             log_info("Resource server creation refused: the address is a registered agent's URL");
@@ -508,6 +509,8 @@ int admin_get_client(db_handle_t *db, long long user_account_pin,
  * Returns: 3 if it's a document client, 0 if not, -1 if that couldn't be checked
  */
 static int document_client_refused(db_handle_t *db, long long client_pin) {
+    /* A run where no document client can exist reads nothing for them */
+    if (!client_documents_live()) return 0;
     int rc = client_document_url_of(db, client_pin, NULL, 0);
     if (rc == 0) {
         log_info("Refused: the client is registered from its document, and only the operator changes it");

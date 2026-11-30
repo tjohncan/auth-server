@@ -1,6 +1,7 @@
 #include "handlers/client_document.h"
 #include "handlers.h"
 #include "db/db_sql.h"
+#include "db/db_pool.h"
 #include "db/queries/client.h"
 #include "db/queries/client_document.h"
 #include "db/queries/oauth.h"
@@ -466,6 +467,86 @@ end:
     *out_created = 0;
     *out_changed = 0;
     return rc;
+}
+
+/* Whether document clients can exist in this run, and the client_id_documents value that
+   was decided for (-1: not yet). The server decides at start, before its workers run, and
+   the setting doesn't change while it serves; a test that changes it gets a new decision. */
+static int documents_live = 0;
+static int documents_decided_for = -1;
+
+/* How many of the two document tables the database has, or -1 if that couldn't be read */
+static int document_tables(db_handle_t *db) {
+#ifdef DB_BACKEND_POSTGRESQL
+    const char *sql =
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'security' "
+        "AND table_name IN ('client_document', 'client_document_redirect_uri')";
+#else
+    const char *sql =
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' "
+        "AND name IN ('client_document', 'client_document_redirect_uri')";
+#endif
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the check for the client document tables");
+        return -1;
+    }
+    int rc = db_step(stmt);
+    int count = rc == DB_ROW ? (int)db_column_int64(stmt, 0) : -1;
+    db_finalize(stmt);
+    if (count < 0) log_error("Failed to check for the client document tables");
+    return count;
+}
+
+int client_documents_decide(db_handle_t *db, int setting_on) {
+    if (!db) return -1;
+    int tables = document_tables(db);
+    if (tables < 0) return -1;
+    if (setting_on) {
+        if (tables != 2) {
+            log_error("client_id_documents is on, but the database lacks the client_document "
+                      "tables: apply their DDL (sql/README.md), then start again");
+            return -1;
+        }
+        documents_live = 1;
+        documents_decided_for = 1;
+        return 0;
+    }
+
+    /* Off: registration is refused, so document clients exist only if registered while it
+       was on. Then their guards stay; otherwise nothing reads the tables, which a database
+       then needn't have. */
+    int live = 0;
+    if (tables == 2) {
+        db_stmt_t *stmt = NULL;
+        if (db_prepare(db, &stmt, "SELECT 1 FROM " TBL_CLIENT_DOCUMENT " LIMIT 1") != 0) {
+            log_error("Failed to prepare the check for registered client documents");
+            return -1;
+        }
+        int rc = db_step(stmt);
+        db_finalize(stmt);
+        if (rc != DB_ROW && rc != DB_DONE) {
+            log_error("Failed to check for registered client documents");
+            return -1;
+        }
+        live = rc == DB_ROW;
+    }
+    if (live) {
+        log_info("client_id_documents is off, but agents are registered: their clients stay "
+                 "guarded, and they can't sign in");
+    }
+    documents_live = live;
+    documents_decided_for = 0;
+    return 0;
+}
+
+int client_documents_live(void) {
+    int setting = g_config && g_config->client_id_documents ? 1 : 0;
+    if (documents_decided_for != setting &&
+        client_documents_decide(db_pool_get_connection(), setting) != 0) {
+        return 1;  /* undecided: guard, as if they may exist (logged) */
+    }
+    return documents_live;
 }
 
 int client_document_withdraw(db_handle_t *db, const char *url,

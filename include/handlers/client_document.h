@@ -80,6 +80,26 @@ int client_document_register(db_handle_t *db, const client_document_t *doc,
                              char *err, size_t err_size);
 
 /*
+ * Decide, once at start, whether document clients can exist in this run, from
+ * client_id_documents and the database:
+ * - on: they can, and the database must have their tables, or the start is refused;
+ * - off: registration is refused, so they exist only if some were registered while it was
+ *   on. Then the organization API keeps guarding them. If none were, nothing reads their
+ *   tables at all, and a database without them works.
+ *
+ * Returns: 0 decided; -1 if the setting is on and the tables are missing, or the database
+ * couldn't be read (logged)
+ */
+int client_documents_decide(db_handle_t *db, int setting_on);
+
+/*
+ * Whether document clients can exist in this run, as decided at start. A path that would
+ * look one up, or guard one, asks this first, so a server that never had an agent reads
+ * nothing for them. 1 if the decision couldn't be made (logged): guard, as if they can.
+ */
+int client_documents_live(void);
+
+/*
  * Withdraw a registration, in one transaction: the operator's "no" to the registration's
  * "yes", which a tenant can't undo. The document's redirect URIs are removed, so nothing
  * signs in through the client whatever its active flag says, and every grant any user holds

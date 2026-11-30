@@ -171,9 +171,10 @@ max_access_token_ttl_seconds = 5097600
 # that path at /authorize and /token, and client_id_metadata_document_supported in the
 # metadata, which MCP clients read to decide whether to send their URL. A URL the
 # operator hasn't registered is refused as an unknown client: auth-server never fetches
-# one. The account page and the organization API read the client_document tables even
-# while this is off, so an existing database needs them (sql/README.md) before the server
-# starts.
+# one. Agents are registered only while this is on. An existing database needs the
+# client_document tables (sql/README.md) before it's turned on, and the server refuses to
+# start with it on and them missing. With it off and no agent ever registered, the server
+# reads nothing for agents, and a database without those tables works.
 # Default: false
 client_id_documents = false
 

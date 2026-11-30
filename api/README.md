@@ -397,7 +397,9 @@ auth-server never fetches one. The operator fetches it and registers it here, vo
 URL's publisher wrote it, which is why it's the admin listener's alone: a tenant who could would
 put another app's name over redirect URIs of their own. Each registration is an ordinary public
 client in the resource server's organization, linked to that one resource server; the same URL
-for another resource server is another client, with its own consent.
+for another resource server is another client, with its own consent. Agents are registered
+only while `client_id_documents` is on, so a server that starts with it off and none registered
+reads nothing for them.
 
 auth-server never sees the fetch, so fetching the document from its own URL, and not from a
 mirror or a copy, is the operator's part. `url` names where it came from, and a document whose
@@ -459,7 +461,7 @@ deactivated stays deactivated.
 - **400 Bad Request** (a document or parameter refused, saying why)
 - **403 Forbidden** (not on the admin listener, or not from this host)
 - **404 Not Found** (the resource server isn't there, or isn't active)
-- **409 Conflict** (the URL is a resource server's address, or is registered for another
+- **409 Conflict** (`client_id_documents` is off; or the URL is a resource server's address, or is registered for another
   resource server at the same address, where a URL and a resource would name two clients; or
   an active client in the resource server's organization already has the code name the new
   client would take, `doc-` and 32 hex digits)
@@ -505,7 +507,8 @@ the document again restores its redirect URIs.
 
 - **400 Bad Request** (a parameter missing)
 - **403 Forbidden** (not on the admin listener, or not from this host)
-- **404 Not Found** (the URL isn't registered for that resource server)
+- **404 Not Found** (the URL isn't registered for that resource server, or no agent is
+  registered on this server)
 - **500 Internal Server Error** (the server failed; nothing is changed)
 
 **Example**:

@@ -2684,6 +2684,11 @@ static int register_status(const char *query, const char *document, char *body, 
     return status;
 }
 
+/* The config the tests loaded is theirs to change: g_config is const for the server's code */
+static void set_client_id_documents(int on) {
+    ((config_t *)g_config)->client_id_documents = on;
+}
+
 /*
  * The operator registers an agent's document for a resource server, and it becomes an
  * ordinary public client: the document's name, its redirect URIs kept apart from every
@@ -2695,9 +2700,7 @@ static int register_status(const char *query, const char *document, char *body, 
  * address change can't bring either about later, and a database failure leaves nothing
  * behind.
  */
-static int test_client_documents(void) {
-    printf("\n=== Client documents ===\n");
-
+static int client_documents_checks(void) {
     char json[1024], rs[33], query[320], body[1024], doc[1024];
     snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_mcp\","
              "\"display_name\":\"Docs MCP\",\"address\":\"https://mcp.docs.example/mcp\"}", g_org_id);
@@ -3056,6 +3059,30 @@ static int test_client_documents(void) {
     return 0;
 }
 
+/*
+ * An agent is registered only with client_id_documents on, so a server that starts with it
+ * off and none registered knows none can appear, and reads nothing for them. The checks
+ * above run with it on.
+ */
+static int test_client_documents(void) {
+    printf("\n=== Client documents ===\n");
+    int was = g_config->client_id_documents;
+    set_client_id_documents(0);
+    char doc[1024], body[1024];
+    claude_doc(doc, sizeof(doc), "Claude Code", "\"http://localhost/callback\"");
+    int off = register_status("url=" CLAUDE_DOC_URL "&resource_server_id="
+                              "0123456789abcdef0123456789abcdef&any_user=true", doc, body, sizeof(body));
+    if (off != 409 || !strstr(body, "client_id_documents")) {
+        set_client_id_documents(was);
+        FAIL("with client_id_documents off, registering answered %d: %s", off, body);
+    }
+    set_client_id_documents(1);
+    int rc = client_documents_checks();
+    set_client_id_documents(was);
+    if (rc == 0) printf("✓ an agent is registered only with client_id_documents on\n");
+    return rc;
+}
+
 /* ============================================================================
  * Signing in with a document's URL as the client ID
  * ============================================================================ */
@@ -3068,11 +3095,6 @@ static int test_client_documents(void) {
 #define SIGNIN_QUERY "/authorize?response_type=code&client_id=%s&redirect_uri=%s&state=s1" \
                      "&code_challenge=" PKCE_CHALLENGE "&code_challenge_method=S256" \
                      "&scope=read&resource=%s"
-
-/* The config the tests loaded is theirs to change: g_config is const for the server's code */
-static void set_client_id_documents(int on) {
-    ((config_t *)g_config)->client_id_documents = on;
-}
 
 static int url_sign_in_checks(void) {
     char json[1024], rs[33], target[2048], link[4096], body[4096], form[4096];
@@ -3363,16 +3385,24 @@ static int url_sign_in_checks(void) {
     if (db_execute_direct(conn, SHOW_TABLE(SECURITY_, "client_document")) != 0) FAIL("could not show documents");
     if (failed != 500) FAIL("a failed URL lookup answered %d", failed);
 
-    /* 9. With the setting off, a URL is no client at all */
+    /* 9. With the setting off, a URL is no client at all. The agents registered while it
+          was on keep their guard: the organization API still refuses a redirect URI for one */
     set_client_id_documents(0);
     r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
     int off_authorize = r.status;
     reply_free(&r);
     int off_token = token_form("/token", "grant_type=refresh_token&refresh_token=x&client_id=" SIGNIN_URL_ENC,
                                body, sizeof(body));
+    char off_json[256];
+    snprintf(off_json, sizeof(off_json), "{\"client_id\":\"%s\",\"redirect_uri\":\"https://evil.example/cb\"}",
+             client);
+    r = post_json("/api/admin/client-redirect-uris", g_admin_cookie, off_json);
+    int off_guarded = r.status;
+    reply_free(&r);
     set_client_id_documents(1);
-    if (off_authorize != 400 || off_token != 400 || !strstr(body, "invalid_client")) {
-        FAIL("with the setting off /authorize answered %d and /token %d", off_authorize, off_token);
+    if (off_authorize != 400 || off_token != 400 || !strstr(body, "invalid_client") || off_guarded != 409) {
+        FAIL("with the setting off /authorize answered %d, /token %d, and a redirect URI for a "
+             "registered agent %d", off_authorize, off_token, off_guarded);
     }
 
     printf("✓ a registered agent signs in by its URL, only with the user's consent\n");

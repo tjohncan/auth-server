@@ -17,6 +17,7 @@
 #include "server/router.h"
 #include "server/http.h"
 #include "handlers.h"
+#include "handlers/client_document.h"
 #include "util/str.h"
 #include "util/template.h"
 #include "util/validation.h"
@@ -1105,6 +1106,16 @@ int main(int argc, char **argv) {
         log_error(key_check == -2
                   ? "Refusing to start: the stored signing keys don't open under encryption_key"
                   : "Refusing to start: encryption_key does not match the database");
+        db_pool_shutdown();
+        encrypt_cleanup();
+        config_free(config);
+        return 1;
+    }
+
+    /* Whether agents' clients can exist this run, decided once: with client_id_documents
+       off and none registered, nothing reads their tables; with it on, they must be there */
+    if (client_documents_decide(setup_db, config->client_id_documents) != 0) {
+        log_error("Refusing to start");
         db_pool_shutdown();
         encrypt_cleanup();
         config_free(config);

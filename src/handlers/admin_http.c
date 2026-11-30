@@ -546,6 +546,11 @@ HttpResponse *admin_register_client_document_handler(const HttpRequest *req) {
     if (!is_localhost(req)) {
         return response_json_error(403, "Admin endpoints are served only on the admin listener, from this host");
     }
+    /* Only with the setting on, so a run that starts with it off and no agent registered
+       knows none can appear (client_documents_decide) */
+    if (!g_config->client_id_documents) {
+        return response_json_error(409, "client_id_documents is off: turn it on to register agents");
+    }
 
     HttpResponse *ct_err = require_content_type(req, "application/json");
     if (ct_err) return ct_err;
@@ -645,6 +650,9 @@ HttpResponse *admin_register_client_document_handler(const HttpRequest *req) {
 HttpResponse *admin_withdraw_client_document_handler(const HttpRequest *req) {
     if (!is_localhost(req)) {
         return response_json_error(403, "Admin endpoints are served only on the admin listener, from this host");
+    }
+    if (!client_documents_live()) {
+        return response_json_error(404, "No agent is registered on this server");
     }
 
     db_handle_t *db = db_pool_get_connection();

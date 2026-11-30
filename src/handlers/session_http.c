@@ -4,6 +4,7 @@
 #include "handlers.h"
 #include "handlers/session.h"
 #include "handlers/oauth.h"
+#include "handlers/client_document.h"
 #include "db/db.h"
 #include "db/db_pool.h"
 #include "db/queries/user.h"
@@ -665,6 +666,12 @@ HttpResponse *connected_apps_handler(const HttpRequest *req) {
     HttpResponse *auth_err = session_require(req, db, SESSION_MFA_IF_REQUIRED, &session);
     if (auth_err) return auth_err;
 
+    /* With client_id_documents off, no agent signs in or refreshes, so none is listed, and
+       nothing is read for one. The account page doesn't ask then (profile_handler). */
+    if (!g_config->client_id_documents) {
+        return response_json_ok("{\"connected_apps\":[]}");
+    }
+
     client_document_connected_t *apps = NULL;
     int count = 0;
     if (client_document_connected_apps(db, session.user_account_pin, 100, &apps, &count) != 0) {
@@ -715,6 +722,7 @@ HttpResponse *delete_connected_app_handler(const HttpRequest *req) {
     int parsed = id_hex && hex_to_bytes(id_hex, client_id, sizeof(client_id)) == 0;
     free(id_hex);
     if (!parsed) return response_json_error(400, "client_id required: the app's client ID");
+    if (!client_documents_live()) return response_json_error(404, "No such connected app");
 
     long long client_pin = 0;
     int found = client_document_pin_by_client_id(db, client_id, &client_pin);
