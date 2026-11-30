@@ -3421,11 +3421,26 @@ static int url_sign_in_checks(void) {
     snprintf(target, sizeof(target), SIGNIN_QUERY, SIGNIN_URL_ENC, SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
     r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
     int signin_after = r.status, redirected_after = r.location != NULL;
+    /* The user came by a browser link, so the answer is a page, as for a URL nobody
+       registered, and not JSON */
+    int paged_after = r.body && strstr(r.body, "<h1>App not registered</h1>") &&
+                      strstr(r.body, "<strong>claude.ai</strong>");
     reply_free(&r);
     int registered_again = register_status(query, doc, body, sizeof(body));
     r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
     int restored = r.status == 200 && r.body && strstr(r.body, "consent=allow.") != NULL;
     reply_free(&r);
+    /* A redirect URI the document doesn't list gets the same page */
+    snprintf(target, sizeof(target), SIGNIN_QUERY, SIGNIN_URL_ENC, "https%3A%2F%2Fevil.example%2Fcb",
+             SIGNIN_RS_ENC);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int unlisted_paged = r.status == 400 && !r.location && r.body &&
+                         strstr(r.body, "<h1>App not registered</h1>") && !strstr(r.body, "evil");
+    reply_free(&r);
+    if (!paged_after || !unlisted_paged) {
+        FAIL("a withdrawn agent's sign-in got the page %d, and a redirect URI its document "
+             "doesn't list %d", paged_after != 0, unlisted_paged != 0);
+    }
     r = admin_port("DELETE", "/api/admin/client-documents?url=https://nobody.example/x"
                    "&resource_server_id=0123456789abcdef0123456789abcdef", NULL, NULL);
     int unknown = r.status;

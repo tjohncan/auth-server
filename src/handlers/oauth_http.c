@@ -1604,7 +1604,11 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
 
     if (rc == -4) {
         /* Client not found or redirect_uri not registered — do NOT redirect
-         * (RFC 6749 Section 4.1.2.1: must not redirect to unverified URI) */
+         * (RFC 6749 Section 4.1.2.1: must not redirect to unverified URI). A URL client's
+         * user came by a browser link, so it gets the page an unregistered one does: its
+         * document doesn't list the redirect URI, or lists none since the operator
+         * withdrew it. */
+        if (url_client) return unregistered_page(client_id_str);
         return response_json_error(400, "Invalid client_id or redirect_uri");
     }
 
