@@ -3475,14 +3475,30 @@ static int url_sign_in_checks(void) {
     if (db_execute_direct(conn, SHOW_TABLE(SECURITY_, "client_document")) != 0) FAIL("could not show documents");
     if (failed != 500) FAIL("a failed URL lookup answered %d", failed);
 
-    /* 9. With the setting off, a URL is no client at all. The agents registered while it
-          was on keep their guard: the organization API still refuses a redirect URI for one */
+    /* 9. With the setting off, a URL is no client at all, and an agent's client ID is
+          refused too, so no agent refreshes; on again, its grant still holds. The agents
+          registered while it was on keep their guard: the organization API still refuses a
+          redirect URI for one */
+    r = request("GET", link, g_admin_cookie, CLICKED, NULL, NULL);
+    c = r.location ? strstr(r.location, "?code=") : NULL;
+    code[0] = '\0';
+    if (c) snprintf(code, sizeof(code), "%.*s", (int)strcspn(c + 6, "&"), c + 6);
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int before_off = token_form("/token", form, body, sizeof(body));
+    char *rt6 = json_get_string(body, "refresh_token");
     set_client_id_documents(0);
     r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
     int off_authorize = r.status;
     reply_free(&r);
     int off_token = token_form("/token", "grant_type=refresh_token&refresh_token=x&client_id=" SIGNIN_URL_ENC,
                                body, sizeof(body));
+    int off_named = strstr(body, "invalid_client") != NULL;
+    char uuid_body[512];
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt6 ? rt6 : "", client);
+    int off_uuid = token_form("/token", form, uuid_body, sizeof(uuid_body));
     char off_json[256];
     snprintf(off_json, sizeof(off_json), "{\"client_id\":\"%s\",\"redirect_uri\":\"https://evil.example/cb\"}",
              client);
@@ -3490,9 +3506,16 @@ static int url_sign_in_checks(void) {
     int off_guarded = r.status;
     reply_free(&r);
     set_client_id_documents(1);
-    if (off_authorize != 400 || off_token != 400 || !strstr(body, "invalid_client") || off_guarded != 409) {
-        FAIL("with the setting off /authorize answered %d, /token %d, and a redirect URI for a "
-             "registered agent %d", off_authorize, off_token, off_guarded);
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt6 ? rt6 : "", SIGNIN_URL_ENC);
+    free(rt6);
+    int on_again = token_form("/token", form, NULL, 0);
+    if (before_off != 200 || off_authorize != 400 || off_token != 400 || !off_named ||
+        off_uuid != 400 || !strstr(uuid_body, "invalid_client") || off_guarded != 409 ||
+        on_again != 200) {
+        FAIL("a sign-in exchanged %d; with the setting off /authorize answered %d, /token %d by "
+             "URL and %d by client ID, and a redirect URI for a registered agent %d; on again, "
+             "its refresh %d", before_off, off_authorize, off_token, off_uuid, off_guarded, on_again);
     }
 
     printf("✓ a registered agent signs in by its URL, only with the user's consent\n");
@@ -3509,6 +3532,7 @@ static int url_sign_in_checks(void) {
     printf("✓ an agent lists as connected since its grant began, which a refresh doesn't move\n");
     printf("✓ the operator withdraws a registration: its grants revoked, its URL signing in no more, "
            "until registered again\n");
+    printf("✓ with the setting off, no agent refreshes, by its URL or its client ID; on again, its grant holds\n");
     return 0;
 }
 

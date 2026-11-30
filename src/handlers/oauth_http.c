@@ -156,15 +156,25 @@ static HttpResponse *authenticate_token_client(db_handle_t *db,
 
     /* code_url: a URL client's code exchange, whose client the code names unchecked
        (url_client_at_token). The client's document URL comes from the same lookup, and
-       must be the URL presented; the exchange then checks the code in full. */
+       must be the URL presented; the exchange then checks the code in full.
+
+       agents_off: client_id_documents is off, but agents registered while it was on
+       remain. An agent's client ID is then refused as its URL is (url_client_refused),
+       so no agent signs in or refreshes while it's off. Its document URL comes from the
+       same lookup, so a server with the setting on, or with no agent, pays nothing. */
+    int agents_off = !code_url && !g_config->client_id_documents && client_documents_live();
     oauth_client_info_t client;
     char registered[CLIENT_DOCUMENT_URL_MAX + 1];
-    int lookup = code_url
+    int lookup = code_url || agents_off
         ? oauth_client_lookup_with_url(db, client_id, &client, registered, sizeof(registered))
         : oauth_client_lookup(db, client_id, &client);
     if (lookup == 0 && code_url && strcmp(registered, code_url) != 0) {
         log_warn("A code presented with a URL client_id that isn't its client's");
         return response_oauth_error(400, "invalid_grant", "Invalid authorization code");
+    }
+    if (lookup == 0 && agents_off && registered[0]) {
+        log_info("An agent's client ID at %s, with client_id_documents off", operation);
+        return response_oauth_error(400, "invalid_client", "Client not found");
     }
     if (lookup == -2) {
         /* The database failed — do not blame the caller for it. Telling a client with a

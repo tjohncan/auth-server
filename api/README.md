@@ -1361,7 +1361,8 @@ registered as, or the grant is `invalid_grant`. Such a client authenticates with
 `client_secret`, a `client_key_id` or an `Authorization` header is `invalid_client` (401), as
 the Client ID Metadata Document draft requires. It has `authorization_code` and `refresh_token`
 only, and `resource` works as for any client. With `client_id_documents` off, a URL is
-`invalid_client`.
+`invalid_client`, and so is a registered agent's client ID: no agent signs in or refreshes
+while it's off, and its grants hold for when it's on again.
 
 **Supported Grant Types**:
 - `authorization_code` - Exchange authorization code for tokens
