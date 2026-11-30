@@ -476,6 +476,45 @@ A document that changes is registered again the same way, and a scheduled job ca
 
 ---
 
+### DELETE /api/admin/client-documents
+
+Withdraw an agent's registration for a resource server, on the admin listener only. This is the
+operator's "no" to a registration's "yes", for when the operator stops vouching for the
+publisher or the registration was made in error. A tenant can't undo it, as a tenant could undo
+deactivating the client. In one transaction:
+- the document's redirect URIs are removed, so nothing signs in through the client, whatever its
+  active flag says;
+- every grant any user holds for it is revoked: refresh tokens and the access tokens issued from
+  them.
+
+The registration itself stays, so the organization API still guards the client, and registering
+the document again restores its redirect URIs.
+
+**Query Parameters**: `url` and `resource_server_id`, both required.
+
+**Response** (200 OK):
+```json
+{
+  "client_id": "8c2f0e1d4b5a49c7a1e2f3d4c5b6a798",
+  "url": "https://claude.ai/oauth/claude-code-client-metadata",
+  "grants_revoked": 3
+}
+```
+
+**Error Responses**:
+
+- **400 Bad Request** (a parameter missing)
+- **403 Forbidden** (not on the admin listener, or not from this host)
+- **404 Not Found** (the URL isn't registered for that resource server)
+- **500 Internal Server Error** (the server failed; nothing is changed)
+
+**Example**:
+```bash
+./auth-server --admin DELETE "/api/admin/client-documents?url=https://claude.ai/oauth/claude-code-client-metadata&resource_server_id=<id>"
+```
+
+---
+
 ### POST /api/admin/users/activate
 
 Activate a user account. Idempotent — activating an already-active user succeeds silently without touching the row.
@@ -928,7 +967,9 @@ TTL back with every change, so a client stored over the access-token limit can't
 there until its TTL is lowered.
 
 A client registered from its document ([`POST /api/admin/client-documents`](#post-apiadminclient-documents)) is the operator's to change, by registering the document again: an update to one answers `409`, unless it only sets `is_active`. Deactivating it
-is how an organization keeps an agent out of its resource server.
+is how an organization keeps an agent out of its resource server. The operator withdraws one
+with [`DELETE /api/admin/client-documents`](#delete-apiadminclient-documents), which the
+organization can't undo.
 
 In an organization, only one active client may have a given code name. Reactivating a client
 while another active client has its code name answers `409`, and changes nothing.

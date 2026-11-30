@@ -79,4 +79,19 @@ int client_document_register(db_handle_t *db, const client_document_t *doc,
                              unsigned char *out_client_id, int *out_created, int *out_changed,
                              char *err, size_t err_size);
 
+/*
+ * Withdraw a registration, in one transaction: the operator's "no" to the registration's
+ * "yes", which a tenant can't undo. The document's redirect URIs are removed, so nothing
+ * signs in through the client whatever its active flag says, and every grant any user holds
+ * for it is revoked: refresh tokens and the access tokens issued from them. The
+ * registration itself stays, so the client is still guarded, and registering the document
+ * again restores it.
+ *
+ * Returns: 0 done (out_grants says how many grants were revoked); 1 url isn't registered
+ * for that resource server; -1 failed (logged)
+ */
+int client_document_withdraw(db_handle_t *db, const char *url,
+                             const unsigned char *resource_server_id,
+                             unsigned char *out_client_id, int *out_grants);
+
 #endif /* HANDLERS_CLIENT_DOCUMENT_H */

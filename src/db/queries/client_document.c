@@ -393,6 +393,59 @@ int client_document_redirect_uri_add(db_handle_t *db, long long document_pin, co
     return 0;
 }
 
+int client_document_find_for_withdraw(db_handle_t *db, const char *url,
+                                      const unsigned char *resource_server_id,
+                                      long long *out_document_pin, long long *out_client_pin,
+                                      unsigned char *out_client_id) {
+    /* By the resource server's ID, active or not: a registration can be withdrawn whatever
+       state its resource server or organization is in */
+    const char *sql =
+        "SELECT D.pin, C.pin, C.id "
+        "FROM " TBL_CLIENT_DOCUMENT " D "
+        "JOIN " TBL_CLIENT " C ON C.pin = D.client_pin "
+        "JOIN " TBL_CLIENT_RESOURCE_SERVER " L ON L.client_pin = C.pin "
+        "JOIN " TBL_RESOURCE_SERVER " RS ON RS.pin = L.resource_server_pin "
+        "WHERE D.url = " P"1 AND RS.id = " P"2 "
+        "LIMIT 1";
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the lookup of a client document to withdraw");
+        return -1;
+    }
+    db_bind_text(stmt, 1, url, -1);
+    db_bind_blob(stmt, 2, resource_server_id, 16);
+
+    int rc = db_step(stmt);
+    if (rc == DB_ROW && db_column_bytes(stmt, 2) == 16) {
+        *out_document_pin = db_column_int64(stmt, 0);
+        *out_client_pin = db_column_int64(stmt, 1);
+        memcpy(out_client_id, db_column_blob(stmt, 2), 16);
+        db_finalize(stmt);
+        return 0;
+    }
+    db_finalize(stmt);
+    if (rc == DB_DONE) return 1;
+    log_error("Error looking up a client document to withdraw");
+    return -1;
+}
+
+int client_document_redirect_uris_clear(db_handle_t *db, long long document_pin) {
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, "DELETE FROM " TBL_CLIENT_DOCUMENT_REDIRECT_URI " "
+                              "WHERE client_document_pin = " P"1") != 0) {
+        log_error("Failed to prepare clearing a client document's redirect URIs");
+        return -1;
+    }
+    db_bind_int64(stmt, 1, document_pin);
+    int rc = db_step(stmt);
+    db_finalize(stmt);
+    if (rc != DB_DONE) {
+        log_error("Failed to clear a client document's redirect URIs");
+        return -1;
+    }
+    return 0;
+}
+
 int client_document_redirect_uri_remove(db_handle_t *db, long long document_pin, const char *uri) {
     const char *sql =
         "DELETE FROM " TBL_CLIENT_DOCUMENT_REDIRECT_URI " "

@@ -254,6 +254,10 @@ HttpResponse *admin_make_org_admin_handler(const HttpRequest *req);
    server (admin listener only) */
 HttpResponse *admin_register_client_document_handler(const HttpRequest *req);
 
+/* DELETE /api/admin/client-documents - Withdraw an agent's registration for a resource
+   server: no redirect URIs, every grant revoked (admin listener only) */
+HttpResponse *admin_withdraw_client_document_handler(const HttpRequest *req);
+
 /* GET /api/admin/list-all-organizations - List all organizations (localhost-only) */
 HttpResponse *admin_list_all_organizations_handler(const HttpRequest *req);
 

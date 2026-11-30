@@ -632,6 +632,56 @@ HttpResponse *admin_register_client_document_handler(const HttpRequest *req) {
     return resp;
 }
 
+/*
+ * Withdraw an MCP agent's registration for a resource server: the operator stops vouching
+ * for it, which a tenant can't undo (client_document_withdraw). Registering the document
+ * again restores it.
+ *
+ * Query: url and resource_server_id, both required.
+ *
+ * Response: 200 {"client_id","url","grants_revoked"}; 400 for a parameter missing; 404 if
+ * the URL isn't registered for that resource server; 500 if the server failed
+ */
+HttpResponse *admin_withdraw_client_document_handler(const HttpRequest *req) {
+    if (!is_localhost(req)) {
+        return response_json_error(403, "Admin endpoints are served only on the admin listener, from this host");
+    }
+
+    db_handle_t *db = db_pool_get_connection();
+    if (!db) {
+        return response_json_error(500, "Database connection unavailable");
+    }
+
+    char url[CLIENT_DOCUMENT_URL_MAX + 1];
+    if (query_value(req, "url", url, sizeof(url)) != 0) {
+        return response_json_error(400, "url is required: the agent's client ID, as registered");
+    }
+    char rs_hex[64];
+    unsigned char rs_id[16];
+    if (query_value(req, "resource_server_id", rs_hex, sizeof(rs_hex)) != 0 ||
+        hex_to_bytes(rs_hex, rs_id, sizeof(rs_id)) != 0) {
+        return response_json_error(400, "resource_server_id is required: the ID of the resource "
+                                        "server it's registered for");
+    }
+
+    unsigned char client_id[16];
+    int grants = 0;
+    int rc = client_document_withdraw(db, url, rs_id, client_id, &grants);
+    if (rc == 1) {
+        return response_json_error(404, "That URL isn't registered for that resource server");
+    }
+    if (rc != 0) {
+        return response_json_error(500, "Internal server error");  /* logged */
+    }
+    char client_id_hex[33];
+    bytes_to_hex(client_id, sizeof(client_id), client_id_hex, sizeof(client_id_hex));
+    JsonBuf *jb = jsonbuf_new(1024);
+    jsonbuf_appendf(jb, "{\"client_id\":\"%s\",\"url\":\"", client_id_hex);
+    jsonbuf_append_escaped(jb, url);
+    jsonbuf_appendf(jb, "\",\"grants_revoked\":%d}", grants);
+    return jsonbuf_to_response(jb, 200);
+}
+
 /* ============================================================================
  * GET /api/admin/list-all-organizations
  * ========================================================================== */

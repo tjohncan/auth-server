@@ -15,6 +15,7 @@ void register_routes(Router *router) {
     router_add(router, HTTP_POST, "/api/admin/users", admin_create_user_handler);
     router_add(router, HTTP_POST, "/api/admin/org-admins", admin_make_org_admin_handler);
     router_add(router, HTTP_POST, "/api/admin/client-documents", admin_register_client_document_handler);
+    router_add(router, HTTP_DELETE, "/api/admin/client-documents", admin_withdraw_client_document_handler);
     router_add(router, HTTP_GET, "/api/admin/list-all-organizations", admin_list_all_organizations_handler);
     router_add(router, HTTP_POST, "/api/admin/organization-keys", admin_create_organization_key_handler);
 

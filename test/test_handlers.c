@@ -3293,6 +3293,51 @@ static int url_sign_in_checks(void) {
         FAIL("a grant begun ten days back, refreshed since, lists as connected %lld s ago", connected_ago);
     }
 
+    /* 5c. The operator withdraws the registration: the grant is revoked, and the URL signs
+           in no more, though the client is still active; registering again restores it.
+           Withdrawing a URL that isn't registered there is a 404. */
+    r = request("GET", link, g_admin_cookie, CLICKED, NULL, NULL);
+    c = r.location ? strstr(r.location, "?code=") : NULL;
+    code[0] = '\0';
+    if (c) snprintf(code, sizeof(code), "%.*s", (int)strcspn(c + 6, "&"), c + 6);
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int third = token_form("/token", form, body, sizeof(body));
+    char *rt5 = json_get_string(body, "refresh_token");
+    char withdraw[256];
+    snprintf(withdraw, sizeof(withdraw), "/api/admin/client-documents?url=" CLAUDE_DOC_URL
+             "&resource_server_id=%s", rs);
+    r = admin_port("DELETE", withdraw, NULL, NULL);
+    int withdrawn = r.status;
+    int revoked_some = r.body && strstr(r.body, "\"grants_revoked\":") &&
+                       !strstr(r.body, "\"grants_revoked\":0");
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt5 ? rt5 : "", SIGNIN_URL_ENC);
+    free(rt5);
+    int refresh_after = token_form("/token", form, NULL, 0);
+    snprintf(target, sizeof(target), SIGNIN_QUERY, SIGNIN_URL_ENC, SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int signin_after = r.status, redirected_after = r.location != NULL;
+    reply_free(&r);
+    int registered_again = register_status(query, doc, body, sizeof(body));
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int restored = r.status == 200 && r.body && strstr(r.body, "consent=allow.") != NULL;
+    reply_free(&r);
+    r = admin_port("DELETE", "/api/admin/client-documents?url=https://nobody.example/x"
+                   "&resource_server_id=0123456789abcdef0123456789abcdef", NULL, NULL);
+    int unknown = r.status;
+    reply_free(&r);
+    if (third != 200 || withdrawn != 200 || !revoked_some || refresh_after != 400 ||
+        signin_after != 400 || redirected_after || registered_again != 200 || !restored ||
+        unknown != 404) {
+        FAIL("a third code exchanged %d; withdrawing answered %d (grants revoked %d); its refresh "
+             "after %d; signing in after %d%s; registering again %d, restoring consent %d; an "
+             "unknown URL %d", third, withdrawn, revoked_some, refresh_after, signin_after,
+             redirected_after ? " with a redirect" : "", registered_again, restored, unknown);
+    }
+
     /* 6. The document client's UUID can't sign in the ordinary way, which has no consent */
     snprintf(target, sizeof(target), SIGNIN_QUERY, client, SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
     r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
@@ -3339,6 +3384,8 @@ static int url_sign_in_checks(void) {
     printf("✓ an unregistered URL gets a page, and the agent's UUID can't skip consent\n");
     printf("✓ the account lists the connected agent, and disconnecting it revokes its grant\n");
     printf("✓ an agent lists as connected since its grant began, which a refresh doesn't move\n");
+    printf("✓ the operator withdraws a registration: its grants revoked, its URL signing in no more, "
+           "until registered again\n");
     return 0;
 }
 

@@ -3,6 +3,7 @@
 #include "db/db_sql.h"
 #include "db/queries/client.h"
 #include "db/queries/client_document.h"
+#include "db/queries/oauth.h"
 #include "crypto/sha256.h"
 #include "util/json.h"
 #include "util/log.h"
@@ -464,5 +465,43 @@ end:
     db_execute_trusted(db, "ROLLBACK");
     *out_created = 0;
     *out_changed = 0;
+    return rc;
+}
+
+int client_document_withdraw(db_handle_t *db, const char *url,
+                             const unsigned char *resource_server_id,
+                             unsigned char *out_client_id, int *out_grants) {
+    *out_grants = 0;
+    if (db_execute_trusted(db, BEGIN_WRITE) != 0) {
+        log_error("Failed to begin withdrawing a client document");
+        return -1;
+    }
+
+    /* The registration stays, so the client is still one the organization API guards;
+       without redirect URIs, /authorize matches none for it whatever its active flag says,
+       and the ordinary path has none to match either */
+    long long document_pin = 0, client_pin = 0;
+    int rc = client_document_find_for_withdraw(db, url, resource_server_id, &document_pin,
+                                               &client_pin, out_client_id);
+    if (rc == 0) rc = client_document_redirect_uris_clear(db, document_pin);
+    if (rc == 0) {
+        int grants = oauth_revoke_client_grants_in(db, client_pin);
+        if (grants < 0) {
+            rc = -1;
+        } else {
+            *out_grants = grants;
+        }
+    }
+    if (rc == 0) {
+        if (db_execute_trusted(db, "COMMIT") == 0) {
+            log_info("Withdrew a client document's registration: %d grant(s) revoked", *out_grants);
+            return 0;
+        }
+        log_error("Failed to commit withdrawing a client document");
+        rc = -1;
+    }
+    /* After a failed COMMIT too: on SQLite it leaves the transaction open */
+    db_execute_trusted(db, "ROLLBACK");
+    *out_grants = 0;
     return rc;
 }

@@ -536,6 +536,15 @@ int oauth_revoke_user_client_grants(db_handle_t *db, long long user_account_pin,
                                     long long client_pin);
 
 /*
+ * Revoke every grant any user holds for a client, inside the caller's transaction, as when
+ * the operator withdraws an agent's registration: each grant's refresh tokens and the
+ * access tokens issued from them (revoke_grant).
+ *
+ * Returns: how many grants were revoked, or -1 on error (the caller rolls back)
+ */
+int oauth_revoke_client_grants_in(db_handle_t *db, long long client_pin);
+
+/*
  * Revoke entire token chain from replay attack detection
  *
  * When a replay attack is detected (authorization code or refresh token reuse),

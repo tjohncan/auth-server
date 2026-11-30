@@ -100,6 +100,20 @@ int client_document_redirect_uris(db_handle_t *db, long long document_pin, int m
 int client_document_redirect_uri_add(db_handle_t *db, long long document_pin, const char *uri);
 int client_document_redirect_uri_remove(db_handle_t *db, long long document_pin, const char *uri);
 
+/* Remove all of the document's redirect URIs, as a withdrawal does. Returns 0 or -1. */
+int client_document_redirect_uris_clear(db_handle_t *db, long long document_pin);
+
+/*
+ * The registration of url for the resource server with this ID, whether or not the
+ * resource server and its organization are active, as a withdrawal finds it.
+ *
+ * Returns: 0 found (outputs set), 1 not registered there, -1 on error
+ */
+int client_document_find_for_withdraw(db_handle_t *db, const char *url,
+                                      const unsigned char *resource_server_id,
+                                      long long *out_document_pin, long long *out_client_pin,
+                                      unsigned char *out_client_id);
+
 /*
  * Whether a client is a document client, and its URL if it is: 0 it is (out_url set),
  * 1 it isn't, -1 failed. Read by the organization API's guard.
