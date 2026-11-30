@@ -158,7 +158,9 @@ static const char *past_space(const char *p) {
 /* Whether the document's jwks holds a private key's member at any depth: d, p, q, dp, dq,
    qi or oth (RSA's and EC's private parts), or k (a symmetric key). The document was
    checked well-formed, so a scan of its strings and brackets is enough; a member is a
-   string followed by ':', its name as written. 0 if there's no jwks. */
+   string followed by ':', its name as written. A name with an escape in it answers 2,
+   since "\u0064" is d to every JSON parser: no key needs one. 0 if there's no jwks, or
+   none of these. */
 static int jwks_private_member(const char *body) {
     static const char *const private_names[] = { "d", "p", "q", "dp", "dq", "qi", "oth", "k" };
     const char *value = NULL;
@@ -187,6 +189,7 @@ static int jwks_private_member(const char *body) {
             if (!end) return 0;
             if (*past_space(end) == ':') {
                 size_t len = (size_t)(end - p) - 2;
+                if (memchr(p + 1, '\\', len)) return 2;
                 for (size_t i = 0; i < sizeof(private_names) / sizeof(private_names[0]); i++) {
                     if (strlen(private_names[i]) == len && memcmp(p + 1, private_names[i], len) == 0) {
                         return 1;
@@ -255,9 +258,15 @@ int client_document_read(const char *body, client_document_t *out, char *err, si
         snprintf(err, err_size, "A client document must not contain both jwks and jwks_uri");
         goto refuse;
     }
-    if (has_jwks && jwks_private_member(body)) {
+    int private_member = has_jwks ? jwks_private_member(body) : 0;
+    if (private_member == 1) {
         snprintf(err, err_size, "A client document's jwks must hold public keys only: it has a "
                  "private key's member (d, p, q, dp, dq, qi, oth or k)");
+        goto refuse;
+    }
+    if (private_member == 2) {
+        snprintf(err, err_size, "A client document's jwks must spell its member names plainly, "
+                 "without escapes");
         goto refuse;
     }
 

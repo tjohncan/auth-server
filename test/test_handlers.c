@@ -2836,6 +2836,9 @@ static int client_documents_checks(void) {
         "\"jwks\":{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"AA\",\"y\":\"AA\",\"d\":\"PRIVATE\"}]}}",
         "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"],"
         "\"jwks\":{\"keys\":[{\"kty\":\"oct\",\"k\":\"c2VjcmV0\"}]}}",
+        /* A member name with an escape: "\u0064" is d to any JSON parser */
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"],"
+        "\"jwks\":{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"AA\",\"y\":\"AA\",\"\\u0064\":\"PRIVATE\"}]}}",
         big,
     };
     for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
