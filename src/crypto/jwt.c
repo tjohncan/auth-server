@@ -67,20 +67,27 @@ static int json_escape_string(const char *input, char *output, size_t output_len
  *
  * Deliberately narrower than RFC 8259 — no \uXXXX, no \b, no \f — and narrower
  * than json_unescape() in util/json.c, which handles all three. That is safe
- * only because of two things, both of which must hold for it to stay safe:
+ * because of two things, both of which must hold for it to stay safe:
  * json_escape_string() above refuses to encode any claim that would need those
- * sequences, and production callers reach this function only after the payload's
- * HMAC has been verified (crypto_hmac_compare, jwt_decode_auth_request_with_secret),
- * so the only payloads parsed here are ones this file produced. Widening the
+ * sequences, and the decoders reach this function only after the payload's HMAC
+ * has been verified (crypto_hmac_compare, jwt_decode_auth_request_with_secret),
+ * so the only claims they return are ones this file produced. Widening the
  * escape side without widening this one reintroduces mint-but-never-redeem
  * tokens.
+ *
+ * One caller parses a payload it hasn't verified: jwt_peek_auth_request_client_id,
+ * which /token calls on whatever a URL client sends as its code, before any
+ * authentication. It reads only the client ID, which picks the client whose
+ * document URL is compared, and the exchange then verifies the code in full, so
+ * a forged payload gains nothing. What it relies on here is memory safety alone.
  *
  * Note that the boundary is custody of the signing secret, not well-formedness:
  * anything holding the key can author arbitrary payload bytes and they will
  * clear the gate. test/fuzz/fuzz_jwt.c does exactly that on purpose — it owns a
- * fixed secret and signs fuzzer-authored payloads — because memory safety here
- * has to hold for any bytes at all, independent of the argument above. That is
- * what the jwt corpus under ASan+UBSan establishes.
+ * fixed secret and signs fuzzer-authored payloads, and hands the same token and
+ * the raw input to the peek — because memory safety here has to hold for any
+ * bytes at all, independent of the argument above. That is what the jwt corpus
+ * under ASan+UBSan establishes.
  */
 static int json_unescape_string(const char *input, char *output, size_t output_len) {
     size_t out_pos = 0;
