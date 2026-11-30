@@ -13,6 +13,7 @@
  * test-db.
  */
 #include "handlers.h"
+#include "handlers/client_document.h"
 #include "server/router.h"
 #include "server/http.h"
 #include "util/config.h"
@@ -41,6 +42,9 @@
 #ifdef EMAIL_SUPPORT
 #include <dirent.h>
 #include <signal.h>
+#include <unistd.h>
+#endif
+#ifdef DB_BACKEND_POSTGRESQL
 #include <unistd.h>
 #endif
 
@@ -3064,6 +3068,53 @@ static int client_documents_checks(void) {
     return 0;
 }
 
+#ifdef DB_BACKEND_POSTGRESQL
+/* client_documents_decide on conn, with what it logs captured into out */
+static int decide_logged(db_handle_t *conn, int setting_on, char *out, size_t size) {
+    out[0] = '\0';
+    fflush(stderr);
+    int saved = dup(STDERR_FILENO);
+    FILE *f = tmpfile();
+    if (saved < 0 || !f || dup2(fileno(f), STDERR_FILENO) < 0) {
+        if (f) fclose(f);
+        if (saved >= 0) close(saved);
+        return -2;
+    }
+    int rc = client_documents_decide(conn, setting_on);
+    fflush(stderr);
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+    rewind(f);
+    size_t n = fread(out, 1, size - 1, f);
+    out[n] = '\0';
+    fclose(f);
+    return rc;
+}
+
+/* A role that can't read the document tables, as on a hardened database whose DDL ran
+   without grants, is told so, not that they're missing. With the setting off, it starts
+   and reads nothing for agents, since it can have registered none. */
+static int document_tables_unreadable(void) {
+    char role[64], sql[256], logged[2048];
+    db_handle_t *conn = db_pool_get_connection();
+    int set_up = scratch_db_role(role, sizeof(role)) == 0;
+    snprintf(sql, sizeof(sql), "GRANT USAGE ON SCHEMA security TO %s; SET ROLE %s", role, role);
+    set_up = set_up && db_execute_direct(conn, sql) == 0;
+    int on = set_up ? decide_logged(conn, 1, logged, sizeof(logged)) : 0;
+    int told = strstr(logged, "can't read the client_document tables") != NULL;
+    int off = set_up ? decide_logged(conn, 0, logged, sizeof(logged)) : -1;
+    int reset = db_execute_direct(conn, "RESET ROLE") == 0;
+    int decided = client_documents_decide(conn, g_config->client_id_documents) == 0;
+    if (!set_up || on != -1 || !told || off != 0 || !reset || !decided) {
+        FAIL("a role that can't read the document tables: set up %d; with the setting on, "
+             "decided %d, told it can't read them %d; with it off, decided %d", set_up, on,
+             told, off);
+    }
+    printf("✓ a role that can't read the document tables is told so, and starts with the setting off\n");
+    return 0;
+}
+#endif
+
 /*
  * An agent is registered only with client_id_documents on, so a server that starts with it
  * off and none registered knows none can appear, and reads nothing for them. The checks
@@ -3095,6 +3146,12 @@ static int test_client_documents(void) {
         set_client_id_documents(was);
         FAIL("the profile without the setting has no field %d, and with it says so %d", off_silent, on_says);
     }
+#ifdef DB_BACKEND_POSTGRESQL
+    if (document_tables_unreadable() != 0) {
+        set_client_id_documents(was);
+        return 1;
+    }
+#endif
     int rc = client_documents_checks();
     set_client_id_documents(was);
     if (rc == 0) {

@@ -475,17 +475,24 @@ end:
 static int documents_live = 0;
 static int documents_decided_for = -1;
 
-/* How many of the two document tables the database has, or -1 if that couldn't be read */
-static int document_tables(db_handle_t *db) {
+/* How many of the two document tables the database has, or -1 if that couldn't be read;
+   readable says whether this connection's role may read both. On PostgreSQL the catalog
+   answers whatever the role's privileges, where information_schema would hide a table the
+   role has none on, and so call a hardened database's ungranted tables missing. */
+static int document_tables(db_handle_t *db, int *readable) {
 #ifdef DB_BACKEND_POSTGRESQL
     const char *sql =
-        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'security' "
-        "AND table_name IN ('client_document', 'client_document_redirect_uri')";
+        "SELECT (to_regclass('" TBL_CLIENT_DOCUMENT "') IS NOT NULL)::int"
+        " + (to_regclass('" TBL_CLIENT_DOCUMENT_REDIRECT_URI "') IS NOT NULL)::int,"
+        " (coalesce(has_table_privilege(to_regclass('" TBL_CLIENT_DOCUMENT "'), 'SELECT'), false)"
+        " AND coalesce(has_table_privilege(to_regclass('" TBL_CLIENT_DOCUMENT_REDIRECT_URI "'),"
+        " 'SELECT'), false))::int";
 #else
     const char *sql =
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' "
+        "SELECT COUNT(*), COUNT(*) = 2 FROM sqlite_master WHERE type = 'table' "
         "AND name IN ('client_document', 'client_document_redirect_uri')";
 #endif
+    *readable = 0;
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
         log_error("Failed to prepare the check for the client document tables");
@@ -493,6 +500,7 @@ static int document_tables(db_handle_t *db) {
     }
     int rc = db_step(stmt);
     int count = rc == DB_ROW ? (int)db_column_int64(stmt, 0) : -1;
+    if (rc == DB_ROW) *readable = db_column_int(stmt, 1) != 0;
     db_finalize(stmt);
     if (count < 0) log_error("Failed to check for the client document tables");
     return count;
@@ -500,12 +508,19 @@ static int document_tables(db_handle_t *db) {
 
 int client_documents_decide(db_handle_t *db, int setting_on) {
     if (!db) return -1;
-    int tables = document_tables(db);
+    int readable = 0;
+    int tables = document_tables(db, &readable);
     if (tables < 0) return -1;
     if (setting_on) {
         if (tables != 2) {
             log_error("client_id_documents is on, but the database lacks the client_document "
                       "tables: apply their DDL (sql/README.md), then start again");
+            return -1;
+        }
+        if (!readable) {
+            log_error("client_id_documents is on, but this server's database role can't read "
+                      "the client_document tables: grant it the privileges it has on the other "
+                      "security tables (sql/postgresql/setup_reference.sql), then start again");
             return -1;
         }
         documents_live = 1;
@@ -515,9 +530,9 @@ int client_documents_decide(db_handle_t *db, int setting_on) {
 
     /* Off: registration is refused, so document clients exist only if registered while it
        was on. Then their guards stay; otherwise nothing reads the tables, which a database
-       then needn't have. */
+       then needn't have. A role that can't read them registered none. */
     int live = 0;
-    if (tables == 2) {
+    if (tables == 2 && readable) {
         db_stmt_t *stmt = NULL;
         if (db_prepare(db, &stmt, "SELECT 1 FROM " TBL_CLIENT_DOCUMENT " LIMIT 1") != 0) {
             log_error("Failed to prepare the check for registered client documents");
