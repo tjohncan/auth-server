@@ -208,7 +208,11 @@ int oauth_redirect_uri_validate(db_handle_t *db, long long client_pin,
 
 int oauth_redirect_uri_allowed(db_handle_t *db, long long client_pin,
                                const char *redirect_uri) {
+    /* A loopback URI registered without a port stands for any port, so it vouches for
+       none, port 80 included: its exact match answers 2 as another port's does. One
+       registered with a port vouches for that port. */
     int registered = oauth_redirect_uri_validate(db, client_pin, redirect_uri);
+    if (registered == 1) return redirect_uri_loopback_portless(redirect_uri) ? 2 : 1;
     if (registered != 0) return registered;
 
     /* RFC 8252 Section 7.3: a native client listens on a port the system picks when

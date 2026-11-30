@@ -996,9 +996,10 @@ one exception: a loopback URI, `http://` and `127.0.0.1`, `[::1]` or `localhost`
 matches on any port, since a native app picks its port when it runs (RFC 8252 §7.3). Register
 it with no port, or any one, and everything but the port must still match. Any program on
 the computer could be listening on a port the client didn't register, so for a public client
-a match on another port asks the user first: a page names the client, warns that nothing can
-prove which program finishes the sign-in, and offers Allow and Deny (RFC 8252 §8.6). A URI
-registered with the very port the app uses is asked nothing. URIs registered
+a sign-in there asks the user first: a page names the client, warns that nothing can prove
+which program finishes the sign-in, and offers Allow and Deny (RFC 8252 §8.6). A URI
+registered without a port registers none, so every sign-in through it is asked, port 80
+included. A URI registered with the very port the app uses is asked nothing there. URIs registered
 before the fragment rule aren't rechecked. Plain http is allowed to any host: it
 exposes the code and state on the wire to that client's own users only, PKCE keeps a code seen
 there from being redeemed, and it's the client deployer's call. (OAuth 2.1 and RFC 9700 §2.6

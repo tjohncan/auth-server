@@ -476,6 +476,12 @@ int redirect_uri_loopback_match(const char *presented, const char *registered) {
            strcmp(presented_rest, registered_rest) == 0;
 }
 
+int redirect_uri_loopback_portless(const char *uri) {
+    size_t host_end;
+    const char *rest;
+    return uri && loopback_parts(uri, &host_end, &rest) && rest == uri + host_end;
+}
+
 /* ============================================================================
  * Patterns, for values created or set
  * ========================================================================== */

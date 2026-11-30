@@ -705,7 +705,8 @@ static int test_redirect_uris(void) {
        the URI may differ, and no other URI gets the leniency. http://localhost:3000/callback
        is registered above. Any program on the computer could listen on a port the client
        didn't register exactly, so this public client's user is asked first, on a page that
-       names the client. A URI registered exactly is asked nothing.
+       names the client. A URI registered without a port registers none, so even its exact
+       match, port 80, is asked. A URI registered with its port is asked nothing there.
 
        Registering stays exact: the same URI without its port is another URI, stored, and
        not taken for the one with it */
@@ -725,7 +726,8 @@ static int test_redirect_uris(void) {
 
     static const struct { const char *presented; int status; } loopback[] = {
         { "http%3A%2F%2Flocalhost%3A54321%2Fcallback", 200 },  /* another port: asked */
-        { "http%3A%2F%2Flocalhost%2Fcallback", 302 },          /* registered exactly */
+        { "http%3A%2F%2Flocalhost%2Fcallback", 200 },          /* registered with no port: asked */
+        { "http%3A%2F%2Flocalhost%3A3000%2Fcallback", 302 },   /* registered with this port */
         { "http%3A%2F%2Flocalhost%3A54321%2Fcallback%2F", 400 },
         { "http%3A%2F%2F127.0.0.1%3A54321%2Fcallback", 400 },
         { "http%3A%2F%2Flocalhost.evil.example%3A3000%2Fcallback", 400 },

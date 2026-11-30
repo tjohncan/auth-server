@@ -188,6 +188,14 @@ int redirect_uri_is_loopback(const char *uri);
 int redirect_uri_loopback_match(const char *presented, const char *registered);
 
 /*
+ * redirect_uri_loopback_portless - Whether a redirect URI is loopback-shaped
+ * (redirect_uri_is_loopback) and names no port, so a browser sends it to port 80
+ *
+ * Returns: 1 if it is, 0 if not
+ */
+int redirect_uri_loopback_portless(const char *uri);
+
+/*
  * validate_scope - Validate OAuth2 scope string (RFC 6749 Section 3.3)
  *
  * Rules:

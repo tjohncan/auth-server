@@ -728,6 +728,15 @@ void test_loopback_redirects(void) {
     assert(!redirect_uri_loopback_match("https://127.0.0.1:5000/cb", "https://127.0.0.1/cb"));
     assert(!redirect_uri_loopback_match("http://127.0.0.1:5000/cb", "https://app.example/cb"));
 
+    /* One that names no port goes to port 80, and an explicit :80 names it */
+    assert(redirect_uri_loopback_portless("http://localhost/callback"));
+    assert(redirect_uri_loopback_portless("http://127.0.0.1"));
+    assert(redirect_uri_loopback_portless("http://[::1]?x=1"));
+    assert(!redirect_uri_loopback_portless("http://localhost:80/callback"));
+    assert(!redirect_uri_loopback_portless("http://127.0.0.1:5000/callback"));
+    assert(!redirect_uri_loopback_portless("https://localhost/callback"));
+    assert(!redirect_uri_loopback_portless("http://app.example/callback"));
+
     static const char *const lookalikes[] = {
         "http://127.0.0.1.evil.example/callback",
         "http://127.0.0.1@evil.example/callback",
@@ -749,6 +758,7 @@ void test_loopback_redirects(void) {
     };
     for (size_t i = 0; i < sizeof(lookalikes) / sizeof(lookalikes[0]); i++) {
         assert(!redirect_uri_is_loopback(lookalikes[i]));
+        assert(!redirect_uri_loopback_portless(lookalikes[i]));
         assert(!redirect_uri_loopback_match(lookalikes[i], "http://127.0.0.1/callback"));
     }
     printf("✓ any port on a loopback redirect URI, nothing else, and no lookalike counts\n");

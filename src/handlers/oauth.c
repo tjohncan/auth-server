@@ -202,10 +202,11 @@ int oauth_authorize(db_handle_t *db,
     }
 
     /* Who asks the user (step 8b): a document client, every time; and a public client
-       whose loopback redirect URI matched only on another port. Any program on the
-       computer can listen on that port and redeem the code with its own PKCE, so the
-       user says whether this sign-in is theirs (RFC 8252 Section 8.6). A port registered
-       exactly is asked nothing, and a confidential client's code needs its secret. */
+       whose loopback redirect URI reaches a port it didn't register: another port, or
+       port 80 for a URI registered without one. Any program on the computer can listen
+       on that port and redeem the code with its own PKCE, so the user says whether this
+       sign-in is theirs (RFC 8252 Section 8.6). A port registered exactly is asked
+       nothing, and a confidential client's code needs its secret. */
     int ask_user = document_pin > 0 ||
                    (uri_valid == 2 && strcmp(client.client_type, "public") == 0);
 

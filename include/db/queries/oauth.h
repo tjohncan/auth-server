@@ -77,9 +77,10 @@ int oauth_redirect_uri_validate(db_handle_t *db, long long client_pin,
  * client's registered with any port, or none (RFC 8252 Section 7.3). Nothing else
  * about it may differ.
  *
- * Returns: 1 if registered exactly, 2 if it matched only as a loopback URI on another
- * port (any program on the computer could be listening, so a public client's user is
- * asked), 0 if not allowed, -1 on error
+ * Returns: 1 if registered exactly, 2 if it reaches a loopback port the client didn't
+ * register: it matched on another port, or it matched one registered without a port,
+ * which a browser sends to port 80 (any program on the computer could be listening, so
+ * a public client's user is asked), 0 if not allowed, -1 on error
  */
 int oauth_redirect_uri_allowed(db_handle_t *db, long long client_pin,
                                const char *redirect_uri);

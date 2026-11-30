@@ -646,7 +646,8 @@ See **[sql/README.md](sql/README.md)** for full schema documentation. Key design
 - Partial unique indexes enforce single-use semantics
 - Refresh token rotation with chain tracking for replay detection
 - Registered redirect URI validation: exact match, no wildcards. The one exception is a
-  loopback URI's port (RFC 8252 §7.3), and a public client's user is then asked first
+  loopback URI's port (RFC 8252 §7.3), and a public client's user is asked first on a port
+  it didn't register
 
 ## Deliberate Tradeoffs
 
@@ -741,8 +742,9 @@ or an org admin can create that link. Two kinds of sign-in ask the user first, o
 Allow and Deny:
 - an MCP agent signing in by its document's URL, every time: the operator vouches for the URL,
   and the user says whether this sign-in is theirs;
-- a public client whose loopback redirect URI matched only on another port, since any program
-  on the computer could be listening there (RFC 8252 §8.6).
+- a public client signing in at a loopback port it didn't register, port 80 included when its
+  redirect URI names no port, since any program on the computer could be listening there
+  (RFC 8252 §8.6).
 
 An agent registered with `any_user=true` is a universal client, so it needs no `client_user`
 link.
