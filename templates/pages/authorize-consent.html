@@ -6,6 +6,7 @@
 <title>Allow access?</title>
 <link rel="stylesheet" href="/css/base.css">
 <link rel="stylesheet" href="/css/templates.css">
+<script src="/js/consent-arm.js"></script>
 </head><body>
 <div class="page-container">
 <h1>{{CLIENT_HOST}}</h1>
@@ -15,5 +16,5 @@
 <p>Access it asks for: {{SCOPES}}</p>
 <p>{{REDIRECT}}</p>
 </div>
-<p><a href="{{ALLOW_HREF}}"><strong>Allow</strong></a> &nbsp; <a href="{{DENY_HREF}}">Deny</a></p>
+<p class="consent-actions"><a href="{{ALLOW_HREF}}"><strong>Allow</strong></a> &nbsp; <a href="{{DENY_HREF}}">Deny</a></p>
 </div></body></html>

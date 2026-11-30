@@ -1662,6 +1662,12 @@ not on a script's navigation or a prefetch. Allow answers with a code as usual; 
 the same client, redirect URI and PKCE challenge, so only the verifier the first one needs can
 redeem it.
 
+In the browser, Allow and Deny stay inert until the page has been in front of the user: its
+window visible and focused for a third of a second, then a pointer movement, a touch or a key
+press. Leaving the page or its window losing focus starts that over. A double-click begun on
+another page, whose second click would land here as this page appears, then finds them inert
+(`static/js/consent-arm.js`). Without script, they work as plain links.
+
 - **400 Bad Request**, a page, and no redirect: the URL and the resource name no active
   registration. Nothing vouches for its redirect URI, so the page says the app isn't registered
   here.

@@ -760,10 +760,13 @@ static int test_redirect_uris(void) {
     char allow[4096], deny[4096], code[2048] = "";
     int named = strstr(page, "<h1>Management UI</h1>") != NULL;
     int warned = strstr(page, "a program on this computer") != NULL;
-    if (!named || !warned || consent_link(page, "allow", allow, sizeof(allow)) != 0 ||
+    int armed = strstr(page, "<script src=\"/js/consent-arm.js\"></script>") &&
+                strstr(page, "class=\"consent-actions\"");
+    if (!named || !warned || !armed || consent_link(page, "allow", allow, sizeof(allow)) != 0 ||
         consent_link(page, "deny", deny, sizeof(deny)) != 0) {
-        FAIL("the page for a loopback port the client didn't register: named %d, warned %d: %s",
-             named, warned, strstr(page, "<body>") ? strstr(page, "<body>") : page);
+        FAIL("the page for a loopback port the client didn't register: named %d, warned %d, "
+             "links wait %d: %s", named, warned, armed,
+             strstr(page, "<body>") ? strstr(page, "<body>") : page);
     }
     r = request("GET", deny, g_admin_cookie, CLICKED, NULL, NULL);
     int denied = r.status == 302 && r.location && strncmp(r.location, port_uri, port_len) == 0 &&
@@ -3142,10 +3145,14 @@ static int url_sign_in_checks(void) {
     int host_first = strstr(body, "<h1>claude.ai</h1>") != NULL;
     int name_escaped = strstr(body, "Claude &lt;script&gt;x&lt;/script&gt;") && !strstr(body, "<script>");
     int warned = strstr(body, "a program on this computer") != NULL;
-    if (page_status != 200 || !host_first || !name_escaped || !warned ||
+    /* Allow and Deny wait until the page has been in front of the user (consent-arm.js) */
+    int armed = strstr(body, "<script src=\"/js/consent-arm.js\"></script>") &&
+                strstr(body, "class=\"consent-actions\"");
+    if (page_status != 200 || !host_first || !name_escaped || !warned || !armed ||
         consent_link(body, "allow", link, sizeof(link)) != 0) {
-        FAIL("the consent page answered %d (host first %d, name escaped %d, warned %d): %s",
-             page_status, host_first, name_escaped, warned, strstr(body, "<body>"));
+        FAIL("the consent page answered %d (host first %d, name escaped %d, warned %d, links "
+             "wait %d): %s", page_status, host_first, name_escaped, warned, armed,
+             strstr(body, "<body>"));
     }
     char deny[4096];
     if (consent_link(body, "deny", deny, sizeof(deny)) != 0) FAIL("no Deny link on the consent page");
@@ -3439,6 +3446,7 @@ static int url_sign_in_checks(void) {
     printf("✓ its codes and tokens are its own: another URL, a secret or a revoked token is refused\n");
     printf("✓ an assertion is client authentication too, and any grant but its two is refused, naming them\n");
     printf("✓ a code with its signature altered is refused under its own URL\n");
+    printf("✓ the consent page's Allow and Deny wait until the page has been in front of the user\n");
     printf("✓ an unregistered URL gets a page, and the agent's UUID can't skip consent\n");
     printf("✓ the account lists the connected agent, and disconnecting it revokes its grant\n");
     printf("✓ an agent lists as connected since its grant began, which a refresh doesn't move\n");
