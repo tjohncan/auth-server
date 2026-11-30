@@ -173,10 +173,15 @@ max_access_token_ttl_seconds = 5097600
 # operator hasn't registered is refused as an unknown client: auth-server never fetches
 # one. Agents are registered only while this is on. Turned off, no agent signs in or
 # refreshes, by its URL or its client ID, and their grants hold for when it's on again.
-# An existing database needs the
-# client_document tables (sql/README.md) before it's turned on, and the server refuses to
-# start with it on and them missing. With it off and no agent ever registered, the server
-# reads nothing for agents, and a database without those tables works.
+# An existing database needs the client_document tables (sql/README.md) before it's
+# turned on, and the server refuses to start with it on and them missing. With it off
+# and no agent ever registered, the server reads nothing for agents, and a database
+# without those tables works.
+# Servers that share a database should all have the same value. Each decides at start
+# whether agents can exist, and one that started with this off while none was registered
+# doesn't keep tenants from changing an agent's client registered through another
+# server, until it restarts. So turn it on in every server, and restart them all, before
+# registering the first agent.
 # Default: false
 client_id_documents = false
 

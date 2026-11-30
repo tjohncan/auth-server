@@ -170,6 +170,10 @@ with a systemd unit. The load balancer forwards HTTP traffic to port 8080.
 Internet → ALB (TLS + WAF) → EC2:8080 (auth-server)
 ```
 
+Instances that share one database should run the same `auth.conf`. `client_id_documents` in
+particular is read at start: turn it on in every instance, and restart them all, before
+registering the first MCP agent (`auth.conf.example` says why).
+
 The server itself sends only three security headers: `X-Content-Type-Options: nosniff`,
 `X-Frame-Options: SAMEORIGIN` and `Content-Security-Policy: frame-ancestors 'self'`.
 Everything else the shipped nginx config adds (HSTS, Referrer-Policy,
