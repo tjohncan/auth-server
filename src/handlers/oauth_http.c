@@ -146,6 +146,7 @@ static char *form_get_param(const char *body, const char *key) {
 static HttpResponse *authenticate_token_client(db_handle_t *db,
                                                 const HttpRequest *req,
                                                 const unsigned char *client_id,
+                                                int by_url,
                                                 const char *code_url,
                                                 const char *client_key_id_str,
                                                 const char *client_secret,
@@ -157,24 +158,35 @@ static HttpResponse *authenticate_token_client(db_handle_t *db,
 
     /* code_url: a URL client's code exchange, whose client the code names unchecked
        (url_client_at_token). The client's document URL comes from the same lookup, and
-       must be the URL presented; the exchange then checks the code in full.
+       must be the URL presented; the exchange then checks the code in full. The lookup
+       also says whether the document still lists a redirect URI. A withdrawn registration
+       lists none, so its code is refused, even one a sign-in in flight inserted after the
+       withdrawal spent the others.
 
-       agents_off: client_id_documents is off, but agents registered while it was on
-       remain. An agent's client ID is then refused as its URL is (url_client_refused),
-       so no agent signs in or refreshes while it's off. Its document URL comes from the
-       same lookup, so a server with the setting on, or with no agent, pays nothing. */
-    int agents_off = !code_url && !g_config->client_id_documents && client_documents_live();
+       by_url 0, with agents registered (client_documents_live): an agent's client UUID is
+       refused for a grant, setting on or off. An agent exchanges and refreshes by its URL,
+       the path that checks its registration still stands; the UUID path checks nothing
+       about it. /revoke takes either, since revoking only takes access away. The document
+       URL comes from the client lookup the request makes anyway, so a server that never
+       registered an agent pays nothing. */
+    int uuid_refused = !by_url && strcmp(operation, "revoke") != 0 && client_documents_live();
     oauth_client_info_t client;
     char registered[CLIENT_DOCUMENT_URL_MAX + 1];
-    int lookup = code_url || agents_off
-        ? oauth_client_lookup_with_url(db, client_id, &client, registered, sizeof(registered))
+    int listed = 0;
+    int lookup = code_url || uuid_refused
+        ? oauth_client_lookup_with_url(db, client_id, &client, registered, sizeof(registered),
+                                       &listed)
         : oauth_client_lookup(db, client_id, &client);
     if (lookup == 0 && code_url && strcmp(registered, code_url) != 0) {
         log_warn("A code presented with a URL client_id that isn't its client's");
         return response_oauth_error(400, "invalid_grant", "Invalid authorization code");
     }
-    if (lookup == 0 && agents_off && registered[0]) {
-        log_info("An agent's client ID at %s, with client_id_documents off", operation);
+    if (lookup == 0 && code_url && !listed) {
+        log_info("A code of a withdrawn registration's");
+        return response_oauth_error(400, "invalid_grant", "Invalid authorization code");
+    }
+    if (lookup == 0 && uuid_refused && registered[0]) {
+        log_info("An agent's client UUID at %s: an agent uses its URL", operation);
         return response_oauth_error(400, "invalid_client", "Client not found");
     }
     if (lookup == -2) {
@@ -343,15 +355,17 @@ static HttpResponse *client_credentials(const HttpRequest *req, const char *body
  * A client_id that is a URL, at /token or /revoke. The credential presented already names
  * the client row, so there's no lookup by URL: the client is the one the code's claims or
  * the token's row names, and the URL must be that client's document's. The setting must
- * be on, and a URL client sends no client authentication (CIMD: one whose auth method is
- * none and sends any is refused with invalid_client).
+ * be on, except that revoking takes a URL whenever agents are registered: revoking only
+ * takes access away. A URL client sends no client authentication (CIMD: one whose auth
+ * method is none and sends any is refused with invalid_client).
  *
  * Returns: NULL to go on, or the response to give
  */
 static HttpResponse *url_client_refused(const HttpRequest *req, const char *body,
-                                        const char *url) {
+                                        const char *url, int revoking) {
     /* Longer than any registered URL can be: no client */
-    if (!g_config->client_id_documents || strlen(url) > CLIENT_DOCUMENT_URL_MAX) {
+    int allowed = revoking ? client_documents_live() : g_config->client_id_documents;
+    if (!allowed || strlen(url) > CLIENT_DOCUMENT_URL_MAX) {
         return response_oauth_error(400, "invalid_client", "Client not found");
     }
     /* Any client authentication: a secret, a key ID, an Authorization header, or an
@@ -375,7 +389,9 @@ static HttpResponse *url_client_refused(const HttpRequest *req, const char *body
 }
 
 /* The URL client a token belongs to, its URL checked: 0 with out_client_id set, 1 if it's
-   no document client's token or another URL's (logged), -1 if the lookup failed */
+   no document client's token, another URL's, or, for a refresh, a withdrawn registration's
+   (logged), -1 if the lookup failed. A refresh token can outlive a withdrawal: a sign-in
+   in flight can make one after the withdrawal revoked the rest. */
 static int url_client_by_token(db_handle_t *db, const char *token, int refresh_only,
                                const char *url, unsigned char *out_client_id) {
     char hash[SHA256_HEX_LENGTH];
@@ -384,11 +400,16 @@ static int url_client_by_token(db_handle_t *db, const char *token, int refresh_o
         log_error("Failed to hash a URL client's token");
         return -1;
     }
+    int listed = 0;
     int rc = client_document_by_token(db, hash, refresh_only, out_client_id, registered,
-                                      sizeof(registered));
+                                      sizeof(registered), &listed);
     if (rc != 0) return rc;
     if (strcmp(registered, url) != 0) {
         log_warn("A token presented with a URL client_id that isn't its client's");
+        return 1;
+    }
+    if (!listed) {
+        log_info("A refresh token of a withdrawn registration's");
         return 1;
     }
     return 0;
@@ -398,7 +419,7 @@ static int url_client_by_token(db_handle_t *db, const char *token, int refresh_o
 static HttpResponse *url_client_at_token(db_handle_t *db, const HttpRequest *req, const char *body,
                                          const char *grant_type, const char *url,
                                          unsigned char *out_client_id) {
-    HttpResponse *refused = url_client_refused(req, body, url);
+    HttpResponse *refused = url_client_refused(req, body, url, 0);
     if (refused) return refused;
 
     if (strcmp(grant_type, "authorization_code") == 0) {
@@ -491,7 +512,8 @@ HttpResponse *token_handler(const HttpRequest *req) {
        credential. The prefix decides, so the hex path costs nothing more. */
     unsigned char client_id[16];
     char code_url[CLIENT_DOCUMENT_URL_MAX + 1] = "";
-    if (strncmp(client_id_str, "https://", 8) == 0) {
+    int by_url = strncmp(client_id_str, "https://", 8) == 0;
+    if (by_url) {
         HttpResponse *url_err = url_client_at_token(db, req, body, grant_type, client_id_str, client_id);
         /* A code's URL is compared in the client lookup authenticate_token_client makes */
         if (!url_err && strcmp(grant_type, "authorization_code") == 0) {
@@ -539,7 +561,7 @@ HttpResponse *token_handler(const HttpRequest *req) {
         }
 
         /* Authenticate the client before consuming the auth code */
-        HttpResponse *auth_err = authenticate_token_client(db, req, client_id,
+        HttpResponse *auth_err = authenticate_token_client(db, req, client_id, by_url,
                                                             code_url[0] ? code_url : NULL,
                                                             client_key_id_str, client_secret,
                                                             "authorization_code", NULL);
@@ -626,7 +648,7 @@ HttpResponse *token_handler(const HttpRequest *req) {
         }
 
         /* Authenticate the client before rotating the refresh token */
-        HttpResponse *auth_err = authenticate_token_client(db, req, client_id, NULL,
+        HttpResponse *auth_err = authenticate_token_client(db, req, client_id, by_url, NULL,
                                                             client_key_id_str, client_secret,
                                                             "refresh_token", NULL);
         if (auth_err) {
@@ -2085,8 +2107,9 @@ HttpResponse *revoke_handler(const HttpRequest *req) {
        token that isn't that URL's client's is answered as any token that isn't the
        client's, with 200 and nothing revoked (RFC 7009 Section 2.2) */
     unsigned char client_id[16];
-    if (strncmp(client_id_str, "https://", 8) == 0) {
-        HttpResponse *url_err = url_client_refused(req, body, client_id_str);
+    int by_url = strncmp(client_id_str, "https://", 8) == 0;
+    if (by_url) {
+        HttpResponse *url_err = url_client_refused(req, body, client_id_str, 1);
         int rc = url_err ? 0 : url_client_by_token(db, token, 0, client_id_str, client_id);
         free(client_id_str);
         if (url_err || rc != 0) {
@@ -2117,7 +2140,7 @@ HttpResponse *revoke_handler(const HttpRequest *req) {
      * be self-harm. Guessing is infeasible. The residual concern is that this is an
      * unauthenticated write path, which the edge rate-limits (see deployment/nginx/). */
     oauth_client_info_t client;
-    HttpResponse *auth_err = authenticate_token_client(db, req, client_id, NULL,
+    HttpResponse *auth_err = authenticate_token_client(db, req, client_id, by_url, NULL,
                                                         client_key_id_str, client_secret,
                                                         "revoke", &client);
     free(client_key_id_str);

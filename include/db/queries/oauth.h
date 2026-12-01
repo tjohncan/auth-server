@@ -47,12 +47,15 @@ int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
 /*
  * oauth_client_lookup, with the client's document URL from the same row in out_url ("" if
  * it has none): what a URL client's token request compares its client_id with, in the one
- * query a hex client's lookup costs.
+ * query a hex client's lookup costs. out_listed (may be NULL) says whether the document
+ * still lists a redirect URI: a withdrawn registration lists none, since registering takes
+ * at least one. It's 0 for a client with no document.
  *
  * Returns: as oauth_client_lookup
  */
 int oauth_client_lookup_with_url(db_handle_t *db, const unsigned char *client_id,
-                                 oauth_client_info_t *out_client, char *out_url, size_t url_size);
+                                 oauth_client_info_t *out_client, char *out_url, size_t url_size,
+                                 int *out_listed);
 
 /*
  * Validate redirect URI is registered for client

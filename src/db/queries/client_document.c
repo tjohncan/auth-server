@@ -552,20 +552,27 @@ int client_document_redirect_uri_allowed(db_handle_t *db, long long document_pin
 }
 
 int client_document_by_token(db_handle_t *db, const char *token_hash, int refresh_only,
-                             unsigned char *out_client_id, char *out_url, size_t url_size) {
+                             unsigned char *out_client_id, char *out_url, size_t url_size,
+                             int *out_listed) {
+    /* A refresh also reads whether the document still lists a redirect URI, in the same
+       query; /revoke takes a withdrawn registration's tokens, so it doesn't ask */
     const char *refresh_sql =
-        "SELECT C.id, D.url FROM " TBL_REFRESH_TOKEN " T "
+        "SELECT C.id, D.url, "
+        "CASE WHEN EXISTS (SELECT 1 FROM " TBL_CLIENT_DOCUMENT_REDIRECT_URI " R "
+        "WHERE R.client_document_pin = D.pin) THEN 1 ELSE 0 END "
+        "FROM " TBL_REFRESH_TOKEN " T "
         "JOIN " TBL_CLIENT " C ON C.pin = T.client_pin "
         "JOIN " TBL_CLIENT_DOCUMENT " D ON D.client_pin = C.pin WHERE T.token = " P"1";
     const char *either_sql =
-        "SELECT C.id, D.url FROM " TBL_REFRESH_TOKEN " T "
+        "SELECT C.id, D.url, 1 FROM " TBL_REFRESH_TOKEN " T "
         "JOIN " TBL_CLIENT " C ON C.pin = T.client_pin "
         "JOIN " TBL_CLIENT_DOCUMENT " D ON D.client_pin = C.pin WHERE T.token = " P"1 "
         "UNION ALL "
-        "SELECT C.id, D.url FROM " TBL_ACCESS_TOKEN " T "
+        "SELECT C.id, D.url, 1 FROM " TBL_ACCESS_TOKEN " T "
         "JOIN " TBL_CLIENT " C ON C.pin = T.client_pin "
         "JOIN " TBL_CLIENT_DOCUMENT " D ON D.client_pin = C.pin WHERE T.token = " P"2 "
         "LIMIT 1";
+    if (out_listed) *out_listed = 0;
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, refresh_only ? refresh_sql : either_sql) != 0) {
         log_error("Failed to prepare the token's URL client lookup");
@@ -578,6 +585,7 @@ int client_document_by_token(db_handle_t *db, const char *token_hash, int refres
         const char *url = (const char *)db_column_text(stmt, 1);
         memcpy(out_client_id, db_column_blob(stmt, 0), 16);
         str_copy(out_url, url_size, url ? url : "");
+        if (out_listed) *out_listed = db_column_int(stmt, 2);
         db_finalize(stmt);
         return 0;
     }

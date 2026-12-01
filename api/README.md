@@ -491,6 +491,13 @@ deactivating the client. In one transaction:
 - every grant any user holds for it is revoked: refresh tokens and the access tokens issued from
   them, and the access token of a sign-in that issued no refresh token.
 
+After it, `/token` refuses the registration's codes and refresh tokens, whenever they were made.
+So a sign-in caught in flight by the withdrawal, whose code lands after the transaction spent the
+others, gets at most an access token. Revoked access tokens read as inactive at
+[`POST /introspect`](#post-introspect) and `/userinfo`. A resource server that verifies tokens
+itself accepts one until it expires, which is an hour unless the registration set
+`access_token_ttl_seconds`.
+
 The registration itself stays, so the organization API still guards the client, and registering
 the document again restores its redirect URIs.
 
@@ -1360,9 +1367,12 @@ through the credential: the code's or the refresh token's client must be the one
 registered as, or the grant is `invalid_grant`. Such a client authenticates with nothing: a
 `client_secret`, a `client_key_id` or an `Authorization` header is `invalid_client` (401), as
 the Client ID Metadata Document draft requires. It has `authorization_code` and `refresh_token`
-only, and `resource` works as for any client. With `client_id_documents` off, a URL is
-`invalid_client`, and so is a registered agent's client ID: no agent signs in or refreshes
-while it's off, and its grants hold for when it's on again.
+only, and `resource` works as for any client. An agent uses its URL: its own client ID is
+`invalid_client` here, with the setting on or off, since only the URL's path checks that the
+registration still stands. A withdrawn registration's code or refresh token is
+`invalid_grant`. With `client_id_documents` off, a URL is `invalid_client` too: no agent signs
+in or refreshes while it's off, and its grants hold for when it's on again. Access tokens
+already issued stay valid until they expire.
 
 **Supported Grant Types**:
 - `authorization_code` - Exchange authorization code for tokens
@@ -1799,7 +1809,9 @@ OAuth2 token revocation endpoint (RFC 7009). Allows clients to revoke access or 
 
 A `client_id` that is a URL ([A client ID that is a URL](#a-client-id-that-is-a-url)) is found
 through the token, as at [`POST /token`](#post-token). A token that isn't that URL's client's is
-answered as any token that isn't the client's: 200, with nothing revoked.
+answered as any token that isn't the client's: 200, with nothing revoked. Revoking only takes
+access away, so an agent may revoke its tokens by its URL or its client ID, with
+`client_id_documents` on or off, and after its registration is withdrawn.
 
 **Security**: Confidential clients must authenticate (`client_key_id` + `client_secret`). Public
 clients identify themselves with `client_id` alone — they hold no secret, and requiring one would

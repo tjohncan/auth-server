@@ -25,16 +25,21 @@
 
 /* oauth_client_lookup, and with out_url its document's URL from the same row ("" for a
    client with no document), so a URL client's lookup is one query, as a hex client's is.
-   The hex path's query is unchanged. */
+   out_listed then says whether the document still lists a redirect URI; a client with no
+   document skips that probe. The hex path's query is unchanged. */
 static int client_lookup(db_handle_t *db, const unsigned char *client_id,
-                         oauth_client_info_t *out_client, char *out_url, size_t url_size) {
+                         oauth_client_info_t *out_client, char *out_url, size_t url_size,
+                         int *out_listed) {
     if (!db || !client_id || !out_client) {
         log_error("Invalid arguments to oauth_client_lookup");
         return -2;
     }
 
     const char *sql = out_url
-        ? CLIENT_LOOKUP_COLUMNS ", D.url "
+        ? CLIENT_LOOKUP_COLUMNS ", D.url, "
+          "CASE WHEN D.pin IS NULL THEN 0 "
+          "WHEN EXISTS (SELECT 1 FROM " TBL_CLIENT_DOCUMENT_REDIRECT_URI " R "
+          "WHERE R.client_document_pin = D.pin) THEN 1 ELSE 0 END "
           "FROM " TBL_CLIENT " C "
           "JOIN " TBL_ORGANIZATION " O ON O.pin = C.organization_pin "
           "LEFT JOIN " TBL_CLIENT_DOCUMENT " D ON D.client_pin = C.pin "
@@ -113,6 +118,7 @@ static int client_lookup(db_handle_t *db, const unsigned char *client_id,
         if (out_url) {
             const char *url = (const char *)db_column_text(stmt, 13);
             str_copy(out_url, url_size, url ? url : "");
+            if (out_listed) *out_listed = db_column_int(stmt, 14);
         }
 
         db_finalize(stmt);
@@ -130,13 +136,15 @@ static int client_lookup(db_handle_t *db, const unsigned char *client_id,
 
 int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
                         oauth_client_info_t *out_client) {
-    return client_lookup(db, client_id, out_client, NULL, 0);
+    return client_lookup(db, client_id, out_client, NULL, 0, NULL);
 }
 
 int oauth_client_lookup_with_url(db_handle_t *db, const unsigned char *client_id,
-                                 oauth_client_info_t *out_client, char *out_url, size_t url_size) {
+                                 oauth_client_info_t *out_client, char *out_url, size_t url_size,
+                                 int *out_listed) {
     if (!out_url || url_size == 0) return -2;
-    return client_lookup(db, client_id, out_client, out_url, url_size);
+    if (out_listed) *out_listed = 0;
+    return client_lookup(db, client_id, out_client, out_url, url_size, out_listed);
 }
 
 /* Whether a loopback redirect URI matches one of the client's on any port

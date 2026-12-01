@@ -174,9 +174,12 @@ int client_document_pin_by_client_id(db_handle_t *db, const unsigned char *clien
 /*
  * The document client a token belongs to, by the token's SHA-256 hex: a refresh token,
  * or, unless refresh_only, an access token too. 0 found (out_client_id and out_url set),
- * 1 no such token or not a document client's, -1 failed.
+ * 1 no such token or not a document client's, -1 failed. With refresh_only, out_listed
+ * (may be NULL) says whether the document still lists a redirect URI, which a withdrawn
+ * registration doesn't; otherwise it's 1.
  */
 int client_document_by_token(db_handle_t *db, const char *token_hash, int refresh_only,
-                             unsigned char *out_client_id, char *out_url, size_t url_size);
+                             unsigned char *out_client_id, char *out_url, size_t url_size,
+                             int *out_listed);
 
 #endif /* DB_QUERIES_CLIENT_DOCUMENT_H */

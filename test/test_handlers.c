@@ -3493,7 +3493,6 @@ static int url_sign_in_checks(void) {
     reply_free(&r);
     snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
              rt5 ? rt5 : "", SIGNIN_URL_ENC);
-    free(rt5);
     int refresh_after = token_form("/token", form, NULL, 0);
     int alone_after = userinfo_status(alone ? alone : "");
     free(alone);
@@ -3504,6 +3503,47 @@ static int url_sign_in_checks(void) {
         FAIL("after withdrawing (grants revoked %d, codes voided %d): an access token alone at "
              "/userinfo %d, the code left pending exchanged %d", grants_revoked, codes_voided,
              alone_after, pending_after);
+    }
+
+    /* A sign-in in flight as the withdrawal runs can insert its code after the withdrawal
+       spent the others, and a grant can outlive it the same way. Neither can be raced here,
+       so their end state is staged: the pending code made unspent again, and the third
+       sign-in's refresh token unrevoked. /token still refuses both, by URL and by client
+       UUID, since the registration lists no redirect URI */
+    char code_hash[SHA256_HEX_LENGTH], rt5_hash[SHA256_HEX_LENGTH], staged[512];
+    int hashed = crypto_sha256_hex(pending, strlen(pending), code_hash, sizeof(code_hash)) == 0 &&
+                 crypto_sha256_hex(rt5 ? rt5 : "", rt5 ? strlen(rt5) : 0, rt5_hash, sizeof(rt5_hash)) == 0;
+    snprintf(staged, sizeof(staged), "UPDATE " TBL_AUTHORIZATION_CODE " SET is_exchanged = "
+             BOOL_FALSE ", exchanged_at = NULL WHERE code = '%s'", code_hash);
+    int code_staged = hashed && db_execute_direct(db_pool_get_connection(), staged) == 0;
+    snprintf(staged, sizeof(staged), "UPDATE " TBL_REFRESH_TOKEN " SET is_revoked = " BOOL_FALSE
+             ", revoked_at = NULL WHERE token = '%s'", rt5_hash);
+    int grant_staged = hashed && db_execute_direct(db_pool_get_connection(), staged) == 0;
+    char late_body[512];
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, pending, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int late_code = token_form("/token", form, late_body, sizeof(late_body));
+    int late_code_grant = strstr(late_body, "invalid_grant") != NULL;
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, pending, SIGNIN_REDIRECT_ENC, client);
+    int late_code_uuid = token_form("/token", form, late_body, sizeof(late_body));
+    int late_code_uuid_client = strstr(late_body, "invalid_client") != NULL;
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt5 ? rt5 : "", SIGNIN_URL_ENC);
+    int late_refresh = token_form("/token", form, late_body, sizeof(late_body));
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt5 ? rt5 : "", client);
+    int late_refresh_uuid = token_form("/token", form, late_body, sizeof(late_body));
+    int late_refresh_uuid_client = strstr(late_body, "invalid_client") != NULL;
+    free(rt5);
+    if (!code_staged || !grant_staged || late_code != 400 || !late_code_grant ||
+        late_code_uuid != 400 || !late_code_uuid_client || late_refresh != 400 ||
+        late_refresh_uuid != 400 || !late_refresh_uuid_client) {
+        FAIL("after withdrawing, a code made late (staged %d) exchanged %d by URL%s and %d by "
+             "client UUID%s; a grant that outlived it (staged %d) refreshed %d by URL and %d by "
+             "client UUID%s", code_staged, late_code, late_code_grant ? "" : " (not invalid_grant)",
+             late_code_uuid, late_code_uuid_client ? "" : " (not invalid_client)", grant_staged,
+             late_refresh, late_refresh_uuid, late_refresh_uuid_client ? "" : " (not invalid_client)");
     }
     snprintf(target, sizeof(target), SIGNIN_QUERY, SIGNIN_URL_ENC, SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
     r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
@@ -3577,10 +3617,13 @@ static int url_sign_in_checks(void) {
     if (db_execute_direct(conn, SHOW_TABLE(SECURITY_, "client_document")) != 0) FAIL("could not show documents");
     if (failed != 500) FAIL("a failed URL lookup answered %d", failed);
 
-    /* 9. With the setting off, a URL is no client at all, and an agent's client ID is
-          refused too, so no agent refreshes; on again, its grant still holds. The agents
-          registered while it was on keep their guard: the organization API still refuses a
-          redirect URI for one */
+    /* 9. An agent's client UUID is refused at /token with the setting on: an agent uses its
+          URL, the path that checks its registration still stands. With the setting off, a
+          URL is no client at all, and the UUID is refused too, so no agent refreshes; on
+          again, its grant still holds. The agents registered while it was on keep their
+          guard: the organization API still refuses a redirect URI for one. Revoking only
+          takes access away, so an agent revokes by its UUID, and by its URL with the
+          setting off */
     r = request("GET", link, g_admin_cookie, CLICKED, NULL, NULL);
     c = r.location ? strstr(r.location, "?code=") : NULL;
     code[0] = '\0';
@@ -3590,6 +3633,11 @@ static int url_sign_in_checks(void) {
              "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
     int before_off = token_form("/token", form, body, sizeof(body));
     char *rt6 = json_get_string(body, "refresh_token");
+    char uuid_body[512];
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt6 ? rt6 : "", client);
+    int on_uuid = token_form("/token", form, uuid_body, sizeof(uuid_body));
+    int on_uuid_client = strstr(uuid_body, "invalid_client") != NULL;
     set_client_id_documents(0);
     r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
     int off_authorize = r.status;
@@ -3597,7 +3645,6 @@ static int url_sign_in_checks(void) {
     int off_token = token_form("/token", "grant_type=refresh_token&refresh_token=x&client_id=" SIGNIN_URL_ENC,
                                body, sizeof(body));
     int off_named = strstr(body, "invalid_client") != NULL;
-    char uuid_body[512];
     snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
              rt6 ? rt6 : "", client);
     int off_uuid = token_form("/token", form, uuid_body, sizeof(uuid_body));
@@ -3611,13 +3658,36 @@ static int url_sign_in_checks(void) {
     snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
              rt6 ? rt6 : "", SIGNIN_URL_ENC);
     free(rt6);
-    int on_again = token_form("/token", form, NULL, 0);
-    if (before_off != 200 || off_authorize != 400 || off_token != 400 || !off_named ||
-        off_uuid != 400 || !strstr(uuid_body, "invalid_client") || off_guarded != 409 ||
-        on_again != 200) {
-        FAIL("a sign-in exchanged %d; with the setting off /authorize answered %d, /token %d by "
-             "URL and %d by client ID, and a redirect URI for a registered agent %d; on again, "
-             "its refresh %d", before_off, off_authorize, off_token, off_uuid, off_guarded, on_again);
+    int on_again = token_form("/token", form, body, sizeof(body));
+    char *rt7 = json_get_string(body, "refresh_token");
+    char *at7 = json_get_string(body, "access_token");
+    if (before_off != 200 || on_uuid != 400 || !on_uuid_client || off_authorize != 400 ||
+        off_token != 400 || !off_named || off_uuid != 400 || !strstr(uuid_body, "invalid_client") ||
+        off_guarded != 409 || on_again != 200) {
+        free(rt7);
+        free(at7);
+        FAIL("a sign-in exchanged %d; its refresh by client UUID answered %d%s with the setting "
+             "on; with it off /authorize answered %d, /token %d by URL and %d by client UUID, "
+             "and a redirect URI for a registered agent %d; on again, its refresh by URL %d",
+             before_off, on_uuid, on_uuid_client ? "" : " (not invalid_client)", off_authorize,
+             off_token, off_uuid, off_guarded, on_again);
+    }
+    snprintf(form, sizeof(form), "token=%s&client_id=%s", at7 ? at7 : "", client);
+    int revoke_uuid = token_form("/revoke", form, NULL, 0);
+    int at7_after = userinfo_status(at7 ? at7 : "");
+    set_client_id_documents(0);
+    snprintf(form, sizeof(form), "token=%s&client_id=%s", rt7 ? rt7 : "", SIGNIN_URL_ENC);
+    int revoke_off = token_form("/revoke", form, NULL, 0);
+    set_client_id_documents(1);
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt7 ? rt7 : "", SIGNIN_URL_ENC);
+    int rt7_after = token_form("/token", form, NULL, 0);
+    free(rt7);
+    free(at7);
+    if (revoke_uuid != 200 || at7_after != 401 || revoke_off != 200 || rt7_after != 400) {
+        FAIL("revoking an access token by client UUID answered %d, and /userinfo then %d; "
+             "revoking a refresh token by URL with the setting off answered %d, and refreshing "
+             "it then %d", revoke_uuid, at7_after, revoke_off, rt7_after);
     }
 
     printf("✓ a registered agent signs in by its URL, only with the user's consent\n");
@@ -3635,6 +3705,9 @@ static int url_sign_in_checks(void) {
     printf("✓ the operator withdraws a registration: its grants revoked, its URL signing in no more, "
            "until registered again\n");
     printf("✓ with the setting off, no agent refreshes, by its URL or its client ID; on again, its grant holds\n");
+    printf("✓ an agent uses its URL at /token: its client UUID is refused, setting on or off\n");
+    printf("✓ a withdrawn registration's late code and surviving refresh token are refused, by URL or UUID\n");
+    printf("✓ an agent revokes its tokens by its URL or its client UUID, setting on or off\n");
     return 0;
 }
 
