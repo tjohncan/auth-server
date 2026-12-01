@@ -1009,7 +1009,10 @@ the computer could be listening on a port the client didn't register, so for a p
 a sign-in there asks the user first: a page names the client, warns that nothing can prove
 which program finishes the sign-in, and offers Allow and Deny (RFC 8252 §8.6). A URI
 registered without a port registers none, so every sign-in through it is asked, port 80
-included. A URI registered with the very port the app uses is asked nothing there. URIs registered
+included. That holds for an http URI to this computer in any spelling a browser reads so
+(`LOCALHOST`, `app.localhost`, `127.1`), though only the three plain spellings match on any
+port. A name only DNS sends to this computer, such as `lvh.me`, can't be told apart. A URI
+registered with the very port the app uses is asked nothing there. URIs registered
 before the fragment rule aren't rechecked. Plain http is allowed to any host: it
 exposes the code and state on the wire to that client's own users only, PKCE keeps a code seen
 there from being redeemed, and it's the client deployer's call. (OAuth 2.1 and RFC 9700 §2.6

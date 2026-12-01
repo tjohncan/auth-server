@@ -728,15 +728,6 @@ void test_loopback_redirects(void) {
     assert(!redirect_uri_loopback_match("https://127.0.0.1:5000/cb", "https://127.0.0.1/cb"));
     assert(!redirect_uri_loopback_match("http://127.0.0.1:5000/cb", "https://app.example/cb"));
 
-    /* One that names no port goes to port 80, and an explicit :80 names it */
-    assert(redirect_uri_loopback_portless("http://localhost/callback"));
-    assert(redirect_uri_loopback_portless("http://127.0.0.1"));
-    assert(redirect_uri_loopback_portless("http://[::1]?x=1"));
-    assert(!redirect_uri_loopback_portless("http://localhost:80/callback"));
-    assert(!redirect_uri_loopback_portless("http://127.0.0.1:5000/callback"));
-    assert(!redirect_uri_loopback_portless("https://localhost/callback"));
-    assert(!redirect_uri_loopback_portless("http://app.example/callback"));
-
     static const char *const lookalikes[] = {
         "http://127.0.0.1.evil.example/callback",
         "http://127.0.0.1@evil.example/callback",
@@ -758,10 +749,41 @@ void test_loopback_redirects(void) {
     };
     for (size_t i = 0; i < sizeof(lookalikes) / sizeof(lookalikes[0]); i++) {
         assert(!redirect_uri_is_loopback(lookalikes[i]));
-        assert(!redirect_uri_loopback_portless(lookalikes[i]));
         assert(!redirect_uri_loopback_match(lookalikes[i], "http://127.0.0.1/callback"));
     }
     printf("✓ any port on a loopback redirect URI, nothing else, and no lookalike counts\n");
+
+    /* Whether a sign-in is asked is another question: an http URI with no port goes to port
+       80, and on this computer, in any spelling a browser reads so, anything could be
+       listening there. An explicit port names its port, :80 included, and other hosts don't
+       count */
+    static const char *const portless_here[] = {
+        "http://localhost/callback", "http://127.0.0.1", "http://[::1]?x=1",
+        "http://LOCALHOST/callback", "http://localhost./callback", "http://app.localhost/cb",
+        "http://127.1/callback", "http://0x7f000001/callback", "http://2130706433/cb",
+        "http://0177.0.0.1/cb", "http://0.0.0.0/cb", "http://[0:0:0:0:0:0:0:1]/cb",
+        "http://[::ffff:127.0.0.1]/cb", "http://[::]/cb", "HTTP://localhost/cb",
+        "http://user@127.0.0.1/cb", "http://127%2E0%2E0%2E1/cb", "http://localhost:/cb",
+        "http://localhost%2E/cb",
+    };
+    for (size_t i = 0; i < sizeof(portless_here) / sizeof(portless_here[0]); i++) {
+        assert(redirect_uri_portless_on_this_computer(portless_here[i]));
+    }
+    /* A backslash ends the authority, as a browser reads an http URL */
+    assert(redirect_uri_portless_on_this_computer(lookalikes[3]));
+    static const char *const not_portless_here[] = {
+        "http://localhost:80/callback", "http://127.0.0.1:5000/callback", "http://[::1]:8080/cb",
+        "https://localhost/callback", "http://app.example/callback", "http://128.0.0.1/cb",
+        "http://127.0.0.1.evil.example/cb", "http://127.0.0.1@evil.example/cb",
+        "http://localhost.evil.example/cb", "http://[::2]/cb", "http://%00localhost/cb",
+        "http:///cb", "localhost/cb", "http://127.0.0.0.1/cb", "http://256.0.0.1/cb",
+    };
+    for (size_t i = 0; i < sizeof(not_portless_here) / sizeof(not_portless_here[0]); i++) {
+        assert(!redirect_uri_portless_on_this_computer(not_portless_here[i]));
+    }
+    /* A host with non-ASCII in it may be IDNA for localhost: asked */
+    assert(redirect_uri_portless_on_this_computer("http://\xef\xbd\x8clocalhost/cb"));
+    printf("✓ port 80 on this computer, however a browser spells it, is told apart from a named port\n");
 }
 
 int main(void) {

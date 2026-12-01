@@ -728,10 +728,35 @@ static int test_redirect_uris(void) {
              said ? ", taking it for the one already registered" : stored ? "" : ", storing nothing");
     }
 
+    /* Port 80 on this computer is asked in any spelling a browser reads so, though only
+       the three plain spellings get the any-port match. A named port, :80 included, and
+       another host are asked nothing */
+    static const char *const spelled[] = {
+        "http://LOCALHOST/cb2", "http://app.localhost/cb3", "http://127.1/cb4",
+        "http://[0:0:0:0:0:0:0:1]/cb5", "http://localhost./cb6", "http://0x7f000001/cb7",
+        "http://127.1:80/cb8", "http://app.example/cb9",
+    };
+    for (size_t i = 0; i < sizeof(spelled) / sizeof(spelled[0]); i++) {
+        snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"redirect_uri\":\"%s\"}",
+                 g_ui_client, spelled[i]);
+        r = post_json("/api/admin/client-redirect-uris", g_admin_cookie, json);
+        status = r.status;
+        reply_free(&r);
+        if (status != 200) FAIL("registering %s answered %d", spelled[i], status);
+    }
+
     static const struct { const char *presented; int status; } loopback[] = {
         { "http%3A%2F%2Flocalhost%3A54321%2Fcallback", 200 },  /* another port: asked */
         { "http%3A%2F%2Flocalhost%2Fcallback", 200 },          /* registered with no port: asked */
         { "http%3A%2F%2Flocalhost%3A3000%2Fcallback", 302 },   /* registered with this port */
+        { "http%3A%2F%2FLOCALHOST%2Fcb2", 200 },               /* port 80 here, spelled so: asked */
+        { "http%3A%2F%2Fapp.localhost%2Fcb3", 200 },
+        { "http%3A%2F%2F127.1%2Fcb4", 200 },
+        { "http%3A%2F%2F%5B0%3A0%3A0%3A0%3A0%3A0%3A0%3A1%5D%2Fcb5", 200 },
+        { "http%3A%2F%2Flocalhost.%2Fcb6", 200 },
+        { "http%3A%2F%2F0x7f000001%2Fcb7", 200 },
+        { "http%3A%2F%2F127.1%3A80%2Fcb8", 302 },              /* its port named */
+        { "http%3A%2F%2Fapp.example%2Fcb9", 302 },             /* not this computer */
         { "http%3A%2F%2Flocalhost%3A54321%2Fcallback%2F", 400 },
         { "http%3A%2F%2F127.0.0.1%3A54321%2Fcallback", 400 },
         { "http%3A%2F%2Flocalhost.evil.example%3A3000%2Fcallback", 400 },
