@@ -172,7 +172,11 @@ max_access_token_ttl_seconds = 5097600
 # metadata, which MCP clients read to decide whether to send their URL. A URL the
 # operator hasn't registered is refused as an unknown client: auth-server never fetches
 # one. Agents are registered only while this is on. Turned off, no agent signs in or
-# refreshes, by its URL or its client ID, and their grants hold for when it's on again.
+# refreshes, by its URL or its client ID, and their grants hold for when it's on again;
+# an agent can still revoke its own tokens. Access tokens already issued stay valid until
+# they expire, an hour unless the registration set access_token_ttl_seconds. To cut an
+# agent off at once, withdraw its registration (DELETE /api/admin/client-documents), which
+# also revokes its access tokens for resource servers that ask /introspect.
 # An existing database needs the client_document tables (sql/README.md) before it's
 # turned on, and the server refuses to start with it on and them missing. With it off
 # and no agent ever registered, the server reads nothing for agents, and a database
