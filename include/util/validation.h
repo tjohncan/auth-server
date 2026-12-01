@@ -201,8 +201,8 @@ int host_is_this_computer(const char *host);
 
 /*
  * redirect_uri_portless_on_this_computer - Whether a redirect URI is http to this computer
- * (host_is_this_computer, after the userinfo and percent-decoded, as a browser reads it)
- * and names no port, so a browser sends it to port 80. Any spelling counts, where
+ * (host_is_this_computer, read as a browser reads it: past any further slashes, after the
+ * userinfo, percent-decoded) and names no port, so a browser sends it to port 80. Any spelling counts, where
  * redirect_uri_is_loopback takes three: this decides whether a sign-in is asked, not what
  * matches. A host with non-ASCII in it counts too, since IDNA can map it to localhost.
  *

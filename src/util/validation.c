@@ -549,11 +549,13 @@ int host_is_this_computer(const char *host) {
 
 int redirect_uri_portless_on_this_computer(const char *uri) {
     if (!uri || strncasecmp(uri, "http://", 7) != 0) return 0;
-    /* The authority, as a browser ends it: at '/', '?', '#', or a backslash (92), which it
-       reads as '/' in an http URL. The host follows its last '@', and ends at a ':' outside
-       an IPv6 literal's brackets. */
+    /* The authority, as a browser reads it: after every '/' and backslash (92) that follow
+       "http:", which it skips, so http:///localhost/ is localhost; ending at '/', '?', '#',
+       or a backslash, which it reads as '/' in an http URL. The host follows its last '@',
+       and ends at a ':' outside an IPv6 literal's brackets. */
+    static const char slashes[] = { '/', 92, 0 };
     static const char stop[] = { '/', '?', '#', 92, 0 };
-    const char *authority = uri + 7;
+    const char *authority = uri + 5 + strspn(uri + 5, slashes);
     size_t len = strcspn(authority, stop);
     const char *host = authority;
     for (size_t i = 0; i < len; i++) {

@@ -765,12 +765,18 @@ void test_loopback_redirects(void) {
         "http://[::ffff:127.0.0.1]/cb", "http://[::]/cb", "HTTP://localhost/cb",
         "http://user@127.0.0.1/cb", "http://127%2E0%2E0%2E1/cb", "http://localhost:/cb",
         "http://localhost%2E/cb",
+        /* A browser skips every slash after "http:" */
+        "http:///localhost/callback", "http:////127.1/callback",
     };
     for (size_t i = 0; i < sizeof(portless_here) / sizeof(portless_here[0]); i++) {
         assert(redirect_uri_portless_on_this_computer(portless_here[i]));
     }
-    /* A backslash ends the authority, as a browser reads an http URL */
+    /* A backslash ends the authority, as a browser reads an http URL, and one after the
+       slashes is skipped with them */
     assert(redirect_uri_portless_on_this_computer(lookalikes[3]));
+    static const char skipped_backslash[] = { 'h', 't', 't', 'p', ':', '/', '/', 92, 'l', 'o',
+        'c', 'a', 'l', 'h', 'o', 's', 't', '/', 'c', 'b', 0 };
+    assert(redirect_uri_portless_on_this_computer(skipped_backslash));
     static const char *const not_portless_here[] = {
         "http://localhost:80/callback", "http://127.0.0.1:5000/callback", "http://[::1]:8080/cb",
         "https://localhost/callback", "http://app.example/callback", "http://128.0.0.1/cb",

@@ -734,7 +734,7 @@ static int test_redirect_uris(void) {
     static const char *const spelled[] = {
         "http://LOCALHOST/cb2", "http://app.localhost/cb3", "http://127.1/cb4",
         "http://[0:0:0:0:0:0:0:1]/cb5", "http://localhost./cb6", "http://0x7f000001/cb7",
-        "http://127.1:80/cb8", "http://app.example/cb9",
+        "http://127.1:80/cb8", "http://app.example/cb9", "http:///localhost/cb10",
     };
     for (size_t i = 0; i < sizeof(spelled) / sizeof(spelled[0]); i++) {
         snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"redirect_uri\":\"%s\"}",
@@ -757,6 +757,7 @@ static int test_redirect_uris(void) {
         { "http%3A%2F%2F0x7f000001%2Fcb7", 200 },
         { "http%3A%2F%2F127.1%3A80%2Fcb8", 302 },              /* its port named */
         { "http%3A%2F%2Fapp.example%2Fcb9", 302 },             /* not this computer */
+        { "http%3A%2F%2F%2Flocalhost%2Fcb10", 200 },           /* a slash a browser skips */
         { "http%3A%2F%2Flocalhost%3A54321%2Fcallback%2F", 400 },
         { "http%3A%2F%2F127.0.0.1%3A54321%2Fcallback", 400 },
         { "http%3A%2F%2Flocalhost.evil.example%3A3000%2Fcallback", 400 },
