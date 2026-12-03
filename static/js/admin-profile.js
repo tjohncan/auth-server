@@ -236,6 +236,67 @@ async function loadEmails() {
     }
 }
 
+/* The MCP agents the user signed in to, by the URL each signed in with: its host is who
+   the operator registered; its name is the app's own */
+async function loadConnectedApps() {
+    const container = document.getElementById('connectedAppsContent');
+    if (!container) return;
+    container.innerHTML = '<p>Loading connected apps...</p>';
+    try {
+        const response = await fetch(`${API_URL}/user/connected-apps`, { credentials: 'include' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        if (data.connected_apps.length === 0) {
+            container.innerHTML = '<p class="text-muted text-italic">No connected apps.</p>';
+            return;
+        }
+        let html = '';
+        data.connected_apps.forEach(app => {
+            let host = app.url;
+            try { host = new URL(app.url).host; } catch (e) { /* show the URL as it is */ }
+            const since = new Date(app.connected_at * 1000).toLocaleDateString();
+            html += `
+                <div class="list-item">
+                    <div class="flex-between flex-wrap-actions">
+                        <div>
+                            <strong>${escapeHtml(host)}</strong>
+                            <span class="text-muted text-sm ml-sm">calls itself ${escapeHtml(app.client_name)}</span>
+                            <div class="text-sm">Access to ${escapeHtml(app.resource_server)}, since ${escapeHtml(since)}</div>
+                        </div>
+                        <div class="nowrap">
+                            <button data-action="disconnect-app" data-client-id="${escapeHtml(app.client_id)}"
+                                    data-host="${escapeHtml(host)}" class="btn-red btn-sm">Disconnect</button>
+                        </div>
+                    </div>
+                </div>
+            `;
+        });
+        container.innerHTML = html;
+    } catch (error) {
+        console.error('Failed to load connected apps:', error);
+        container.innerHTML = `<p class="text-error">Error loading connected apps: ${escapeHtml(error.message)}</p>`;
+    }
+}
+
+async function disconnectApp(clientId, host) {
+    if (!(await showConfirm(`Disconnect ${host}? It loses access until you sign in to it again.`))) return;
+    try {
+        const response = await fetch(`${API_URL}/user/connected-apps`, {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({ client_id: clientId })
+        });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({ error: 'Unknown error' }));
+            throw new Error(error.error || `HTTP ${response.status}`);
+        }
+        loadConnectedApps();
+    } catch (error) {
+        showAlert('Failed to disconnect the app: ' + error.message);
+    }
+}
+
 function addEmail() {
     const { modal, close } = showModal('Add Email Address', `
         <form id="addEmailForm">

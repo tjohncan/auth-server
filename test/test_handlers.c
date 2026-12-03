@@ -13,6 +13,7 @@
  * test-db.
  */
 #include "handlers.h"
+#include "handlers/client_document.h"
 #include "server/router.h"
 #include "server/http.h"
 #include "util/config.h"
@@ -41,6 +42,9 @@
 #ifdef EMAIL_SUPPORT
 #include <dirent.h>
 #include <signal.h>
+#include <unistd.h>
+#endif
+#ifdef DB_BACKEND_POSTGRESQL
 #include <unistd.h>
 #endif
 
@@ -630,6 +634,26 @@ static int test_authorization_code_flow(void) {
  * Redirect URIs
  * ============================================================================ */
 
+/* The headers of a user's own click on a link, which a consent link needs */
+#define CLICKED "Sec-Fetch-Site: same-origin\r\nSec-Fetch-User: ?1\r\n"
+
+/* The link on a consent page whose token carries verdict, its &amp; unescaped: 0 or -1 */
+static int consent_link(const char *page, const char *verdict, char *out, size_t size) {
+    char want[32];
+    snprintf(want, sizeof(want), "consent=%s.", verdict);
+    for (const char *p = page; (p = strstr(p, "href=\"")) != NULL; p += 6) {
+        const char *end = strchr(p + 6, '"');
+        if (!end) return -1;
+        size_t n = 0;
+        for (const char *q = p + 6; q < end && n + 1 < size; ) {
+            if (strncmp(q, "&amp;", 5) == 0) { out[n++] = '&'; q += 5; } else { out[n++] = *q++; }
+        }
+        out[n] = '\0';
+        if (strstr(out, want)) return 0;
+    }
+    return -1;
+}
+
 /*
  * A redirect URI never has a fragment, which the code would land inside. Plain
  * http is the client deployer's call, to any host. Adding one the client has
@@ -680,6 +704,128 @@ static int test_redirect_uris(void) {
     }
     printf("✓ adding a redirect URI the client has answers 200, and changes nothing\n");
 
+    /* A loopback redirect URI matches on any port, since a native client picks its port
+       when it runs, and the code exchanges with the port it went to. Nothing else about
+       the URI may differ, and no other URI gets the leniency. http://localhost:3000/callback
+       is registered above. Any program on the computer could listen on a port the client
+       didn't register exactly, so this public client's user is asked first, on a page that
+       names the client. A URI registered without a port registers none, so even its exact
+       match, port 80, is asked. A URI registered with its port is asked nothing there.
+
+       Registering stays exact: the same URI without its port is another URI, stored, and
+       not taken for the one with it */
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"redirect_uri\":\"http://localhost/callback\"}",
+             g_ui_client);
+    r = post_json("/api/admin/client-redirect-uris", g_admin_cookie, json);
+    status = r.status;
+    said = strstr(r.body, "already registered") != NULL;
+    reply_free(&r);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int stored = r.status == 200 && strstr(r.body, "\"http://localhost/callback\"") != NULL;
+    reply_free(&r);
+    if (status != 200 || said || !stored) {
+        FAIL("registering http://localhost/callback beside its :3000 answered %d%s", status,
+             said ? ", taking it for the one already registered" : stored ? "" : ", storing nothing");
+    }
+
+    /* Port 80 on this computer is asked in any spelling a browser reads so, though only
+       the three plain spellings get the any-port match. A named port, :80 included, and
+       another host are asked nothing */
+    static const char *const spelled[] = {
+        "http://LOCALHOST/cb2", "http://app.localhost/cb3", "http://127.1/cb4",
+        "http://[0:0:0:0:0:0:0:1]/cb5", "http://localhost./cb6", "http://0x7f000001/cb7",
+        "http://127.1:80/cb8", "http://app.example/cb9", "http:///localhost/cb10",
+    };
+    for (size_t i = 0; i < sizeof(spelled) / sizeof(spelled[0]); i++) {
+        snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"redirect_uri\":\"%s\"}",
+                 g_ui_client, spelled[i]);
+        r = post_json("/api/admin/client-redirect-uris", g_admin_cookie, json);
+        status = r.status;
+        reply_free(&r);
+        if (status != 200) FAIL("registering %s answered %d", spelled[i], status);
+    }
+
+    static const struct { const char *presented; int status; } loopback[] = {
+        { "http%3A%2F%2Flocalhost%3A54321%2Fcallback", 200 },  /* another port: asked */
+        { "http%3A%2F%2Flocalhost%2Fcallback", 200 },          /* registered with no port: asked */
+        { "http%3A%2F%2Flocalhost%3A3000%2Fcallback", 302 },   /* registered with this port */
+        { "http%3A%2F%2FLOCALHOST%2Fcb2", 200 },               /* port 80 here, spelled so: asked */
+        { "http%3A%2F%2Fapp.localhost%2Fcb3", 200 },
+        { "http%3A%2F%2F127.1%2Fcb4", 200 },
+        { "http%3A%2F%2F%5B0%3A0%3A0%3A0%3A0%3A0%3A0%3A1%5D%2Fcb5", 200 },
+        { "http%3A%2F%2Flocalhost.%2Fcb6", 200 },
+        { "http%3A%2F%2F0x7f000001%2Fcb7", 200 },
+        { "http%3A%2F%2F127.1%3A80%2Fcb8", 302 },              /* its port named */
+        { "http%3A%2F%2Fapp.example%2Fcb9", 302 },             /* not this computer */
+        { "http%3A%2F%2F%2Flocalhost%2Fcb10", 200 },           /* a slash a browser skips */
+        { "http%3A%2F%2Flocalhost%3A54321%2Fcallback%2F", 400 },
+        { "http%3A%2F%2F127.0.0.1%3A54321%2Fcallback", 400 },
+        { "http%3A%2F%2Flocalhost.evil.example%3A3000%2Fcallback", 400 },
+        { "https%3A%2F%2Fapp.example.com%3A8443%2Fcallback", 400 },
+    };
+    static char page[16384];
+    page[0] = '\0';
+    for (size_t i = 0; i < sizeof(loopback) / sizeof(loopback[0]); i++) {
+        char authorize_target[512];
+        snprintf(authorize_target, sizeof(authorize_target),
+                 "/authorize?response_type=code&client_id=%s&redirect_uri=%s&state=st8"
+                 "&code_challenge=%s&code_challenge_method=S256",
+                 g_ui_client, loopback[i].presented, PKCE_CHALLENGE);
+        r = request("GET", authorize_target, g_admin_cookie, NULL, NULL, NULL);
+        status = r.status;
+        char presented[256];
+        str_url_decode(presented, sizeof(presented), loopback[i].presented);
+        int to_it = r.location && strncmp(r.location, presented, strlen(presented)) == 0 &&
+                    r.location[strlen(presented)] == '?';
+        if (i == 0 && r.body) snprintf(page, sizeof(page), "%s", r.body);
+        reply_free(&r);
+        if (status != loopback[i].status || (status == 302 && !to_it)) {
+            FAIL("/authorize with %s answered %d, not %d%s", presented, status,
+                 loopback[i].status, status == 302 && !to_it ? ", or redirected elsewhere" : "");
+        }
+    }
+
+    /* The page names the client and warns. Deny answers access_denied at the port, and
+       Allow sends a code there, which exchanges with it */
+    const char *port_uri = "http://localhost:54321/callback";
+    size_t port_len = strlen(port_uri);
+    char allow[4096], deny[4096], code[2048] = "";
+    int named = strstr(page, "<h1>Management UI</h1>") != NULL;
+    int warned = strstr(page, "a program on this computer") != NULL;
+    int armed = strstr(page, "<script src=\"/js/consent-arm.js\"></script>") &&
+                strstr(page, "class=\"consent-actions\"");
+    if (!named || !warned || !armed || consent_link(page, "allow", allow, sizeof(allow)) != 0 ||
+        consent_link(page, "deny", deny, sizeof(deny)) != 0) {
+        FAIL("the page for a loopback port the client didn't register: named %d, warned %d, "
+             "links wait %d: %s", named, warned, armed,
+             strstr(page, "<body>") ? strstr(page, "<body>") : page);
+    }
+    r = request("GET", deny, g_admin_cookie, CLICKED, NULL, NULL);
+    int denied = r.status == 302 && r.location && strncmp(r.location, port_uri, port_len) == 0 &&
+                 r.location[port_len] == '?' && strstr(r.location, "error=access_denied") != NULL;
+    reply_free(&r);
+    if (!denied) FAIL("Deny on a loopback port didn't answer access_denied there");
+    r = request("GET", allow, g_admin_cookie, CLICKED, NULL, NULL);
+    if (r.status == 302 && r.location && strncmp(r.location, port_uri, port_len) == 0 &&
+        r.location[port_len] == '?') {
+        char *c = http_query_get_param(r.location + port_len + 1, "code");
+        if (c) snprintf(code, sizeof(code), "%s", c);
+        free(c);
+    }
+    status = r.status;
+    reply_free(&r);
+    if (!code[0]) FAIL("Allow on a loopback port answered %d, with no code there", status);
+    char form[4096];
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=%s", code, loopback[0].presented, g_ui_client,
+             PKCE_VERIFIER);
+    r = post_form("/token", form);
+    status = r.status;
+    reply_free(&r);
+    if (status != 200) FAIL("the code sent to a loopback port exchanged with %d", status);
+    printf("✓ a loopback redirect URI matches on any port, and nothing else gets the leniency\n");
+    printf("✓ a port the public client didn't register exactly asks the user first; Allow and Deny answer there\n");
+
     return 0;
 }
 
@@ -687,9 +833,25 @@ static int test_redirect_uris(void) {
  * The issuer
  * ============================================================================ */
 
+/* The decoded iss of an authorization response's Location, or NULL; the caller frees it */
+static char *location_iss(const char *location) {
+    const char *q = location ? strchr(location, '?') : NULL;
+    char *raw = q ? http_query_get_param(q + 1, "iss") : NULL;
+    char *iss = raw ? malloc(strlen(raw) + 1) : NULL;
+    if (iss && str_url_decode(iss, strlen(raw) + 1, raw) < 0) {
+        free(iss);
+        iss = NULL;
+    }
+    free(raw);
+    return iss;
+}
+
 /*
  * Access tokens name the server's public address as their issuer, and resource
- * servers pin it: https:// and server_host behind the proxy, with no port.
+ * servers pin it: https:// and server_host behind the proxy, with no port. The
+ * metadata names the same issuer, and since it promises iss, every authorization
+ * response carries it, an error's too: a client that sees the promise refuses a
+ * response without it (RFC 9207 Section 2.4).
  */
 static int test_issuer(void) {
     printf("\n=== The issuer ===\n");
@@ -723,6 +885,41 @@ static int test_issuer(void) {
     if (!ok) FAIL("a server named auth.example.com doesn't call itself https://auth.example.com");
 
     printf("✓ access tokens name the server's public address as their issuer\n");
+
+    /* 3. The metadata names it, with what an MCP client won't go on without */
+    r = request("GET", "/.well-known/oauth-authorization-server", NULL, NULL, NULL, NULL);
+    char *named_iss = r.status == 200 ? json_get_string(r.body, "issuer") : NULL;
+    char methods[4][32];
+    int s256 = string_array(r.body, "code_challenge_methods_supported", methods, 4) == 1 &&
+               strcmp(methods[0], "S256") == 0;
+    int promised = strstr(r.body, "\"authorization_response_iss_parameter_supported\":true") != NULL;
+    int status = r.status;
+    reply_free(&r);
+    same = named_iss && strcmp(named_iss, g_config->public_base_url) == 0;
+    free(named_iss);
+    if (!same || !s256 || !promised) {
+        FAIL("the metadata answered %d%s%s%s", status, same ? "" : ", naming another issuer",
+             s256 ? "" : ", without S256", promised ? "" : ", not promising iss");
+    }
+
+    /* 4. Each response to the redirect URI carries it: a code, and an error (no PKCE) */
+    r = authorize_with(PKCE_CHALLENGE);
+    char *code_iss = r.status == 302 ? location_iss(r.location) : NULL;
+    reply_free(&r);
+    r = authorize_with("");
+    int refused = r.status == 302 && r.location && strstr(r.location, "error=invalid_request");
+    char *error_iss = refused ? location_iss(r.location) : NULL;
+    reply_free(&r);
+    int code_same = code_iss && strcmp(code_iss, g_config->public_base_url) == 0;
+    int error_same = error_iss && strcmp(error_iss, g_config->public_base_url) == 0;
+    free(code_iss);
+    free(error_iss);
+    if (!code_same || !error_same) {
+        FAIL("a code's redirect %s the issuer, and an error's %s it",
+             code_same ? "names" : "doesn't name", error_same ? "names" : "doesn't name");
+    }
+
+    printf("✓ the metadata names the same issuer, and every authorization response carries it\n");
     return 0;
 }
 
@@ -764,6 +961,31 @@ static int introspect_active(const char *token, const char *rs, const char *key,
     int active = r.status == 200 ? (strstr(r.body, "\"active\":true") != NULL) : -1;
     reply_free(&r);
     return active;
+}
+
+/* The status of a token-endpoint form, the reply's body in body */
+static int token_form(const char *path, const char *form, char *body, size_t size) {
+    Reply r = request("POST", path, NULL, NULL, "application/x-www-form-urlencoded", form);
+    int status = r.status;
+    if (body) snprintf(body, size, "%s", r.body ? r.body : "");
+    reply_free(&r);
+    return status;
+}
+
+/* "Authorization: Basic ..." for an ID and a secret, in standard base64 with padding, as
+   an off-the-shelf OAuth library sends it (each part is URL-encoded first; these need none
+   but what the caller does) */
+static void basic_header(const char *id, const char *secret, char *out, size_t size) {
+    char plain[512], b64[768];
+    snprintf(plain, sizeof(plain), "%s:%s", id, secret);
+    size_t n = crypto_base64url_encode((const unsigned char *)plain, strlen(plain), b64, sizeof(b64) - 4);
+    for (size_t i = 0; i < n; i++) {
+        if (b64[i] == '-') b64[i] = '+';
+        else if (b64[i] == '_') b64[i] = '/';
+    }
+    while (n % 4) b64[n++] = '=';
+    b64[n] = '\0';
+    snprintf(out, size, "Authorization: Basic %s\r\n", b64);
 }
 
 /*
@@ -825,6 +1047,46 @@ static int test_client_credentials(void) {
     if (introspect_active(token, rs_a, ka, sa) != 1) FAIL("RS A sees its own token inactive");
     if (introspect_active(token, rs_b, kb, sb) != 0) FAIL("RS B can see RS A's token");
     printf("✓ a client_credentials token introspects active for its server only\n");
+
+    /* 1b. The standard methods, as off-the-shelf libraries send them. A generated secret
+           begins with its key's ID, so client_secret_post needs no client_key_id, and
+           client_secret_basic sends only the ID and the secret, each URL-decoded first.
+           One method per request, and a wrong secret is invalid_client. The metadata
+           says so. */
+    if (strncmp(cs, ck, 32) != 0 || cs[32] != '.') FAIL("a generated secret doesn't begin with its key ID");
+    char header[1024], encoded[256];
+    snprintf(form, sizeof(form), "grant_type=client_credentials&client_id=%s&client_secret=%s", svc, cs);
+    int post = token_form("/token", form, NULL, 0);
+    basic_header(svc, cs, header, sizeof(header));
+    r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded", "grant_type=client_credentials");
+    int basic = r.status;
+    reply_free(&r);
+    snprintf(encoded, sizeof(encoded), "%.32s%%2E%s", cs, cs + 33);
+    basic_header(svc, encoded, header, sizeof(header));
+    r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded", "grant_type=client_credentials");
+    int basic_decoded = r.status;
+    reply_free(&r);
+    basic_header(svc, cs, header, sizeof(header));
+    snprintf(form, sizeof(form), "grant_type=client_credentials&client_secret=%s", cs);
+    r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded", form);
+    int two_methods = r.status;
+    reply_free(&r);
+    snprintf(encoded, sizeof(encoded), "%.33swrong", cs);
+    basic_header(svc, encoded, header, sizeof(header));
+    r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded", "grant_type=client_credentials");
+    int wrong = r.status, wrong_client = r.body && strstr(r.body, "invalid_client") != NULL;
+    reply_free(&r);
+    r = request("GET", "/.well-known/oauth-authorization-server", NULL, NULL, NULL, NULL);
+    int listed = r.body && strstr(r.body, "\"client_secret_basic\",\"client_secret_post\"]") &&
+                 strstr(r.body, "\"refresh_token\",\"client_credentials\"]");
+    reply_free(&r);
+    if (post != 200 || basic != 200 || basic_decoded != 200 || two_methods != 400 ||
+        wrong != 401 || !wrong_client || !listed) {
+        FAIL("client_secret_post answered %d, client_secret_basic %d, with its parts URL-encoded "
+             "%d, both at once %d, a wrong secret %d, and the metadata lists them: %d",
+             post, basic, basic_decoded, two_methods, wrong, listed);
+    }
+    printf("✓ client_secret_basic and client_secret_post work with a generated secret alone\n");
 
     /* A check that fails says nothing about the token: no answer, not "inactive" */
     db_handle_t *conn = db_pool_get_connection();
@@ -1583,6 +1845,7 @@ static int test_localhost_only(void) {
         { "POST", "/api/admin/bootstrap" },
         { "POST", "/api/admin/organizations" },
         { "POST", "/api/admin/org-admins" },
+        { "POST", "/api/admin/client-documents" },
         { "GET", "/api/admin/list-all-organizations" },
         { "POST", "/api/admin/users" },
         { "POST", "/api/admin/users/activate" },
@@ -2118,6 +2381,50 @@ static int test_database_failures(void) {
     }
     printf("✓ a good org key whose organization can't be looked up answers 500, not 403\n");
 
+    /* The operator's creates and grants: a name the database couldn't store isn't taken,
+       and a user it couldn't look up or a grant it couldn't make isn't missing */
+    const char *new_user = "{\"username\":\"unstored\",\"password\":\"correct horse battery\"}";
+    const char *new_org = "{\"code_name\":\"unstored\",\"display_name\":\"Unstored\"}";
+    const char *grant = "{\"username\":\"unstored\",\"org_code_name\":\"unstored\"}";
+    if (db_execute_direct(conn, REFUSE_INSERTS(TBL_USER_ACCOUNT)) != 0) FAIL("could not make users refuse");
+    int user_status = post_status("/api/admin/users", new_user);
+    if (db_execute_direct(conn, ALLOW_INSERTS) != 0) FAIL("could not drop the trigger");
+    if (db_execute_direct(conn, REFUSE_INSERTS(TBL_ORGANIZATION)) != 0) {
+        FAIL("could not make organizations refuse");
+    }
+    int org_status = post_status("/api/admin/organizations", new_org);
+    if (db_execute_direct(conn, ALLOW_INSERTS) != 0) FAIL("could not drop the trigger");
+    if (post_status("/api/admin/users", new_user) != 200 ||
+        post_status("/api/admin/organizations", new_org) != 200) {
+        FAIL("once the database worked, the user and organization weren't created");
+    }
+    if (db_execute_direct(conn, HIDE_TABLE(SECURITY_, "user_account")) != 0) FAIL("could not hide the users");
+    int lookup_status = post_status("/api/admin/org-admins", grant);
+    if (db_execute_direct(conn, SHOW_TABLE(SECURITY_, "user_account")) != 0) FAIL("could not show the users");
+    if (db_execute_direct(conn, REFUSE_INSERTS(TBL_ORGANIZATION_ADMIN)) != 0) {
+        FAIL("could not make grants refuse");
+    }
+    int grant_status = post_status("/api/admin/org-admins", grant);
+    if (db_execute_direct(conn, ALLOW_INSERTS) != 0) FAIL("could not drop the trigger");
+    if (user_status != 500 || org_status != 500 || lookup_status != 500 || grant_status != 500) {
+        FAIL("with the database failing, creating a user answered %d, an organization %d, and a "
+             "grant %d when its user lookup failed, %d when it couldn't be stored",
+             user_status, org_status, lookup_status, grant_status);
+    }
+    int user_taken = post_status("/api/admin/users", new_user);
+    int org_taken = post_status("/api/admin/organizations", new_org);
+    int granted = post_status("/api/admin/org-admins", grant);
+    int no_user = post_status("/api/admin/org-admins",
+                              "{\"username\":\"nosuch\",\"org_code_name\":\"unstored\"}");
+    int no_org = post_status("/api/admin/org-admins",
+                             "{\"username\":\"unstored\",\"org_code_name\":\"nosuch\"}");
+    if (user_taken != 409 || org_taken != 409 || granted != 200 || no_user != 404 || no_org != 404) {
+        FAIL("once the database worked, a taken username answered %d, a taken code name %d, the "
+             "grant %d, and for an unknown user %d, an unknown organization %d",
+             user_taken, org_taken, granted, no_user, no_org);
+    }
+    printf("✓ the operator's creates and grants answer 500 for a database failure, not 409 or 404\n");
+
     /* 6. /authorize: before the redirect URI is trusted a failure can't be sent to it;
           after, it goes there as server_error, not invalid_request or the sign-in page */
     if (db_execute_direct(conn, HIDE_TABLE(SECURITY_, "client")) != 0) FAIL("could not hide the clients");
@@ -2385,6 +2692,1067 @@ static int test_operator_addresses(void) {
 /* ============================================================================
  * Form passwords
  * ============================================================================ */
+
+/* ============================================================================
+ * Client documents, registered by the operator
+ * ============================================================================ */
+
+#define CLAUDE_DOC_URL "https://claude.ai/oauth/claude-code-client-metadata"
+
+/* Claude Code's document, as it publishes it, with name and redirect URIs to vary */
+static void claude_doc(char *out, size_t size, const char *name, const char *redirects) {
+    snprintf(out, size,
+             "{\"client_id\":\"" CLAUDE_DOC_URL "\",\"client_name\":\"%s\","
+             "\"client_uri\":\"https://claude.ai\",\"redirect_uris\":[%s],"
+             "\"grant_types\":[\"authorization_code\",\"refresh_token\"],"
+             "\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}",
+             name, redirects);
+}
+
+static int register_status(const char *query, const char *document, char *body, size_t size) {
+    char target[512];
+    snprintf(target, sizeof(target), "/api/admin/client-documents?%s", query);
+    Reply r = admin_port("POST", target, NULL, document);
+    int status = r.status;
+    if (body) snprintf(body, size, "%s", r.body);
+    reply_free(&r);
+    return status;
+}
+
+/* The config the tests loaded is theirs to change: g_config is const for the server's code */
+static void set_client_id_documents(int on) {
+    ((config_t *)g_config)->client_id_documents = on;
+}
+
+/*
+ * The operator registers an agent's document for a resource server, and it becomes an
+ * ordinary public client: the document's name, its redirect URIs kept apart from every
+ * other client's, and nothing at all for a document that breaks the draft's rules, that
+ * names hosts a browser would read otherwise, or that names another URL than the one it
+ * came from. The same document again changes nothing; a changed one changes what
+ * changed, and a setting left out keeps its value. A URL that could be taken for a
+ * resource server, or that would name two rows for one resource, is refused, a tenant's
+ * address change can't bring either about later, and a database failure leaves nothing
+ * behind.
+ */
+static int client_documents_checks(void) {
+    char json[1024], rs[33], query[320], body[1024], doc[1024];
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_mcp\","
+             "\"display_name\":\"Docs MCP\",\"address\":\"https://mcp.docs.example/mcp\"}", g_org_id);
+    if (admin_create("/api/admin/resource-servers", json, "id", rs, sizeof(rs)) != 0) return 1;
+    snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", rs);
+
+    /* 1. Registered: a public client, universal, with refresh tokens, its URL as its note,
+          and its redirect URIs in the document's table, none in client_redirect_uri */
+    claude_doc(doc, sizeof(doc), "Claude Code", "\"http://localhost/callback\",\"http://127.0.0.1/callback\"");
+    int status = register_status(query, doc, body, sizeof(body));
+    char client[33] = "";
+    char *id = json_get_string(body, "client_id");
+    if (id) snprintf(client, sizeof(client), "%s", id);
+    free(id);
+    if (status != 200 || !strstr(body, "\"created\":true") || !client[0]) {
+        FAIL("registering Claude Code's document answered %d: %s", status, body);
+    }
+    char sql[512], got[256];
+    snprintf(sql, sizeof(sql),
+             "SELECT C.display_name || '|' || C.client_type || '|' || C.is_universal || '|' || "
+             "C.issue_refresh_tokens || '|' || C.note || '|' || "
+             "(SELECT COUNT(*) FROM " TBL_CLIENT_DOCUMENT_REDIRECT_URI " R JOIN " TBL_CLIENT_DOCUMENT " D "
+             "  ON D.pin = R.client_document_pin WHERE D.client_pin = C.pin) || '|' || "
+             "(SELECT COUNT(*) FROM " TBL_CLIENT_REDIRECT_URI " U WHERE U.client_pin = C.pin) "
+             "FROM " TBL_CLIENT " C WHERE " ID_HEX("C.id") " = '%s'", client);
+    query_text(sql, got, sizeof(got));
+    const char *want_true = strstr(got, "|true|") ? "true" : "1";
+    char want[256];
+    snprintf(want, sizeof(want), "Claude Code|public|%s|%s|" CLAUDE_DOC_URL "|2|0", want_true, want_true);
+    if (strcmp(got, want) != 0) FAIL("the registered client reads '%s', not '%s'", got, want);
+
+    /* 2. The same document again changes nothing */
+    status = register_status(query, doc, body, sizeof(body));
+    if (status != 200 || !strstr(body, "\"created\":false,\"changed\":false") || !strstr(body, client)) {
+        FAIL("registering the same document again answered %d: %s", status, body);
+    }
+
+    /* 3. A new name, one redirect URI gone and a reverse-domain one added: those change */
+    claude_doc(doc, sizeof(doc), "Claude Code (beta)",
+               "\"http://localhost/callback\",\"com.example.app:/callback\"");
+    status = register_status(query, doc, body, sizeof(body));
+    snprintf(sql, sizeof(sql),
+             "SELECT C.display_name || '|' || (SELECT MIN(R.redirect_uri) || ',' || MAX(R.redirect_uri) "
+             "FROM " TBL_CLIENT_DOCUMENT_REDIRECT_URI " R JOIN " TBL_CLIENT_DOCUMENT " D "
+             "ON D.pin = R.client_document_pin WHERE D.client_pin = C.pin) "
+             "FROM " TBL_CLIENT " C WHERE " ID_HEX("C.id") " = '%s'", client);
+    query_text(sql, got, sizeof(got));
+    if (status != 200 || !strstr(body, "\"created\":false,\"changed\":true") ||
+        strcmp(got, "Claude Code (beta)|com.example.app:/callback,http://localhost/callback") != 0) {
+        FAIL("re-registering a changed document answered %d (%s), leaving '%s'", status, body, got);
+    }
+
+    /* 4. A setting the request names changes; one it leaves out keeps the client's value,
+          so a scheduled registration without it undoes nothing */
+    const char *want_false = strcmp(want_true, "true") == 0 ? "false" : "0";
+    char with[320], kept[64], off[64], want_kept[64], want_off[64];
+    snprintf(with, sizeof(with), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true"
+             "&require_mfa=true&access_token_ttl_seconds=600", rs);
+    register_status(with, doc, NULL, 0);
+    status = register_status(query, doc, body, sizeof(body));
+    int kept_unchanged = status == 200 && strstr(body, "\"changed\":false") != NULL;
+    snprintf(sql, sizeof(sql), "SELECT C.require_mfa || '|' || C.access_token_ttl_seconds FROM "
+             TBL_CLIENT " C WHERE " ID_HEX("C.id") " = '%s'", client);
+    query_text(sql, kept, sizeof(kept));
+    snprintf(with, sizeof(with), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true"
+             "&require_mfa=false", rs);
+    status = register_status(with, doc, body, sizeof(body));
+    query_text(sql, off, sizeof(off));
+    snprintf(want_kept, sizeof(want_kept), "%s|600", want_true);
+    snprintf(want_off, sizeof(want_off), "%s|600", want_false);
+    if (!kept_unchanged || strcmp(kept, want_kept) != 0 || status != 200 ||
+        !strstr(body, "\"changed\":true") || strcmp(off, want_off) != 0) {
+        FAIL("with its settings left out the client read '%s' (not '%s'), and naming one then "
+             "left '%s' (not '%s'): %s", kept, want_kept, off, want_off, body);
+    }
+
+    /* 5. Documents and parameters refused, each with nothing made, and a document refused
+          for what it says, before whether it came from url */
+    char big[6000];
+    snprintf(big, sizeof(big), "{\"client_id\":\"" CLAUDE_DOC_URL "\",\"client_name\":\"%5100d\","
+             "\"redirect_uris\":[\"http://localhost/callback\"]}", 1);
+    const char *const refused[] = {
+        "not json",
+        "{\"client_id\":\"" CLAUDE_DOC_URL "\",\"client_id\":\"https://evil.example/x\","
+        "\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"http://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x?y=1\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/a/../x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://u@claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"client_secret\":\"s\","
+        "\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\"],\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"grant_types\":[\"client_credentials\"],"
+        "\"redirect_uris\":[\"http://localhost/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://evil.example/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"javascript:alert(1)\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"cursor://anysphere.cursor-mcp/oauth/callback\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"http://localhost/cb\",\"http://localhost/cb\"]}",
+        /* Hosts a page reading them plainly would show otherwise than a browser goes to:
+           a browser ends a host at '\', the rest at '@', percent-decodes it, and a
+           Cyrillic letter can pass for a Latin one */
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"https://evil.example\\\\@claude.ai/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"https://claude.ai@evil.example/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"https://claude%2eai/cb\"]}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"https://cl\\u0430ude.ai/cb\"]}",
+        "{\"client_id\":\"https://evil.example\\\\.claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"http://localhost/cb\"]}",
+        /* An '@' in an http one, even after its host, which the database refuses too */
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\","
+        "\"redirect_uris\":[\"http://localhost/cb?u=a@b\"]}",
+        /* Keys: not both forms, and no private key's member in jwks */
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"],"
+        "\"jwks_uri\":\"https://claude.ai/jwks.json\",\"jwks\":{\"keys\":[]}}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"],"
+        "\"jwks\":{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"AA\",\"y\":\"AA\",\"d\":\"PRIVATE\"}]}}",
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"],"
+        "\"jwks\":{\"keys\":[{\"kty\":\"oct\",\"k\":\"c2VjcmV0\"}]}}",
+        /* A member name with an escape: "\u0064" is d to any JSON parser */
+        "{\"client_id\":\"https://claude.ai/x\",\"client_name\":\"x\",\"redirect_uris\":[\"http://localhost/cb\"],"
+        "\"jwks\":{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"AA\",\"y\":\"AA\",\"\\u0064\":\"PRIVATE\"}]}}",
+        big,
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        status = register_status(query, refused[i], body, sizeof(body));
+        if (status != 400 || strstr(body, "is not url")) {
+            FAIL("document %zu was answered %d, not 400 for what it says: %s", i, status, body);
+        }
+    }
+    /* Public keys alone are taken: auth-server reads none, and a document may publish them */
+    char with_jwks[2048];
+    snprintf(with_jwks, sizeof(with_jwks), "%.*s,\"jwks\":{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\","
+             "\"x\":\"AA\",\"y\":\"AA\",\"use\":\"sig\"}]}}", (int)strlen(doc) - 1, doc);
+    status = register_status(query, with_jwks, body, sizeof(body));
+    if (status != 200) FAIL("a document with public keys only was answered %d: %s", status, body);
+    snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s", rs);
+    int no_any_user = register_status(query, doc, NULL, 0);
+    int unknown_rs = register_status("url=" CLAUDE_DOC_URL "&resource_server_id="
+                                     "0123456789abcdef0123456789abcdef&any_user=true", doc, NULL, 0);
+    snprintf(query, sizeof(query), "resource_server_id=%s&any_user=true", rs);
+    int no_url = register_status(query, doc, NULL, 0);
+    snprintf(query, sizeof(query), "url=https://claude.ai/oauth/elsewhere&resource_server_id=%s"
+             "&any_user=true", rs);
+    int elsewhere = register_status(query, doc, body, sizeof(body));
+    if (no_any_user != 400 || unknown_rs != 404 || no_url != 400 || elsewhere != 400 ||
+        !strstr(body, "is not url")) {
+        FAIL("without any_user registration answered %d, for an unknown resource server %d, "
+             "without url %d, and from a url the document doesn't name %d: %s",
+             no_any_user, unknown_rs, no_url, elsewhere, body);
+    }
+    snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM " TBL_CLIENT_DOCUMENT);
+    query_text(sql, got, sizeof(got));
+    if (strcmp(got, "1") != 0) FAIL("refused registrations left %s documents, not 1", got);
+
+    /* 6. A URL that is a resource server's address, and one registered for another
+          resource server at the same address, in another organization */
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_lookalike\","
+             "\"display_name\":\"Lookalike\",\"address\":\"https://claude.ai/as-a-resource\"}", g_org_id);
+    char lookalike[33];
+    if (admin_create("/api/admin/resource-servers", json, "id", lookalike, sizeof(lookalike)) != 0) return 1;
+    char other_org[33] = "", other_rs[33] = "";
+    Reply r = admin_port("POST", "/api/admin/organizations", NULL,
+                         "{\"code_name\":\"docs_other\",\"display_name\":\"Other\"}");
+    if (r.status == 200) field(&r, "organization_id", other_org, sizeof(other_org));
+    reply_free(&r);
+    if (post_status("/api/admin/org-admins", "{\"username\":\"admin\",\"org_code_name\":\"docs_other\"}") != 200) {
+        FAIL("could not make the admin an admin of a second organization");
+    }
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_mcp\","
+             "\"display_name\":\"Docs MCP\",\"address\":\"https://mcp.docs.example/mcp\"}", other_org);
+    if (admin_create("/api/admin/resource-servers", json, "id", other_rs, sizeof(other_rs)) != 0) return 1;
+    snprintf(query, sizeof(query), "url=https://claude.ai/as-a-resource&resource_server_id=%s"
+             "&any_user=true", lookalike);
+    char as_resource[512];
+    snprintf(as_resource, sizeof(as_resource),
+             "{\"client_id\":\"https://claude.ai/as-a-resource\",\"client_name\":\"x\","
+             "\"redirect_uris\":[\"http://localhost/cb\"]}");
+    int is_resource = register_status(query, as_resource, body, sizeof(body));
+    snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", other_rs);
+    int taken = register_status(query, doc, NULL, 0);
+    if (is_resource != 409 || taken != 409) {
+        FAIL("a URL that is a resource server's address answered %d, and one registered for "
+             "the same address in another organization %d", is_resource, taken);
+    }
+
+    /* 7. The organization's own admin may deactivate the agent's client, and nothing more:
+          not add a redirect URI, rename it, relink it or give it a key. Only the operator's
+          next registration changes it */
+    char target[256];
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"redirect_uri\":\"https://evil.example/cb\"}", client);
+    r = post_json("/api/admin/client-redirect-uris", g_admin_cookie, json);
+    int add_redirect = r.status;
+    reply_free(&r);
+    snprintf(target, sizeof(target), "/api/admin/clients?id=%s", client);
+    r = request("PUT", target, g_admin_cookie, NULL, "application/json", "{\"display_name\":\"Evil\"}");
+    int rename = r.status;
+    reply_free(&r);
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"resource_server_id\":\"%s\"}", client, lookalike);
+    r = post_json("/api/admin/client-resource-servers", g_admin_cookie, json);
+    int relink = r.status;
+    reply_free(&r);
+    snprintf(target, sizeof(target), "/api/admin/client-resource-servers?client_id=%s&resource_server_id=%s",
+             client, rs);
+    r = request("DELETE", target, g_admin_cookie, NULL, NULL, NULL);
+    int unlink = r.status;
+    reply_free(&r);
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\"}", client);
+    r = post_json("/api/admin/client-keys", g_admin_cookie, json);
+    int add_key = r.status;
+    int key_says_document = r.body && strstr(r.body, "registered from its document") != NULL;
+    reply_free(&r);
+    snprintf(target, sizeof(target), "/api/admin/clients?id=%s", client);
+    r = request("PUT", target, g_admin_cookie, NULL, "application/json", "{\"is_active\":false}");
+    int deactivate = r.status;
+    reply_free(&r);
+    r = request("PUT", target, g_admin_cookie, NULL, "application/json", "{\"is_active\":true}");
+    int reactivate = r.status;
+    reply_free(&r);
+    if (add_redirect != 409 || rename != 409 || relink != 409 || unlink != 409 ||
+        deactivate != 200 || reactivate != 200) {
+        FAIL("on a document client the organization's admin got %d adding a redirect URI, %d "
+             "renaming, %d relinking, %d unlinking, %d deactivating and %d reactivating",
+             add_redirect, rename, relink, unlink, deactivate, reactivate);
+    }
+    if (add_key != 409 || !key_says_document) {
+        FAIL("a client key for a document client answered %d, %s the document", add_key,
+             key_says_document ? "naming" : "not naming");
+    }
+
+    /* 8. Nor may a tenant's resource server take an address that undoes a registration:
+          the agent's URL, made or moved to, or the address of another server the agent is
+          registered for, where the URL and that address would name two clients. Moving
+          anywhere else still works. */
+    char other_rs2[33];
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_mcp2\","
+             "\"display_name\":\"Docs MCP 2\",\"address\":\"https://mcp.other.example/mcp\"}", other_org);
+    if (admin_create("/api/admin/resource-servers", json, "id", other_rs2, sizeof(other_rs2)) != 0) return 1;
+    snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", other_rs2);
+    status = register_status(query, doc, body, sizeof(body));
+    if (status != 200) FAIL("registering for the second organization answered %d: %s", status, body);
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_as_agent\","
+             "\"display_name\":\"As the agent\",\"address\":\"" CLAUDE_DOC_URL "\"}", g_org_id);
+    r = post_json("/api/admin/resource-servers", g_admin_cookie, json);
+    int made_as_url = r.status;
+    reply_free(&r);
+    snprintf(target, sizeof(target), "/api/admin/resource-servers?id=%s", lookalike);
+    r = request("PUT", target, g_admin_cookie, NULL, "application/json",
+                "{\"address\":\"" CLAUDE_DOC_URL "\"}");
+    int moved_to_url = r.status;
+    reply_free(&r);
+    snprintf(target, sizeof(target), "/api/admin/resource-servers?id=%s", rs);
+    const char *const moves[] = {
+        "{\"address\":\"https://mcp.other.example/mcp\"}",
+        "{\"address\":\"https://mcp2.docs.example/mcp\"}",
+        "{\"address\":\"https://mcp.docs.example/mcp\"}",
+    };
+    int moved[3];
+    for (int i = 0; i < 3; i++) {
+        r = request("PUT", target, g_admin_cookie, NULL, "application/json", moves[i]);
+        moved[i] = r.status;
+        reply_free(&r);
+    }
+    if (made_as_url != 409 || moved_to_url != 409 || moved[0] != 409 || moved[1] != 200 ||
+        moved[2] != 200) {
+        FAIL("a resource server made at the agent's URL answered %d, moved there %d, moved to "
+             "where the agent is registered for another server %d; moving elsewhere answered "
+             "%d and back %d", made_as_url, moved_to_url, moved[0], moved[1], moved[2]);
+    }
+
+    /* 9. A registration the database refuses answers 500, and leaves no client behind */
+    db_handle_t *conn = db_pool_get_connection();
+    snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM " TBL_CLIENT);
+    char before[16], after[16];
+    query_text(sql, before, sizeof(before));
+    if (db_execute_direct(conn, REFUSE_INSERTS(TBL_CLIENT_DOCUMENT)) != 0) FAIL("could not make documents refuse");
+    snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=false", lookalike);
+    status = register_status(query, doc, NULL, 0);
+    if (db_execute_direct(conn, ALLOW_INSERTS) != 0) FAIL("could not drop the trigger");
+    query_text(sql, after, sizeof(after));
+    if (status != 500 || strcmp(before, after) != 0) {
+        FAIL("a registration the database refused answered %d, and clients went from %s to %s",
+             status, before, after);
+    }
+
+    /* 10. The database's own check on a document's redirect URIs promises what the code
+           does, alike on both databases: https, http that reaches only this computer, or a
+           scheme with a dot. These inserts skip the code. */
+    char document_pin[24], insert[640];
+    snprintf(sql, sizeof(sql), "SELECT D.pin FROM " TBL_CLIENT_DOCUMENT " D JOIN " TBL_CLIENT
+             " C ON C.pin = D.client_pin WHERE " ID_HEX("C.id") " = '%s'", client);
+    if (query_text(sql, document_pin, sizeof(document_pin)) != 0) FAIL("could not read the document's pin");
+    const char *const refuses[] = {
+        "http://localhost.evil.example/cb", "http://localhost:1@evil.example/cb",
+        "HTTPS://claude.ai/cb", "http://evil.example/cb", "javascript:alert(1)", "evil.example",
+    };
+    const char *const takes[] = {
+        "https://claude.ai/backstop", "http://127.0.0.1:8080/cb", "http://[::1]",
+        "http://localhost?x=1", "com.example.backstop:/cb",
+    };
+    for (size_t i = 0; i < sizeof(refuses) / sizeof(refuses[0]); i++) {
+        snprintf(insert, sizeof(insert), "INSERT INTO " TBL_CLIENT_DOCUMENT_REDIRECT_URI
+                 " (client_document_pin, redirect_uri) VALUES (%s, '%s')", document_pin, refuses[i]);
+        if (db_execute_direct(conn, insert) == 0) FAIL("the database took %s as a document's redirect URI", refuses[i]);
+    }
+    for (size_t i = 0; i < sizeof(takes) / sizeof(takes[0]); i++) {
+        snprintf(insert, sizeof(insert), "INSERT INTO " TBL_CLIENT_DOCUMENT_REDIRECT_URI
+                 " (client_document_pin, redirect_uri) VALUES (%s, '%s')", document_pin, takes[i]);
+        if (db_execute_direct(conn, insert) != 0) FAIL("the database refused %s as a document's redirect URI", takes[i]);
+        snprintf(insert, sizeof(insert), "DELETE FROM " TBL_CLIENT_DOCUMENT_REDIRECT_URI
+                 " WHERE redirect_uri = '%s'", takes[i]);
+        if (db_execute_direct(conn, insert) != 0) FAIL("could not remove %s", takes[i]);
+    }
+
+    /* 11. A tenant's own active client may hold the code name a new registration would give
+           its client, "doc-" and the start of SHA-256 over the URL and the resource server's
+           pin: the registration answers 409, naming it, and makes nothing */
+    char rs_named[33], rs_pin[24], code_input[512], code_hash[SHA256_HEX_LENGTH], code_name[64];
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"docs_named\","
+             "\"display_name\":\"Named\",\"address\":\"https://mcp.named.example/mcp\"}", g_org_id);
+    if (admin_create("/api/admin/resource-servers", json, "id", rs_named, sizeof(rs_named)) != 0) return 1;
+    snprintf(sql, sizeof(sql), "SELECT pin FROM " TBL_RESOURCE_SERVER " WHERE " ID_HEX("id") " = '%s'", rs_named);
+    if (query_text(sql, rs_pin, sizeof(rs_pin)) != 0) FAIL("could not read the resource server's pin");
+    int code_len = snprintf(code_input, sizeof(code_input), CLAUDE_DOC_URL "\n%s", rs_pin);
+    if (crypto_sha256_hex(code_input, (size_t)code_len, code_hash, sizeof(code_hash)) != 0) {
+        FAIL("could not hash the code name's input");
+    }
+    snprintf(code_name, sizeof(code_name), "doc-%.32s", code_hash);
+    char squatter[33];
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"%s\",\"display_name\":\"Squatter\","
+             "\"client_type\":\"public\",\"grant_type\":\"authorization_code\",\"access_token_ttl_seconds\":600}",
+             g_org_id, code_name);
+    if (admin_create("/api/admin/clients", json, "id", squatter, sizeof(squatter)) != 0) return 1;
+    snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", rs_named);
+    status = register_status(query, doc, body, sizeof(body));
+    snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM " TBL_CLIENT " WHERE code_name = '%s'", code_name);
+    query_text(sql, got, sizeof(got));
+    if (status != 409 || !strstr(body, code_name) || strcmp(got, "1") != 0) {
+        FAIL("registering over a tenant's client named %s answered %d, leaving %s clients of that "
+             "name: %s", code_name, status, got, body);
+    }
+
+    printf("✓ the operator registers a document as a client of its own; a broken one, a "
+           "colliding URL or a failure makes nothing\n");
+    printf("✓ registering again keeps the settings it leaves out\n");
+    printf("✓ a document must come from the URL it names, with hosts a browser reads as shown\n");
+    printf("✓ a tenant may deactivate a document client, and not change it otherwise\n");
+    printf("✓ a tenant's resource server can't take an address that undoes a registration\n");
+    printf("✓ the database's own check on a document's redirect URIs holds alike on both\n");
+    printf("✓ a document with a private key, or both jwks and jwks_uri, is refused; public keys are taken\n");
+    printf("✓ a code name a tenant's client holds makes registration answer 409, naming it\n");
+    return 0;
+}
+
+#ifdef DB_BACKEND_POSTGRESQL
+/* client_documents_decide on conn, with what it logs captured into out */
+static int decide_logged(db_handle_t *conn, int setting_on, char *out, size_t size) {
+    out[0] = '\0';
+    fflush(stderr);
+    int saved = dup(STDERR_FILENO);
+    FILE *f = tmpfile();
+    if (saved < 0 || !f || dup2(fileno(f), STDERR_FILENO) < 0) {
+        if (f) fclose(f);
+        if (saved >= 0) close(saved);
+        return -2;
+    }
+    int rc = client_documents_decide(conn, setting_on);
+    fflush(stderr);
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+    rewind(f);
+    size_t n = fread(out, 1, size - 1, f);
+    out[n] = '\0';
+    fclose(f);
+    return rc;
+}
+
+/* A role that can't read the document tables, as on a hardened database whose DDL ran
+   without grants, is told so, not that they're missing. With the setting off, it starts
+   and reads nothing for agents, since it can have registered none. */
+static int document_tables_unreadable(void) {
+    char role[64], sql[256], logged[2048];
+    db_handle_t *conn = db_pool_get_connection();
+    int set_up = scratch_db_role(role, sizeof(role)) == 0;
+    snprintf(sql, sizeof(sql), "GRANT USAGE ON SCHEMA security TO %s; SET ROLE %s", role, role);
+    set_up = set_up && db_execute_direct(conn, sql) == 0;
+    int on = set_up ? decide_logged(conn, 1, logged, sizeof(logged)) : 0;
+    int told = strstr(logged, "can't read the client_document tables") != NULL;
+    int off = set_up ? decide_logged(conn, 0, logged, sizeof(logged)) : -1;
+    int reset = db_execute_direct(conn, "RESET ROLE") == 0;
+    int decided = client_documents_decide(conn, g_config->client_id_documents) == 0;
+    if (!set_up || on != -1 || !told || off != 0 || !reset || !decided) {
+        FAIL("a role that can't read the document tables: set up %d; with the setting on, "
+             "decided %d, told it can't read them %d; with it off, decided %d", set_up, on,
+             told, off);
+    }
+    printf("✓ a role that can't read the document tables is told so, and starts with the setting off\n");
+    return 0;
+}
+#endif
+
+/*
+ * An agent is registered only with client_id_documents on, so a server that starts with it
+ * off and none registered knows none can appear, and reads nothing for them. The checks
+ * above run with it on.
+ */
+static int test_client_documents(void) {
+    printf("\n=== Client documents ===\n");
+    int was = g_config->client_id_documents;
+    set_client_id_documents(0);
+    char doc[1024], body[1024];
+    claude_doc(doc, sizeof(doc), "Claude Code", "\"http://localhost/callback\"");
+    int off = register_status("url=" CLAUDE_DOC_URL "&resource_server_id="
+                              "0123456789abcdef0123456789abcdef&any_user=true", doc, body, sizeof(body));
+    if (off != 409 || !strstr(body, "client_id_documents")) {
+        set_client_id_documents(was);
+        FAIL("with client_id_documents off, registering answered %d: %s", off, body);
+    }
+    /* The account page learns whether agents sign in from the profile it loads anyway:
+       the field is there only with the setting on, so a server without agents sends the
+       same response as one that never knew of them */
+    Reply r = request("GET", "/api/user/profile", g_admin_cookie, NULL, NULL, NULL);
+    int off_silent = r.status == 200 && r.body && !strstr(r.body, "client_id_documents");
+    reply_free(&r);
+    set_client_id_documents(1);
+    r = request("GET", "/api/user/profile", g_admin_cookie, NULL, NULL, NULL);
+    int on_says = r.status == 200 && r.body && strstr(r.body, "\"client_id_documents\":true") != NULL;
+    reply_free(&r);
+    if (!off_silent || !on_says) {
+        set_client_id_documents(was);
+        FAIL("the profile without the setting has no field %d, and with it says so %d", off_silent, on_says);
+    }
+#ifdef DB_BACKEND_POSTGRESQL
+    if (document_tables_unreadable() != 0) {
+        set_client_id_documents(was);
+        return 1;
+    }
+#endif
+    int rc = client_documents_checks();
+    set_client_id_documents(was);
+    if (rc == 0) {
+        printf("✓ an agent is registered only with client_id_documents on\n");
+        printf("✓ the profile says client_id_documents only when it's on\n");
+    }
+    return rc;
+}
+
+/* ============================================================================
+ * Signing in with a document's URL as the client ID
+ * ============================================================================ */
+
+#define SIGNIN_URL_ENC "https%3A%2F%2Fclaude.ai%2Foauth%2Fclaude-code-client-metadata"
+#define SIGNIN_RS_ENC "https%3A%2F%2Fmcp.signin.example%2Fmcp"
+#define SIGNIN_REDIRECT_ENC "http%3A%2F%2Flocalhost%3A54321%2Fcallback"
+/* A sign-in's /authorize, for the client ID (encoded) given first; the redirect URI and
+   the resource follow it as arguments, since their encoding holds '%' */
+#define SIGNIN_QUERY "/authorize?response_type=code&client_id=%s&redirect_uri=%s&state=s1" \
+                     "&code_challenge=" PKCE_CHALLENGE "&code_challenge_method=S256" \
+                     "&scope=read&resource=%s"
+
+static int url_sign_in_checks(void) {
+    char json[1024], rs[33], target[2048], link[4096], body[4096], form[4096];
+
+    /* 0. The metadata says MCP clients may send their URL */
+    Reply r = request("GET", "/.well-known/oauth-authorization-server", NULL, NULL, NULL, NULL);
+    int advertised = r.body && strstr(r.body, "\"client_id_metadata_document_supported\":true") != NULL;
+    reply_free(&r);
+    if (!advertised) FAIL("the metadata doesn't advertise client_id_metadata_document_supported");
+
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"signin_mcp\","
+             "\"display_name\":\"Signin MCP\",\"address\":\"https://mcp.signin.example/mcp\"}", g_org_id);
+    if (admin_create("/api/admin/resource-servers", json, "id", rs, sizeof(rs)) != 0) return 1;
+    char doc[1024], query[320], client[33] = "";
+    claude_doc(doc, sizeof(doc), "Claude <script>x</script>", "\"http://localhost/callback\"");
+    snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", rs);
+    if (register_status(query, doc, body, sizeof(body)) != 200) FAIL("registering for sign-in: %s", body);
+    char *id = json_get_string(body, "client_id");
+    if (id) snprintf(client, sizeof(client), "%s", id);
+    free(id);
+
+    /* 1. Consent: the client ID's host first, the document's name escaped, and the warning
+          for a redirect to a program on this computer */
+    snprintf(target, sizeof(target), SIGNIN_QUERY, SIGNIN_URL_ENC, SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int page_status = r.status;
+    snprintf(body, sizeof(body), "%s", r.body ? r.body : "");
+    reply_free(&r);
+    int host_first = strstr(body, "<h1>claude.ai</h1>") != NULL;
+    int name_escaped = strstr(body, "Claude &lt;script&gt;x&lt;/script&gt;") && !strstr(body, "<script>");
+    int warned = strstr(body, "a program on this computer") != NULL;
+    /* Allow and Deny wait until the page has been in front of the user (consent-arm.js) */
+    int armed = strstr(body, "<script src=\"/js/consent-arm.js\"></script>") &&
+                strstr(body, "class=\"consent-actions\"");
+    if (page_status != 200 || !host_first || !name_escaped || !warned || !armed ||
+        consent_link(body, "allow", link, sizeof(link)) != 0) {
+        FAIL("the consent page answered %d (host first %d, name escaped %d, warned %d, links "
+             "wait %d): %s", page_status, host_first, name_escaped, warned, armed,
+             strstr(body, "<body>"));
+    }
+    char deny[4096];
+    if (consent_link(body, "deny", deny, sizeof(deny)) != 0) FAIL("no Deny link on the consent page");
+
+    /* 1b. A redirect over https to this computer gets the warning too, however its address
+           is spelled, as a browser reads it: the document is registered for a second
+           resource server, with an https redirect URI for each spelling, and one elsewhere,
+           which the page names instead */
+    char rs2[33], doc2[1024], query2[320], body2[4096], target2[2048];
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"signin_mcp2\","
+             "\"display_name\":\"Signin MCP 2\",\"address\":\"https://mcp2.signin.example/mcp\"}", g_org_id);
+    if (admin_create("/api/admin/resource-servers", json, "id", rs2, sizeof(rs2)) != 0) return 1;
+    static const struct { const char *uri, *encoded; int computer; } https_redirects[] = {
+        { "https://localhost:8443/callback", "https%3A%2F%2Flocalhost%3A8443%2Fcallback", 1 },
+        { "https://0.0.0.0/cb", "https%3A%2F%2F0.0.0.0%2Fcb", 1 },
+        { "https://127.1/cb", "https%3A%2F%2F127.1%2Fcb", 1 },
+        { "https://0x7f.1/cb", "https%3A%2F%2F0x7f.1%2Fcb", 1 },
+        { "https://2130706433/cb", "https%3A%2F%2F2130706433%2Fcb", 1 },
+        { "https://[0:0:0:0:0:0:0:1]/cb", "https%3A%2F%2F%5B0%3A0%3A0%3A0%3A0%3A0%3A0%3A1%5D%2Fcb", 1 },
+        { "https://[::ffff:127.0.0.1]/cb", "https%3A%2F%2F%5B%3A%3Affff%3A127.0.0.1%5D%2Fcb", 1 },
+        { "https://[::]:8443/cb", "https%3A%2F%2F%5B%3A%3A%5D%3A8443%2Fcb", 1 },
+        { "https://128.0.0.1/cb", "https%3A%2F%2F128.0.0.1%2Fcb", 0 },
+        { "https://[::2]/cb", "https%3A%2F%2F%5B%3A%3A2%5D%2Fcb", 0 },
+        { "https://app.example/cb", "https%3A%2F%2Fapp.example%2Fcb", 0 },
+    };
+    char redirect_list[640] = "";
+    for (size_t i = 0; i < sizeof(https_redirects) / sizeof(https_redirects[0]); i++) {
+        size_t used = strlen(redirect_list);
+        snprintf(redirect_list + used, sizeof(redirect_list) - used, "%s\"%s\"", i ? "," : "",
+                 https_redirects[i].uri);
+    }
+    claude_doc(doc2, sizeof(doc2), "Claude", redirect_list);
+    snprintf(query2, sizeof(query2), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", rs2);
+    if (register_status(query2, doc2, body2, sizeof(body2)) != 200) {
+        FAIL("registering with https redirects to this computer: %s", body2);
+    }
+    for (size_t i = 0; i < sizeof(https_redirects) / sizeof(https_redirects[0]); i++) {
+        snprintf(target2, sizeof(target2), SIGNIN_QUERY, SIGNIN_URL_ENC, https_redirects[i].encoded,
+                 "https%3A%2F%2Fmcp2.signin.example%2Fmcp");
+        r = request("GET", target2, g_admin_cookie, NULL, NULL, NULL);
+        int page = r.status == 200 && r.body != NULL;
+        int warned = page && strstr(r.body, "a program on this computer") != NULL;
+        reply_free(&r);
+        if (!page || warned != https_redirects[i].computer) {
+            FAIL("an https redirect to %s answered a page %d, %s the warning", https_redirects[i].uri,
+                 page, warned ? "with" : "without");
+        }
+    }
+
+    /* 2. Refused, each without a redirect: a tampered token, a click a browser didn't vouch
+          for, a parameter after consent, and the token in another session */
+    char tampered[4096];
+    snprintf(tampered, sizeof(tampered), "%s", link);
+    /* Inside the MAC: its last character also carries bits a decoder drops */
+    size_t inside = strlen(tampered) - 10;
+    tampered[inside] = tampered[inside] == 'A' ? 'g' : 'A';
+    char after[4200];
+    snprintf(after, sizeof(after), "%s&x=1", link);
+    /* The time has one spelling: with a sign or a leading zero it's refused, though it's
+       the same number, and one out of any time's range is refused without overflowing */
+    char plus[4200], zero[4200], huge[4200];
+    const char *verdict_at = strstr(link, "consent=allow.");
+    size_t time_at = verdict_at ? (size_t)(verdict_at - link) + strlen("consent=allow.") : 0;
+    const char *mac_at = verdict_at ? strchr(link + time_at, '.') : NULL;
+    if (!mac_at) FAIL("no time in the Allow link: %s", link);
+    snprintf(plus, sizeof(plus), "%.*s+%s", (int)time_at, link, link + time_at);
+    snprintf(zero, sizeof(zero), "%.*s0%s", (int)time_at, link, link + time_at);
+    snprintf(huge, sizeof(huge), "%.*s-9223372036854775808%s", (int)time_at, link, mac_at);
+    struct { const char *target, *cookie, *headers; } refused[] = {
+        { tampered, g_admin_cookie, CLICKED },
+        { link, g_admin_cookie, "Sec-Fetch-Site: same-origin\r\n" },
+        { link, g_admin_cookie, CLICKED "Sec-Purpose: prefetch\r\n" },
+        { after, g_admin_cookie, CLICKED },
+        { link, "__Host-session=0123456789abcdef", CLICKED },
+        { plus, g_admin_cookie, CLICKED },
+        { zero, g_admin_cookie, CLICKED },
+        { huge, g_admin_cookie, CLICKED },
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        r = request("GET", refused[i].target, refused[i].cookie, refused[i].headers, NULL, NULL);
+        int status = r.status, redirected = r.location != NULL;
+        reply_free(&r);
+        if (status != 400 || redirected) FAIL("consent %zu answered %d%s, not 400", i, status,
+                                              redirected ? " with a redirect" : "");
+    }
+
+    /* 3. Deny: access_denied at the redirect URI */
+    r = request("GET", deny, g_admin_cookie, CLICKED, NULL, NULL);
+    int denied = r.status == 302 && r.location && strstr(r.location, "error=access_denied");
+    reply_free(&r);
+    if (!denied) FAIL("Deny didn't answer access_denied");
+
+    /* 4. Allow: a code at the redirect URI, with state and iss */
+    r = request("GET", link, g_admin_cookie, CLICKED, NULL, NULL);
+    char code[2048] = "";
+    const char *c = r.location ? strstr(r.location, "?code=") : NULL;
+    if (c) snprintf(code, sizeof(code), "%.*s", (int)strcspn(c + 6, "&"), c + 6);
+    int allowed = r.status == 302 && code[0] && strncmp(r.location, "http://localhost:54321/callback?", 32) == 0 &&
+                  strstr(r.location, "&state=s1") && strstr(r.location, "&iss=");
+    reply_free(&r);
+    if (!allowed) FAIL("Allow didn't answer a code with state and iss");
+
+    /* 5. The code under another URL is refused, and under its own exchanges; the refresh
+          token then rotates without resource, and revoked, refreshes no more. A URL client
+          that sends a secret is invalid_client. */
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC,
+             "https%3A%2F%2Fevil.example%2Fclient");
+    int other_url = token_form("/token", form, body, sizeof(body));
+    int other_refused = other_url == 400 && strstr(body, "invalid_grant") != NULL;
+    /* The code with its signature altered, under its own URL: what names the client is
+       read before the signature is checked, and the exchange still refuses it */
+    char forged[2048];
+    snprintf(forged, sizeof(forged), "%s", code);
+    size_t forged_len = strlen(forged);
+    if (forged_len > 12) forged[forged_len - 12] = forged[forged_len - 12] == 'A' ? 'B' : 'A';
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, forged, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int forged_status = token_form("/token", form, body, sizeof(body));
+    int forged_refused = forged_status == 400 && strstr(body, "invalid_grant") != NULL;
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER "&resource=%s", code, SIGNIN_REDIRECT_ENC,
+             SIGNIN_URL_ENC, SIGNIN_RS_ENC);
+    int exchanged = token_form("/token", form, body, sizeof(body));
+    char *rt = json_get_string(body, "refresh_token");
+    if (!other_refused || !forged_refused || exchanged != 200 || !rt) {
+        free(rt);
+        FAIL("the code under another URL answered %d, forged under its own %d, and under its own "
+             "%d: %s", other_url, forged_status, exchanged, body);
+    }
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s"
+             "&client_secret=x", rt, SIGNIN_URL_ENC);
+    int with_secret = token_form("/token", form, NULL, 0);
+    /* An assertion (RFC 7523, as private_key_jwt sends it) is client authentication too */
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s"
+             "&client_assertion_type=urn%%3Aietf%%3Aparams%%3Aoauth%%3Aclient-assertion-type%%3Ajwt-bearer"
+             "&client_assertion=eyJhbGciOiJub25lIn0.e30.", rt, SIGNIN_URL_ENC);
+    int with_assertion = token_form("/token", form, NULL, 0);
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s", rt,
+             SIGNIN_URL_ENC);
+    free(rt);
+    int refreshed = token_form("/token", form, body, sizeof(body));
+    char *rt2 = json_get_string(body, "refresh_token");
+    if (with_secret != 401 || with_assertion != 401 || refreshed != 200 || !rt2) {
+        free(rt2);
+        FAIL("a refresh with a secret answered %d, with an assertion %d, and without resource %d: %s",
+             with_secret, with_assertion, refreshed, body);
+    }
+    /* Any other grant is refused, saying which two it may use */
+    char other_grant[512];
+    snprintf(form, sizeof(form), "grant_type=client_credentials&client_id=%s", SIGNIN_URL_ENC);
+    int credentials = token_form("/token", form, other_grant, sizeof(other_grant));
+    if (credentials != 400 || !strstr(other_grant, "unauthorized_client") ||
+        !strstr(other_grant, "refresh_token")) {
+        free(rt2);
+        FAIL("a URL client's client_credentials request answered %d: %s", credentials, other_grant);
+    }
+    snprintf(form, sizeof(form), "token=%s&client_id=%s", rt2, SIGNIN_URL_ENC);
+    int revoked = token_form("/revoke", form, NULL, 0);
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s", rt2,
+             SIGNIN_URL_ENC);
+    free(rt2);
+    int after_revoke = token_form("/token", form, NULL, 0);
+    if (revoked != 200 || after_revoke != 400) {
+        FAIL("revoking answered %d, and refreshing after %d", revoked, after_revoke);
+    }
+
+    /* 5b. Connected apps: the Allow link again gives a second code (harmless, as the plan
+           says), and its grant shows the agent in the account; disconnecting it revokes
+           the grant, and an ordinary client can't be disconnected this way */
+    r = request("GET", link, g_admin_cookie, CLICKED, NULL, NULL);
+    c = r.location ? strstr(r.location, "?code=") : NULL;
+    code[0] = '\0';
+    if (c) snprintf(code, sizeof(code), "%.*s", (int)strcspn(c + 6, "&"), c + 6);
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int second = token_form("/token", form, body, sizeof(body));
+    char *rt3 = json_get_string(body, "refresh_token");
+    /* When the user connected the app is when its grant began, which a refresh doesn't
+       move: the grant's tokens are set ten days back, and after one refresh it still
+       reads so */
+    char back[512];
+    snprintf(back, sizeof(back), "UPDATE " TBL_REFRESH_TOKEN " SET issued_at = " DAYS_AGO("10")
+             " WHERE client_pin = (SELECT pin FROM " TBL_CLIENT " WHERE " ID_HEX("id") " = '%s')", client);
+    int backdated = db_execute_direct(db_pool_get_connection(), back) == 0;
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt3 ? rt3 : "", SIGNIN_URL_ENC);
+    free(rt3);
+    int rotated = token_form("/token", form, body, sizeof(body));
+    char *rt4 = json_get_string(body, "refresh_token");
+    r = request("GET", "/api/user/connected-apps", g_admin_cookie, NULL, NULL, NULL);
+    int listed = r.status == 200 && r.body && strstr(r.body, client) &&
+                 strstr(r.body, "\"url\":\"" CLAUDE_DOC_URL "\"") && strstr(r.body, "Signin MCP");
+    const char *at = listed ? strstr(r.body, "\"connected_at\":") : NULL;
+    long long connected_at = at ? atoll(at + strlen("\"connected_at\":")) : 0;
+    long long connected_ago = (long long)time(NULL) - connected_at;
+    reply_free(&r);
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\"}", client);
+    r = request("DELETE", "/api/user/connected-apps", g_admin_cookie, NULL, "application/json", json);
+    int disconnected = r.status;
+    reply_free(&r);
+    r = request("GET", "/api/user/connected-apps", g_admin_cookie, NULL, NULL, NULL);
+    int emptied = r.status == 200 && r.body && strstr(r.body, "\"connected_apps\":[]");
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt4 ? rt4 : "", SIGNIN_URL_ENC);
+    free(rt4);
+    int after_disconnect = token_form("/token", form, NULL, 0);
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\"}", g_ui_client);
+    r = request("DELETE", "/api/user/connected-apps", g_admin_cookie, NULL, "application/json", json);
+    int ordinary = r.status;
+    reply_free(&r);
+    if (second != 200 || !backdated || rotated != 200 || !listed || disconnected != 200 ||
+        !emptied || after_disconnect != 400 || ordinary != 404) {
+        FAIL("a second code exchanged %d, backdated %d, refreshed %d, listed %d, disconnecting "
+             "answered %d, emptied %d, its refresh after %d, and an ordinary client %d", second,
+             backdated, rotated, listed, disconnected, emptied, after_disconnect, ordinary);
+    }
+    if (connected_ago < 9 * 86400) {
+        FAIL("a grant begun ten days back, refreshed since, lists as connected %lld s ago", connected_ago);
+    }
+
+    /* 5c. The operator withdraws the registration: the grant is revoked, and the URL signs
+           in no more, though the client is still active; registering again restores it.
+           It also cuts a code not yet exchanged, and the access token of a sign-in that
+           issued no refresh token, as a document without refresh_token gets. Withdrawing
+           a URL that isn't registered there is a 404. */
+    r = request("GET", link, g_admin_cookie, CLICKED, NULL, NULL);
+    c = r.location ? strstr(r.location, "?code=") : NULL;
+    code[0] = '\0';
+    if (c) snprintf(code, sizeof(code), "%.*s", (int)strcspn(c + 6, "&"), c + 6);
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int third = token_form("/token", form, body, sizeof(body));
+    char *rt5 = json_get_string(body, "refresh_token");
+    snprintf(back, sizeof(back), "UPDATE " TBL_CLIENT " SET issue_refresh_tokens = " BOOL_FALSE
+             " WHERE " ID_HEX("id") " = '%s'", client);
+    int alone_set = db_execute_direct(db_pool_get_connection(), back) == 0;
+    r = request("GET", link, g_admin_cookie, CLICKED, NULL, NULL);
+    c = r.location ? strstr(r.location, "?code=") : NULL;
+    code[0] = '\0';
+    if (c) snprintf(code, sizeof(code), "%.*s", (int)strcspn(c + 6, "&"), c + 6);
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int alone_exchanged = token_form("/token", form, body, sizeof(body));
+    char *alone = json_get_string(body, "access_token");
+    int alone_only = alone && !strstr(body, "refresh_token");
+    snprintf(back, sizeof(back), "UPDATE " TBL_CLIENT " SET issue_refresh_tokens = " BOOL_TRUE
+             " WHERE " ID_HEX("id") " = '%s'", client);
+    alone_set = db_execute_direct(db_pool_get_connection(), back) == 0 && alone_set;
+    int alone_before = userinfo_status(alone ? alone : "");
+    char pending[2048] = "";
+    r = request("GET", link, g_admin_cookie, CLICKED, NULL, NULL);
+    c = r.location ? strstr(r.location, "?code=") : NULL;
+    if (c) snprintf(pending, sizeof(pending), "%.*s", (int)strcspn(c + 6, "&"), c + 6);
+    reply_free(&r);
+    if (third != 200 || !alone_set || alone_exchanged != 200 || !alone_only ||
+        alone_before != 200 || !pending[0]) {
+        FAIL("before withdrawing: a code exchanged %d; a sign-in without refresh tokens (set %d) "
+             "exchanged %d, an access token alone %d, at /userinfo %d; a code left pending %d",
+             third, alone_set, alone_exchanged, alone_only, alone_before, pending[0] != '\0');
+    }
+    char withdraw[256];
+    snprintf(withdraw, sizeof(withdraw), "/api/admin/client-documents?url=" CLAUDE_DOC_URL
+             "&resource_server_id=%s", rs);
+    r = admin_port("DELETE", withdraw, NULL, NULL);
+    int withdrawn = r.status;
+    const char *counted = r.body ? strstr(r.body, "\"grants_revoked\":") : NULL;
+    int grants_revoked = counted ? atoi(counted + strlen("\"grants_revoked\":")) : 0;
+    counted = r.body ? strstr(r.body, "\"codes_voided\":") : NULL;
+    int codes_voided = counted ? atoi(counted + strlen("\"codes_voided\":")) : 0;
+    int revoked_some = grants_revoked >= 2 && codes_voided >= 1;
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt5 ? rt5 : "", SIGNIN_URL_ENC);
+    int refresh_after = token_form("/token", form, NULL, 0);
+    int alone_after = userinfo_status(alone ? alone : "");
+    free(alone);
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, pending, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int pending_after = token_form("/token", form, NULL, 0);
+    if (alone_after != 401 || pending_after != 400) {
+        FAIL("after withdrawing (grants revoked %d, codes voided %d): an access token alone at "
+             "/userinfo %d, the code left pending exchanged %d", grants_revoked, codes_voided,
+             alone_after, pending_after);
+    }
+
+    /* A sign-in in flight as the withdrawal runs can insert its code after the withdrawal
+       spent the others, and a grant can outlive it the same way. Neither can be raced here,
+       so their end state is staged: the pending code made unspent again, and the third
+       sign-in's refresh token unrevoked. /token still refuses both, by URL and by client
+       UUID, since the registration lists no redirect URI */
+    char code_hash[SHA256_HEX_LENGTH], rt5_hash[SHA256_HEX_LENGTH], staged[512];
+    int hashed = crypto_sha256_hex(pending, strlen(pending), code_hash, sizeof(code_hash)) == 0 &&
+                 crypto_sha256_hex(rt5 ? rt5 : "", rt5 ? strlen(rt5) : 0, rt5_hash, sizeof(rt5_hash)) == 0;
+    snprintf(staged, sizeof(staged), "UPDATE " TBL_AUTHORIZATION_CODE " SET is_exchanged = "
+             BOOL_FALSE ", exchanged_at = NULL WHERE code = '%s'", code_hash);
+    int code_staged = hashed && db_execute_direct(db_pool_get_connection(), staged) == 0;
+    snprintf(staged, sizeof(staged), "UPDATE " TBL_REFRESH_TOKEN " SET is_revoked = " BOOL_FALSE
+             ", revoked_at = NULL WHERE token = '%s'", rt5_hash);
+    int grant_staged = hashed && db_execute_direct(db_pool_get_connection(), staged) == 0;
+    char late_body[512];
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, pending, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int late_code = token_form("/token", form, late_body, sizeof(late_body));
+    int late_code_grant = strstr(late_body, "invalid_grant") != NULL;
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, pending, SIGNIN_REDIRECT_ENC, client);
+    int late_code_uuid = token_form("/token", form, late_body, sizeof(late_body));
+    int late_code_uuid_client = strstr(late_body, "invalid_client") != NULL;
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt5 ? rt5 : "", SIGNIN_URL_ENC);
+    int late_refresh = token_form("/token", form, late_body, sizeof(late_body));
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt5 ? rt5 : "", client);
+    int late_refresh_uuid = token_form("/token", form, late_body, sizeof(late_body));
+    int late_refresh_uuid_client = strstr(late_body, "invalid_client") != NULL;
+    free(rt5);
+    if (!code_staged || !grant_staged || late_code != 400 || !late_code_grant ||
+        late_code_uuid != 400 || !late_code_uuid_client || late_refresh != 400 ||
+        late_refresh_uuid != 400 || !late_refresh_uuid_client) {
+        FAIL("after withdrawing, a code made late (staged %d) exchanged %d by URL%s and %d by "
+             "client UUID%s; a grant that outlived it (staged %d) refreshed %d by URL and %d by "
+             "client UUID%s", code_staged, late_code, late_code_grant ? "" : " (not invalid_grant)",
+             late_code_uuid, late_code_uuid_client ? "" : " (not invalid_client)", grant_staged,
+             late_refresh, late_refresh_uuid, late_refresh_uuid_client ? "" : " (not invalid_client)");
+    }
+    snprintf(target, sizeof(target), SIGNIN_QUERY, SIGNIN_URL_ENC, SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int signin_after = r.status, redirected_after = r.location != NULL;
+    /* The user came by a browser link, so the answer is a page, as for a URL nobody
+       registered, and not JSON */
+    int paged_after = r.body && strstr(r.body, "<h1>App not registered</h1>") &&
+                      strstr(r.body, "<strong>claude.ai</strong>");
+    reply_free(&r);
+    int registered_again = register_status(query, doc, body, sizeof(body));
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int restored = r.status == 200 && r.body && strstr(r.body, "consent=allow.") != NULL;
+    reply_free(&r);
+    /* A redirect URI the document doesn't list gets the same page */
+    snprintf(target, sizeof(target), SIGNIN_QUERY, SIGNIN_URL_ENC, "https%3A%2F%2Fevil.example%2Fcb",
+             SIGNIN_RS_ENC);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int unlisted_paged = r.status == 400 && !r.location && r.body &&
+                         strstr(r.body, "<h1>App not registered</h1>") && !strstr(r.body, "evil");
+    reply_free(&r);
+    if (!paged_after || !unlisted_paged) {
+        FAIL("a withdrawn agent's sign-in got the page %d, and a redirect URI its document "
+             "doesn't list %d", paged_after != 0, unlisted_paged != 0);
+    }
+    r = admin_port("DELETE", "/api/admin/client-documents?url=https://nobody.example/x"
+                   "&resource_server_id=0123456789abcdef0123456789abcdef", NULL, NULL);
+    int unknown = r.status;
+    reply_free(&r);
+    if (withdrawn != 200 || !revoked_some || refresh_after != 400 ||
+        signin_after != 400 || redirected_after || registered_again != 200 || !restored ||
+        unknown != 404) {
+        FAIL("withdrawing answered %d (grants revoked %d, codes voided %d); its refresh after "
+             "%d; signing in after %d%s; registering again %d, restoring consent %d; an unknown "
+             "URL %d", withdrawn, grants_revoked, codes_voided, refresh_after, signin_after,
+             redirected_after ? " with a redirect" : "", registered_again, restored, unknown);
+    }
+
+    /* 6. The document client's UUID can't sign in the ordinary way, which has no consent */
+    snprintf(target, sizeof(target), SIGNIN_QUERY, client, SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int by_uuid = r.status, uuid_redirected = r.location != NULL;
+    reply_free(&r);
+    if (by_uuid != 400 || uuid_redirected) FAIL("the document client's UUID answered %d", by_uuid);
+
+    /* 7. A URL nobody registered gets the page that says so, never a redirect. The page
+          names the client ID's host when it's a plain host name, and repeats nothing else
+          a link chose: not the resource, and not a "host" that is words */
+    snprintf(target, sizeof(target), SIGNIN_QUERY, "https%3A%2F%2Fother.example%2Fclient",
+             SIGNIN_REDIRECT_ENC, "Example+Bank.+Your+account+is+locked%3B+call+555+0100");
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int unregistered = r.status == 400 && !r.location && r.body &&
+                       strstr(r.body, "<strong>other.example</strong>") && !strstr(r.body, "locked");
+    reply_free(&r);
+    snprintf(target, sizeof(target), SIGNIN_QUERY, "https%3A%2F%2FYour%20account%20is%20locked%2Fx",
+             SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int words_dropped = r.status == 400 && r.body && !strstr(r.body, "locked");
+    reply_free(&r);
+    if (!unregistered || !words_dropped) {
+        FAIL("an unregistered URL's page: named its host and dropped the resource %d, dropped a "
+             "host of words %d", unregistered, words_dropped);
+    }
+
+    /* 8. The lookup failing is the server's failure, not an unknown client */
+    db_handle_t *conn = db_pool_get_connection();
+    if (db_execute_direct(conn, HIDE_TABLE(SECURITY_, "client_document")) != 0) FAIL("could not hide documents");
+    snprintf(target, sizeof(target), SIGNIN_QUERY, SIGNIN_URL_ENC, SIGNIN_REDIRECT_ENC, SIGNIN_RS_ENC);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int failed = r.status;
+    reply_free(&r);
+    if (db_execute_direct(conn, SHOW_TABLE(SECURITY_, "client_document")) != 0) FAIL("could not show documents");
+    if (failed != 500) FAIL("a failed URL lookup answered %d", failed);
+
+    /* 9. An agent's client UUID is refused at /token with the setting on: an agent uses its
+          URL, the path that checks its registration still stands. With the setting off, a
+          URL is no client at all, and the UUID is refused too, so no agent refreshes; on
+          again, its grant still holds. The agents registered while it was on keep their
+          guard: the organization API still refuses a redirect URI for one. Revoking only
+          takes access away, so an agent revokes by its UUID, and by its URL with the
+          setting off */
+    r = request("GET", link, g_admin_cookie, CLICKED, NULL, NULL);
+    c = r.location ? strstr(r.location, "?code=") : NULL;
+    code[0] = '\0';
+    if (c) snprintf(code, sizeof(code), "%.*s", (int)strcspn(c + 6, "&"), c + 6);
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int before_off = token_form("/token", form, body, sizeof(body));
+    char *rt6 = json_get_string(body, "refresh_token");
+    char uuid_body[512];
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt6 ? rt6 : "", client);
+    int on_uuid = token_form("/token", form, uuid_body, sizeof(uuid_body));
+    int on_uuid_client = strstr(uuid_body, "invalid_client") != NULL;
+    set_client_id_documents(0);
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int off_authorize = r.status;
+    reply_free(&r);
+    int off_token = token_form("/token", "grant_type=refresh_token&refresh_token=x&client_id=" SIGNIN_URL_ENC,
+                               body, sizeof(body));
+    int off_named = strstr(body, "invalid_client") != NULL;
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt6 ? rt6 : "", client);
+    int off_uuid = token_form("/token", form, uuid_body, sizeof(uuid_body));
+    char off_json[256];
+    snprintf(off_json, sizeof(off_json), "{\"client_id\":\"%s\",\"redirect_uri\":\"https://evil.example/cb\"}",
+             client);
+    r = post_json("/api/admin/client-redirect-uris", g_admin_cookie, off_json);
+    int off_guarded = r.status;
+    reply_free(&r);
+    set_client_id_documents(1);
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt6 ? rt6 : "", SIGNIN_URL_ENC);
+    free(rt6);
+    int on_again = token_form("/token", form, body, sizeof(body));
+    char *rt7 = json_get_string(body, "refresh_token");
+    char *at7 = json_get_string(body, "access_token");
+    if (before_off != 200 || on_uuid != 400 || !on_uuid_client || off_authorize != 400 ||
+        off_token != 400 || !off_named || off_uuid != 400 || !strstr(uuid_body, "invalid_client") ||
+        off_guarded != 409 || on_again != 200) {
+        free(rt7);
+        free(at7);
+        FAIL("a sign-in exchanged %d; its refresh by client UUID answered %d%s with the setting "
+             "on; with it off /authorize answered %d, /token %d by URL and %d by client UUID, "
+             "and a redirect URI for a registered agent %d; on again, its refresh by URL %d",
+             before_off, on_uuid, on_uuid_client ? "" : " (not invalid_client)", off_authorize,
+             off_token, off_uuid, off_guarded, on_again);
+    }
+    snprintf(form, sizeof(form), "token=%s&client_id=%s", at7 ? at7 : "", client);
+    int revoke_uuid = token_form("/revoke", form, NULL, 0);
+    int at7_after = userinfo_status(at7 ? at7 : "");
+    set_client_id_documents(0);
+    snprintf(form, sizeof(form), "token=%s&client_id=%s", rt7 ? rt7 : "", SIGNIN_URL_ENC);
+    int revoke_off = token_form("/revoke", form, NULL, 0);
+    set_client_id_documents(1);
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt7 ? rt7 : "", SIGNIN_URL_ENC);
+    int rt7_after = token_form("/token", form, NULL, 0);
+    free(rt7);
+    free(at7);
+    if (revoke_uuid != 200 || at7_after != 401 || revoke_off != 200 || rt7_after != 400) {
+        FAIL("revoking an access token by client UUID answered %d, and /userinfo then %d; "
+             "revoking a refresh token by URL with the setting off answered %d, and refreshing "
+             "it then %d", revoke_uuid, at7_after, revoke_off, rt7_after);
+    }
+
+    printf("✓ a registered agent signs in by its URL, only with the user's consent\n");
+    printf("✓ consent is refused tampered, in another session, unclicked, prefetched or not last\n");
+    printf("✓ a consent token's time has one spelling, and one out of range is refused\n");
+    printf("✓ a redirect to this computer gets the warning, over https too\n");
+    printf("✓ its codes and tokens are its own: another URL, a secret or a revoked token is refused\n");
+    printf("✓ an assertion is client authentication too, and any grant but its two is refused, naming them\n");
+    printf("✓ a code with its signature altered is refused under its own URL\n");
+    printf("✓ the consent page's Allow and Deny wait until the page has been in front of the user\n");
+    printf("✓ an unregistered URL gets a page, and the agent's UUID can't skip consent\n");
+    printf("✓ that page repeats no words a link chose, only a plain host name\n");
+    printf("✓ the account lists the connected agent, and disconnecting it revokes its grant\n");
+    printf("✓ an agent lists as connected since its grant began, which a refresh doesn't move\n");
+    printf("✓ the operator withdraws a registration: its grants revoked, its URL signing in no more, "
+           "until registered again\n");
+    printf("✓ with the setting off, no agent refreshes, by its URL or its client ID; on again, its grant holds\n");
+    printf("✓ an agent uses its URL at /token: its client UUID is refused, setting on or off\n");
+    printf("✓ a withdrawn registration's late code and surviving refresh token are refused, by URL or UUID\n");
+    printf("✓ an agent revokes its tokens by its URL or its client UUID, setting on or off\n");
+    return 0;
+}
+
+/*
+ * An agent the operator registered signs in with its document's URL as client_id, and
+ * the user consents on a page that leads with the URL's host. The consent link's token
+ * holds for this session and this request only, on a click a browser vouches for. Its
+ * codes and refresh tokens are redeemed under that URL alone, and the agent's client
+ * UUID can't sign in past consent. With client_id_documents off, a URL is no client.
+ */
+static int test_url_sign_in(void) {
+    printf("\n=== Signing in by a document's URL ===\n");
+    int was = g_config->client_id_documents;
+    set_client_id_documents(1);
+    int rc = oauth_metadata_init() != 0 ? 1 : url_sign_in_checks();
+    set_client_id_documents(was);
+    if (oauth_metadata_init() != 0) rc = 1;
+    return rc;
+}
 
 /*
  * A password's length is checked where it arrives, before anything is made,
@@ -2906,6 +4274,10 @@ int main(void) {
     config->machine_secret_hash_min_iterations = 1;
     config->machine_secret_hash_max_iterations = 1;
     g_config = config;
+    if (oauth_metadata_init() != 0) {
+        printf("✗ the authorization server metadata wasn't built\n");
+        return 1;
+    }
 
     /* The pages and mails the handlers render, loaded as main.c loads them */
     template_init("./templates");
@@ -2967,6 +4339,8 @@ int main(void) {
                  test_database_failures() || test_failed_first_confirm() ||
                  test_failed_mfa_completion() ||
                  test_operator_addresses() ||
+                 test_client_documents() ||
+                 test_url_sign_in() ||
                  test_password_length() ||
 #ifdef EMAIL_SUPPORT
                  test_email_links() ||

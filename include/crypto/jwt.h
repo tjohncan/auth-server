@@ -191,6 +191,16 @@ int jwt_decode_auth_request(const char *token,
                              auth_request_claims_t *out_claims);
 
 /*
+ * The client an authorization code names, read WITHOUT checking its signature or its
+ * expiry. Only for picking which client row to look at before the code is checked in
+ * full: whoever uses this must still decode the code with jwt_decode_auth_request, and
+ * require its client_id to be the one read here, before trusting anything about it.
+ *
+ * Returns: 0 with out_client_id (16 bytes) set, or -1 if the code is malformed
+ */
+int jwt_peek_auth_request_client_id(const char *token, unsigned char *out_client_id);
+
+/*
  * Free thread-local ES256 key cache (call from each worker thread before exit)
  */
 void crypto_jwt_thread_cleanup(void);

@@ -9,7 +9,7 @@ hands one blob of bytes to one function; the fuzzer generates the blobs.
 | Target | Function | Surface |
 |---|---|---|
 | `http` | `http_request_parse` + accessors, `http_find_header_end`, `http_scan_content_length` | Socket-facing request parser: in-place pointer arithmetic over attacker bytes, and the framing scans the socket layer runs on its unterminated read buffer. |
-| `jwt`  | `jwt_decode_auth_request` | Authorization-code decoder: HMAC verify, base64url, hand-rolled JSON, hex decode. |
+| `jwt`  | `jwt_decode_auth_request`, `jwt_peek_auth_request_client_id` | Authorization-code decoder: HMAC verify, base64url, hand-rolled JSON, hex decode. And the peek /token makes at a URL client's code, unverified. |
 | `json` | `json_utf8_valid`, `json_escapes_valid`, `json_get_*`, `json_unescape`, `str_url_text_valid` | Every request body: the whole-body checks, then the field readers and the in-place `\u` decoder. And the router's check of form bodies and query strings. |
 
 Each harness mirrors the real call path. `fuzz_http.c` follows
@@ -33,6 +33,11 @@ fuzzer author the *payload*, and signs a well-formed token around it — every i
 the gate and reaches the parsers. This is the standard shape for fuzzing code behind a
 signature check; in production only this server, verifying codes it minted itself, can put
 bytes past that gate.
+
+`jwt_peek_auth_request_client_id()` has no gate: /token calls it on whatever a URL client
+sends as its code, before any authentication, to pick the client row whose document URL is
+compared. So the harness hands it the same signed token, and the fuzzer's raw bytes as a
+token too.
 
 ## Commands
 

@@ -344,6 +344,8 @@ document.addEventListener('click', function(e) {
         case 'set-primary-email': setPrimaryEmail(target.dataset.email); break;
         case 'unset-primary-email': unsetPrimaryEmail(); break;
         case 'verify-email': requestEmailVerification(target.dataset.email); break;
+        case 'show-connected-apps': loadConnectedApps(); break;
+        case 'disconnect-app': disconnectApp(target.dataset.clientId, target.dataset.host); break;
         case 'select-setup': selectSetup(target.dataset.clientId); break;
         case 'navigate-org-list': navigateToOrgList(); break;
         case 'navigate-to-org': navigateToOrg(target.dataset.id); break;
@@ -537,6 +539,12 @@ async function showDashboard(clientId) {
         document.getElementById('userInfo').textContent = formatUUID(profile.user_id);
     }
     /* EMAIL_LOAD_START */ await loadEmails(); /* EMAIL_LOAD_END */
+    /* Connected apps only where agents sign in, and only when asked for: the page costs a
+       server without them nothing, and one with them nothing until the user looks */
+    const connectedApps = document.getElementById('connectedAppsSection');
+    if (connectedApps && profile && profile.client_id_documents === true) {
+        connectedApps.hidden = false;
+    }
     await loadOrganizations();
 
     document.getElementById('dashboard').style.display = 'block';

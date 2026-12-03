@@ -170,6 +170,10 @@ with a systemd unit. The load balancer forwards HTTP traffic to port 8080.
 Internet → ALB (TLS + WAF) → EC2:8080 (auth-server)
 ```
 
+Instances that share one database should run the same `auth.conf`. `client_id_documents` in
+particular is read at start: turn it on in every instance, and restart them all, before
+registering the first MCP agent (`auth.conf.example` says why).
+
 The server itself sends only three security headers: `X-Content-Type-Options: nosniff`,
 `X-Frame-Options: SAMEORIGIN` and `Content-Security-Policy: frame-ancestors 'self'`.
 Everything else the shipped nginx config adds (HSTS, Referrer-Policy,
@@ -258,6 +262,7 @@ SQLite, which would otherwise open a temporary database.
 | `AUTH_LOG_LEVEL`      | `log_level`      | `debug/info/warn/error`  | `info`         |
 | `AUTH_MOTHERSHIP_URL` | `mothership_url` | Parent/brand URL on the index page | —     |
 | `AUTH_ENABLE_HISTORY_TABLES` | `enable_history_tables` | History of changed and deleted rows | `false` |
+| `AUTH_CLIENT_ID_DOCUMENTS` | `client_id_documents` | MCP agents sign in by their registered document's URL | `false` |
 | `AUTH_CLEANER_ENABLED` | `cleaner_enabled` | Purge expired rows in the background | `true` |
 | `AUTH_CLEANER_INTERVAL_SECONDS` | `cleaner_interval_seconds` | Pause between table checks | `10` |
 | `AUTH_CLEANER_BATCH_SIZE` | `cleaner_batch_size` | Rows deleted per batch | `1000` |

@@ -645,7 +645,9 @@ See **[sql/README.md](sql/README.md)** for full schema documentation. Key design
     Collision probability at 1 billion active tokens: p ~ 10^-59
 - Partial unique indexes enforce single-use semantics
 - Refresh token rotation with chain tracking for replay detection
-- Registered redirect URI validation (exact match, no wildcards)
+- Registered redirect URI validation: exact match, no wildcards. The one exception is a
+  loopback URI's port (RFC 8252 §7.3), and a public client's user is asked first on a port
+  it didn't register
 
 ## Deliberate Tradeoffs
 
@@ -731,11 +733,21 @@ RFC 6749 makes PKCE optional, and RFC 7636 permits the weaker `plain` method. We
 S256-only, for public and confidential clients alike, per OAuth 2.1. This is a deliberate
 incompatibility: a legacy client that omits `code_challenge` is refused, not downgraded.
 
-**This is a first-party identity provider, not a third-party OAuth broker.**
-There is no consent screen: `/authorize` issues a code immediately for an authenticated,
-authorized user. Authorization is enforced structurally instead — a user must be explicitly
-linked to a client (`client_user`) before `/authorize` will issue anything, and only a
-resource server or an org admin can create that link.
+**Clients registered by ID get no consent screen.**
+For a client the operator or an organization registered by its ID, `/authorize` issues a code
+immediately for an authenticated, authorized user: these are first-party apps. Authorization is
+enforced structurally instead. A user must be linked to the client (`client_user`) before
+`/authorize` will issue anything, unless the client is universal, and only a resource server
+or an org admin can create that link. Two kinds of sign-in ask the user first, on a page with
+Allow and Deny:
+- an MCP agent signing in by its document's URL, every time: the operator vouches for the URL,
+  and the user says whether this sign-in is theirs;
+- a public client signing in at a loopback port it didn't register, port 80 included when its
+  redirect URI names no port, since any program on the computer could be listening there
+  (RFC 8252 §8.6).
+
+An agent registered with `any_user=true` is a universal client, so it needs no `client_user`
+link.
 
 **Scope is whatever the client asked for.**
 `/authorize` and the `client_credentials` grant check only a scope's syntax, and there is no

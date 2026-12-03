@@ -288,6 +288,53 @@ create table client_resource_server (
 create index idx_client_resource_server_resource_server_pin
   on client_resource_server(resource_server_pin);
 
+-- A client known by its Client ID Metadata Document's URL: one ordinary client row per
+-- (URL, resource server), registered by the operator. Its redirect URIs are the
+-- document's own, in client_document_redirect_uri, never in client_redirect_uri, so the
+-- ordinary sign-in path can't send a code to any of them or skip the document's consent.
+create table client_document (
+  pin integer primary key autoincrement
+, created_at text not null default (datetime('now'))
+, updated_at text not null default (datetime('now'))
+
+, client_pin integer not null
+, url text not null
+
+, constraint uix_client_document_client unique(client_pin)
+, constraint ck_client_document_url check(substr(url, 1, 8) = 'https://' and length(url) <= 255)
+, constraint fk_client_document_client foreign key(client_pin) references client(pin)
+);
+
+-- One URL has a row for each resource server registered to accept it
+create index idx_client_document_url on client_document(url);
+
+-- The redirect URIs a client's document lists: https, http that reaches only this
+-- computer, or a private-use scheme in RFC 8252's reverse-domain form (one with a dot, as
+-- com.example.app:). The code checks each exactly; the scheme check here is the backstop,
+-- and it promises the same, alike on both databases: prefixes compared case-sensitively, a
+-- loopback host followed by ':', '/', '?' or the end, no '@' in an http one (so no userinfo
+-- can follow a port), and a dot before the first ':'.
+create table client_document_redirect_uri (
+  pin integer primary key autoincrement
+, created_at text not null default (datetime('now'))
+, updated_at text not null default (datetime('now'))
+
+, client_document_pin integer not null
+, redirect_uri text not null
+
+, constraint uix_client_document_redirect_uri unique(client_document_pin, redirect_uri)
+, constraint ck_client_document_redirect_uri_len check(length(redirect_uri) <= 500)
+, constraint ck_client_document_redirect_uri_scheme check(
+    substr(redirect_uri, 1, 8) = 'https://'
+    or (instr(redirect_uri, '@') = 0 and (
+          (substr(redirect_uri, 1, 16) in ('http://127.0.0.1', 'http://localhost')
+           and substr(redirect_uri, 17, 1) in ('', ':', '/', '?'))
+       or (substr(redirect_uri, 1, 12) = 'http://[::1]'
+           and substr(redirect_uri, 13, 1) in ('', ':', '/', '?'))))
+    or instr(substr(redirect_uri, 1, instr(redirect_uri, ':')), '.') > 0)
+, constraint fk_client_document_redirect_uri_document foreign key(client_document_pin) references client_document(pin)
+);
+
 create table user_account (
   pin integer primary key autoincrement
 , created_at text not null default (datetime('now'))

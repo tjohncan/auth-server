@@ -7,28 +7,47 @@
 #include "util/log.h"
 #include "util/data.h"
 #include "util/str.h"
+#include "util/validation.h"
 #include <openssl/crypto.h>
 #include <string.h>
 #include <stdio.h>
 
-int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
-                        oauth_client_info_t *out_client) {
+#define CLIENT_LOOKUP_COLUMNS \
+    "SELECT C.id, C.pin, C.organization_pin, C.code_name, C.client_type, C.grant_type, " \
+    "C.require_mfa, C.access_token_ttl_seconds, C.issue_refresh_tokens, " \
+    "C.refresh_token_ttl_seconds, C.maximum_session_seconds, C.secret_rotation_seconds, " \
+    "C.is_universal"
+#define CLIENT_LOOKUP_WHERE \
+    "WHERE C.id = " P"1 " \
+    "AND C.is_active = " BOOL_TRUE " " \
+    "AND O.is_active = " BOOL_TRUE " " \
+    "LIMIT 1"
+
+/* oauth_client_lookup, and with out_url its document's URL from the same row ("" for a
+   client with no document), so a URL client's lookup is one query, as a hex client's is.
+   out_listed then says whether the document still lists a redirect URI; a client with no
+   document skips that probe. The hex path's query is unchanged. */
+static int client_lookup(db_handle_t *db, const unsigned char *client_id,
+                         oauth_client_info_t *out_client, char *out_url, size_t url_size,
+                         int *out_listed) {
     if (!db || !client_id || !out_client) {
         log_error("Invalid arguments to oauth_client_lookup");
         return -2;
     }
 
-    const char *sql =
-        "SELECT C.id, C.pin, C.organization_pin, C.code_name, C.client_type, C.grant_type, "
-        "C.require_mfa, C.access_token_ttl_seconds, C.issue_refresh_tokens, "
-        "C.refresh_token_ttl_seconds, C.maximum_session_seconds, C.secret_rotation_seconds, "
-        "C.is_universal "
-        "FROM " TBL_CLIENT " C "
-        "JOIN " TBL_ORGANIZATION " O ON O.pin = C.organization_pin "
-        "WHERE C.id = " P"1 "
-        "AND C.is_active = " BOOL_TRUE " "
-        "AND O.is_active = " BOOL_TRUE " "
-        "LIMIT 1";
+    const char *sql = out_url
+        ? CLIENT_LOOKUP_COLUMNS ", D.url, "
+          "CASE WHEN D.pin IS NULL THEN 0 "
+          "WHEN EXISTS (SELECT 1 FROM " TBL_CLIENT_DOCUMENT_REDIRECT_URI " R "
+          "WHERE R.client_document_pin = D.pin) THEN 1 ELSE 0 END "
+          "FROM " TBL_CLIENT " C "
+          "JOIN " TBL_ORGANIZATION " O ON O.pin = C.organization_pin "
+          "LEFT JOIN " TBL_CLIENT_DOCUMENT " D ON D.client_pin = C.pin "
+          CLIENT_LOOKUP_WHERE
+        : CLIENT_LOOKUP_COLUMNS " "
+          "FROM " TBL_CLIENT " C "
+          "JOIN " TBL_ORGANIZATION " O ON O.pin = C.organization_pin "
+          CLIENT_LOOKUP_WHERE;
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -96,6 +115,12 @@ int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
 
         out_client->is_universal = db_column_int(stmt, 12);
 
+        if (out_url) {
+            const char *url = (const char *)db_column_text(stmt, 13);
+            str_copy(out_url, url_size, url ? url : "");
+            if (out_listed) *out_listed = db_column_int(stmt, 14);
+        }
+
         db_finalize(stmt);
         return 0;
     } else if (rc == DB_DONE) {
@@ -107,6 +132,52 @@ int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
         db_finalize(stmt);
         return -2;  /* Database failure — nothing is wrong with the caller's request */
     }
+}
+
+int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
+                        oauth_client_info_t *out_client) {
+    return client_lookup(db, client_id, out_client, NULL, 0, NULL);
+}
+
+int oauth_client_lookup_with_url(db_handle_t *db, const unsigned char *client_id,
+                                 oauth_client_info_t *out_client, char *out_url, size_t url_size,
+                                 int *out_listed) {
+    if (!out_url || url_size == 0) return -2;
+    if (out_listed) *out_listed = 0;
+    return client_lookup(db, client_id, out_client, out_url, url_size, out_listed);
+}
+
+/* Whether a loopback redirect URI matches one of the client's on any port
+   (redirect_uri_loopback_match): 1 yes, 0 no, -1 if the query failed */
+static int loopback_redirect_registered(db_handle_t *db, long long client_pin,
+                                        const char *redirect_uri) {
+    const char *sql =
+        "SELECT redirect_uri FROM " TBL_CLIENT_REDIRECT_URI " "
+        "WHERE client_pin = " P"1";
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the loopback redirect URI lookup");
+        return -1;
+    }
+
+    db_bind_int64(stmt, 1, client_pin);
+
+    int rc;
+    while ((rc = db_step(stmt)) == DB_ROW) {
+        const char *registered = (const char *)db_column_text(stmt, 0);
+        if (registered && redirect_uri_loopback_match(redirect_uri, registered)) {
+            db_finalize(stmt);
+            return 1;
+        }
+    }
+    db_finalize(stmt);
+
+    if (rc != DB_DONE) {
+        log_error("Error reading a client's redirect URIs");
+        return -1;
+    }
+    return 0;
 }
 
 int oauth_redirect_uri_validate(db_handle_t *db, long long client_pin,
@@ -141,6 +212,55 @@ int oauth_redirect_uri_validate(db_handle_t *db, long long client_pin,
         log_error("Error validating redirect URI");
         return -1;
     }
+}
+
+int oauth_redirect_uri_allowed(db_handle_t *db, long long client_pin,
+                               const char *redirect_uri) {
+    /* An http URI to this computer registered without a port vouches for no port, port 80
+       included: its exact match answers 2 as another port's does. That's any spelling a
+       browser reads as this computer (LOCALHOST, app.localhost, 127.1), not only the three
+       the any-port match takes. One registered with a port vouches for that port. */
+    int registered = oauth_redirect_uri_validate(db, client_pin, redirect_uri);
+    if (registered == 1) return redirect_uri_portless_on_this_computer(redirect_uri) ? 2 : 1;
+    if (registered != 0) return registered;
+
+    /* RFC 8252 Section 7.3: a native client listens on a port the system picks when
+       it runs, so a loopback redirect URI matches one registered with any port, or
+       none. Only a request the exact match refused gets this far, so the second query
+       costs nothing that succeeds without it. It answers 2, not 1: any program on the
+       computer could be listening there, and the caller asks the user (Section 8.6). */
+    if (!redirect_uri_is_loopback(redirect_uri)) {
+        return 0;
+    }
+    int loopback = loopback_redirect_registered(db, client_pin, redirect_uri);
+    return loopback == 1 ? 2 : loopback;
+}
+
+int oauth_client_display_name(db_handle_t *db, long long client_pin,
+                              char *out, size_t out_size) {
+    if (!db || !out || out_size == 0) {
+        log_error("Invalid arguments to oauth_client_display_name");
+        return -1;
+    }
+    out[0] = '\0';
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, "SELECT display_name FROM " TBL_CLIENT " WHERE pin = " P"1") != 0) {
+        log_error("Failed to prepare oauth_client_display_name statement");
+        return -1;
+    }
+    db_bind_int64(stmt, 1, client_pin);
+    int rc = db_step(stmt);
+    if (rc == DB_ROW) {
+        const char *name = (const char *)db_column_text(stmt, 0);
+        snprintf(out, out_size, "%s", name ? name : "");
+        db_finalize(stmt);
+        return 0;
+    }
+    db_finalize(stmt);
+    if (rc == DB_DONE) return 1;
+    log_error("Error reading a client's display name");
+    return -1;
 }
 
 int oauth_client_user_check(db_handle_t *db, long long client_pin,
@@ -1790,6 +1910,150 @@ int oauth_revoke_token(db_handle_t *db,
 
     /* Per RFC 7009: return success even if token not found (prevents enumeration) */
     log_debug("Token not found or already revoked");
+    return 0;
+}
+
+/* Revoke every grant of a client's, one user's (user_account_pin > 0) or every user's
+   (-1), inside the caller's transaction: revoke_grant on each distinct origin. Returns
+   how many grants, or -1 (the caller rolls back). */
+static int revoke_client_grants_in(db_handle_t *db, long long user_account_pin,
+                                   long long client_pin) {
+    /* Each grant once: generation 1 has no origin, so it is its own */
+    const char *one_user_sql =
+        "SELECT DISTINCT coalesce(origin_refresh_token_id, id) FROM " TBL_REFRESH_TOKEN " "
+        "WHERE user_account_pin = " P"1 AND client_pin = " P"2 AND is_revoked = " BOOL_FALSE;
+    const char *every_user_sql =
+        "SELECT DISTINCT coalesce(origin_refresh_token_id, id) FROM " TBL_REFRESH_TOKEN " "
+        "WHERE client_pin = " P"1 AND is_revoked = " BOOL_FALSE;
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, user_account_pin > 0 ? one_user_sql : every_user_sql) != 0) {
+        log_error("Failed to prepare the lookup of a client's grants");
+        return -1;
+    }
+    if (user_account_pin > 0) {
+        db_bind_int64(stmt, 1, user_account_pin);
+        db_bind_int64(stmt, 2, client_pin);
+    } else {
+        db_bind_int64(stmt, 1, client_pin);
+    }
+
+    unsigned char (*origins)[16] = NULL;
+    int count = 0, capacity = 0, rc;
+    while ((rc = db_step(stmt)) == DB_ROW) {
+        if (db_column_bytes(stmt, 0) != 16) {
+            rc = -1;
+            break;
+        }
+        if (count == capacity) {
+            int grown = capacity ? capacity * 2 : 8;
+            void *more = realloc(origins, (size_t)grown * sizeof(*origins));
+            if (!more) {
+                rc = -1;
+                break;
+            }
+            origins = more;
+            capacity = grown;
+        }
+        memcpy(origins[count++], db_column_blob(stmt, 0), 16);
+    }
+    db_finalize(stmt);
+    if (rc != DB_DONE) {
+        free(origins);
+        log_error("Error reading a client's grants");
+        return -1;
+    }
+
+    int refresh_revoked = 0, access_revoked = 0;
+    for (int i = 0; i < count; i++) {
+        int r = 0, a = 0;
+        if (revoke_grant(db, origins[i], NULL, &r, &a) != 0) {
+            free(origins);
+            return -1;  /* logged */
+        }
+        refresh_revoked += r;
+        access_revoked += a;
+    }
+    free(origins);
+    log_info("Revoked %d grant(s) of a client's%s: %d refresh, %d access token(s)", count,
+             user_account_pin > 0 ? ", one user's" : ", every user's", refresh_revoked, access_revoked);
+    return count;
+}
+
+int oauth_revoke_user_client_grants(db_handle_t *db, long long user_account_pin,
+                                    long long client_pin) {
+    if (db_execute_trusted(db, BEGIN_WRITE) != 0) {
+        log_error("Failed to begin revoking a user's grants for a client");
+        return -1;
+    }
+    int count = revoke_client_grants_in(db, user_account_pin, client_pin);
+    if (count < 0) {
+        db_execute_trusted(db, "ROLLBACK");
+        return -1;  /* logged */
+    }
+    if (db_execute_trusted(db, "COMMIT") != 0) {
+        db_execute_trusted(db, "ROLLBACK");
+        log_error("Failed to commit revoking a user's grants for a client");
+        return -1;
+    }
+    return count;
+}
+
+/* Run an UPDATE ... RETURNING bound to one client's pin. Returns how many rows it changed,
+   or -1 (logged) */
+static int update_client_rows(db_handle_t *db, const char *sql, long long client_pin,
+                              const char *what) {
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the statement to %s", what);
+        return -1;
+    }
+    db_bind_int64(stmt, 1, client_pin);
+    int count = 0, rc;
+    while ((rc = db_step(stmt)) == DB_ROW) count++;
+    db_finalize(stmt);
+    if (rc != DB_DONE) {
+        log_error("Failed to %s", what);
+        return -1;
+    }
+    return count;
+}
+
+int oauth_revoke_client_credentials_in(db_handle_t *db, long long client_pin,
+                                       int *out_grants, int *out_codes) {
+    *out_grants = 0;
+    *out_codes = 0;
+
+    /* The codes first. An exchange under way holds its code's row until it commits, so on
+       PostgreSQL this waits for it, and the statements below see the tokens it made; one
+       that comes later finds its code spent and is refused as a replay. Only the last
+       minute's codes are unexpired, which the expiry index finds. */
+    const char *codes_sql =
+        "UPDATE " TBL_AUTHORIZATION_CODE " "
+        "SET is_exchanged = " BOOL_TRUE ", exchanged_at = " NOW ", updated_at = " NOW " "
+        "WHERE client_pin = " P"1 AND is_exchanged = " BOOL_FALSE " "
+        "AND expected_expiry > " NOW " "
+        "RETURNING id";
+    int codes = update_client_rows(db, codes_sql, client_pin, "spend a client's codes");
+    if (codes < 0) return -1;
+
+    int grants = revoke_client_grants_in(db, -1, client_pin);
+    if (grants < 0) return -1;
+
+    /* A live access token no refresh token reached came from a sign-in that issued none:
+       a grant of its own */
+    const char *access_sql =
+        "UPDATE " TBL_ACCESS_TOKEN " "
+        "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
+        "WHERE client_pin = " P"1 AND is_revoked = " BOOL_FALSE " "
+        "AND expected_expiry > " NOW " "
+        "RETURNING id";
+    int alone = update_client_rows(db, access_sql, client_pin, "revoke a client's access tokens");
+    if (alone < 0) return -1;
+
+    *out_grants = grants + alone;
+    *out_codes = codes;
+    log_info("Revoked a client's credentials: %d grant(s), %d of them access tokens alone, "
+             "and %d unexchanged code(s)", grants + alone, alone, codes);
     return 0;
 }
 

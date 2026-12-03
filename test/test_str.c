@@ -660,6 +660,138 @@ void test_log_one_line(void) {
            "a tab as it is\n");
 }
 
+/*
+ * A client's document is read whole or not at all: exactly one well-formed object,
+ * whose own keys are unique and plainly spelled, so no reader of it finds another
+ * value under a name than the one registration read. Its arrays of strings come out
+ * unescaped, and anything else where one belongs is refused, never taken as absent.
+ */
+void test_json_documents(void) {
+    printf("\n=== Test: JSON documents ===\n");
+
+    assert(json_object_valid(" {\"a\":[1,-0.5e+3,true,null,\"\\u00e9\",{\"b\":[]}]} "));
+    assert(json_object_valid("{\"a\":{\"k\":1},\"b\":{\"k\":2}}"));   /* nested keys may repeat */
+    static const char *const refused[] = {
+        "", "[]", "{\"a\":1", "{\"a\":1}}", "{\"a\":1} x", "{\"a\":1,}", "{\"a\":01}",
+        "{\"a\":\"\x01\"}", "{\"a\":\"\\x\"}", "{a:1}",
+        "{\"client_id\":\"x\",\"client_id\":\"y\"}",          /* twice: which one counts? */
+        "{\"client\\u005fid\":\"y\"}",                         /* the same name, spelled otherwise */
+    };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        assert(!json_object_valid(refused[i]));
+    }
+    /* 32 levels deep, the object itself one of them, and no deeper */
+    for (int arrays = 31; arrays <= 32; arrays++) {
+        char deep[128] = "{\"a\":";
+        for (int i = 0; i < arrays; i++) strcat(deep, "[");
+        for (int i = 0; i < arrays; i++) strcat(deep, "]");
+        strcat(deep, "}");
+        assert(json_object_valid(deep) == (arrays == 31));
+    }
+
+    char **v;
+    int n;
+    assert(json_get_string_array("{\"u\":[\"a\", \"b\\/c\"]}", "u", 4, &v, &n) == 0 && n == 2 &&
+           strcmp(v[0], "a") == 0 && strcmp(v[1], "b/c") == 0);
+    json_free_string_array(v, n);
+    assert(json_get_string_array("{\"u\":[]}", "u", 4, &v, &n) == 0 && n == 0);
+    json_free_string_array(v, n);
+    assert(json_get_string_array("{\"u\":null}", "u", 4, &v, &n) == 1 && !v);
+    assert(json_get_string_array("{\"o\":{\"u\":[\"x\"]}}", "u", 4, &v, &n) == 1);  /* not its own */
+    assert(json_get_string_array("{\"u\":\"a\"}", "u", 4, &v, &n) == -1 && !v);
+    assert(json_get_string_array("{\"u\":[\"a\",1]}", "u", 4, &v, &n) == -1);
+    assert(json_get_string_array("{\"u\":[\"a\",\"b\",\"c\"]}", "u", 2, &v, &n) == -1);
+    printf("✓ one well-formed object with unique plain keys, 32 deep at most; its string arrays\n");
+}
+
+/*
+ * A loopback redirect URI matches one registered with any port, or none, and
+ * nothing else may differ. Nothing that only resembles a loopback address gets the
+ * port leniency: a host with more after it, userinfo, another spelling of 127.0.0.1,
+ * an encoded dot, a capital letter.
+ */
+void test_loopback_redirects(void) {
+    printf("\n=== Test: Loopback redirect URIs ===\n");
+
+    assert(redirect_uri_loopback_match("http://127.0.0.1:54321/callback", "http://127.0.0.1/callback"));
+    assert(redirect_uri_loopback_match("http://127.0.0.1/callback", "http://127.0.0.1:33418/callback"));
+    assert(redirect_uri_loopback_match("http://127.0.0.1:40000/", "http://127.0.0.1:33418/"));
+    assert(redirect_uri_loopback_match("http://[::1]:8080/cb?x=1", "http://[::1]/cb?x=1"));
+    assert(redirect_uri_loopback_match("http://localhost:5000/callback", "http://localhost/callback"));
+    assert(redirect_uri_loopback_match("http://localhost:5000", "http://localhost"));
+
+    /* The host, path and query stay exact, and https isn't loopback */
+    assert(!redirect_uri_loopback_match("http://localhost:5000/callback", "http://127.0.0.1/callback"));
+    assert(!redirect_uri_loopback_match("http://127.0.0.1:5000/callback/", "http://127.0.0.1/callback"));
+    assert(!redirect_uri_loopback_match("http://127.0.0.1:5000/Callback", "http://127.0.0.1/callback"));
+    assert(!redirect_uri_loopback_match("http://127.0.0.1:5000/cb?x=2", "http://127.0.0.1/cb?x=1"));
+    assert(!redirect_uri_loopback_match("https://127.0.0.1:5000/cb", "https://127.0.0.1/cb"));
+    assert(!redirect_uri_loopback_match("http://127.0.0.1:5000/cb", "https://app.example/cb"));
+
+    static const char *const lookalikes[] = {
+        "http://127.0.0.1.evil.example/callback",
+        "http://127.0.0.1@evil.example/callback",
+        "http://127.0.0.1:5000@evil.example/callback",
+        "http://127.0.0.1\\@evil.example/callback",
+        "http://user@127.0.0.1/callback",
+        "http://localhost.evil.example/callback",
+        "http://localhost./callback",
+        "http://::1:5000/callback",
+        "http://0x7f.1/callback",
+        "http://127.1/callback",
+        "http://2130706433/callback",
+        "http://127%2E0%2E0%2E1/callback",
+        "http://LOCALHOST:5000/callback",
+        "HTTP://127.0.0.1:5000/callback",
+        "http://127.0.0.1:/callback",
+        "http://127.0.0.1:123456/callback",
+        "http://127.0.0.1#/callback",
+    };
+    for (size_t i = 0; i < sizeof(lookalikes) / sizeof(lookalikes[0]); i++) {
+        assert(!redirect_uri_is_loopback(lookalikes[i]));
+        assert(!redirect_uri_loopback_match(lookalikes[i], "http://127.0.0.1/callback"));
+    }
+    printf("✓ any port on a loopback redirect URI, nothing else, and no lookalike counts\n");
+
+    /* Whether a sign-in is asked is another question: an http URI with no port goes to port
+       80, and on this computer, in any spelling a browser reads so, anything could be
+       listening there. An explicit port names its port, :80 included, and other hosts don't
+       count */
+    static const char *const portless_here[] = {
+        "http://localhost/callback", "http://127.0.0.1", "http://[::1]?x=1",
+        "http://LOCALHOST/callback", "http://localhost./callback", "http://app.localhost/cb",
+        "http://127.1/callback", "http://0x7f000001/callback", "http://2130706433/cb",
+        "http://0177.0.0.1/cb", "http://0.0.0.0/cb", "http://[0:0:0:0:0:0:0:1]/cb",
+        "http://[::ffff:127.0.0.1]/cb", "http://[::]/cb", "HTTP://localhost/cb",
+        "http://user@127.0.0.1/cb", "http://127%2E0%2E0%2E1/cb", "http://localhost:/cb",
+        "http://localhost%2E/cb",
+        /* A browser skips every slash after "http:" */
+        "http:///localhost/callback", "http:////127.1/callback",
+    };
+    for (size_t i = 0; i < sizeof(portless_here) / sizeof(portless_here[0]); i++) {
+        assert(redirect_uri_portless_on_this_computer(portless_here[i]));
+    }
+    /* A backslash ends the authority, as a browser reads an http URL, and one after the
+       slashes is skipped with them */
+    assert(redirect_uri_portless_on_this_computer(lookalikes[3]));
+    static const char skipped_backslash[] = { 'h', 't', 't', 'p', ':', '/', '/', 92, 'l', 'o',
+        'c', 'a', 'l', 'h', 'o', 's', 't', '/', 'c', 'b', 0 };
+    assert(redirect_uri_portless_on_this_computer(skipped_backslash));
+    static const char *const not_portless_here[] = {
+        "http://localhost:80/callback", "http://127.0.0.1:5000/callback", "http://[::1]:8080/cb",
+        "https://localhost/callback", "http://app.example/callback", "http://128.0.0.1/cb",
+        "http://127.0.0.1.evil.example/cb", "http://127.0.0.1@evil.example/cb",
+        "http://localhost.evil.example/cb", "http://[::2]/cb", "http://%00localhost/cb",
+        "http:///cb", "localhost/cb", "http://127.0.0.0.1/cb", "http://256.0.0.1/cb",
+    };
+    for (size_t i = 0; i < sizeof(not_portless_here) / sizeof(not_portless_here[0]); i++) {
+        assert(!redirect_uri_portless_on_this_computer(not_portless_here[i]));
+    }
+    /* A host with non-ASCII in it may be IDNA for localhost: asked */
+    assert(redirect_uri_portless_on_this_computer("http://\xef\xbd\x8clocalhost/cb"));
+    printf("✓ port 80 on this computer, however a browser spells it, is told apart from a named port\n");
+}
+
 int main(void) {
     log_init(LOG_INFO);
     log_info("TESTING - String Utilities");
@@ -677,6 +809,8 @@ int main(void) {
     test_json_unescape();
     test_json_utf8_valid();
     test_validation_patterns();
+    test_json_documents();
+    test_loopback_redirects();
     test_log_one_line();
 
     printf("\n=== All tests complete ===\n");
