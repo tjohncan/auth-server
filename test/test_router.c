@@ -423,7 +423,8 @@ void test_head_requests(Router *router) {
  * anti-framing pair. They are set in http_response_new so no handler can
  * forget them; this pins that for a routed response and for the router's 404,
  * which never touches a handler. Without them, a deployment with no nginx in
- * front (the documented load-balancer topology) serves framable pages.
+ * front (the documented load-balancer topology) serves framable pages, and the
+ * shipped nginx doesn't add them either.
  */
 void test_default_security_headers(Router *router) {
     printf("\n=== Test: Default security headers on every response ===\n");
@@ -443,9 +444,9 @@ void test_default_security_headers(Router *router) {
 
         assert(nosniff && strcmp(nosniff, "nosniff") == 0);
         assert(xfo && strcmp(xfo, "SAMEORIGIN") == 0);
-        assert(csp && strcmp(csp, "frame-ancestors 'self'") == 0);
+        assert(csp && strcmp(csp, HTTP_RESPONSE_CSP) == 0 && strstr(csp, "frame-ancestors 'self'"));
 
-        printf("✓ %d response: nosniff, X-Frame-Options, frame-ancestors present\n",
+        printf("✓ %d response: nosniff, X-Frame-Options, the CSP with frame-ancestors present\n",
                resp->status_code);
         http_response_free(resp);
     }

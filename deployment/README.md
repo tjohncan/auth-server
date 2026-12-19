@@ -175,11 +175,10 @@ Instances that share one database should run the same `auth.conf`. `client_id_do
 particular is read at start: turn it on in every instance, and restart them all, before
 registering the first MCP agent (`auth.conf.example` says why).
 
-The server itself sends only three security headers: `X-Content-Type-Options: nosniff`,
-`X-Frame-Options: SAMEORIGIN` and `Content-Security-Policy: frame-ancestors 'self'`.
-Everything else the shipped nginx config adds (HSTS, Referrer-Policy,
-Permissions-Policy, and the full CSP as a header rather than the pages' `<meta>` tag)
-has to come from whatever sits in front of the server. With an ALB, that means
+The server itself sends `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`
+and its full `Content-Security-Policy` on every response. What the shipped nginx config
+adds besides (HSTS, Referrer-Policy, Permissions-Policy and `X-XSS-Protection: 0`) has to
+come from whatever sits in front of the server. With an ALB, that means
 configuring the load balancer's header settings or the WAF to add them.
 
 Set `client_ip_header = x-forwarded-for` in auth.conf. The client address the server

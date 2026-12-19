@@ -227,7 +227,16 @@ typedef struct {
 } HttpResponse;
 
 /*
- * http_response_new - Create a new response
+ * The Content-Security-Policy every response carries: the pages' own <meta> policy,
+ * plus frame-ancestors, which browsers ignore in a <meta> tag
+ */
+#define HTTP_RESPONSE_CSP "default-src 'none'; script-src 'self'; style-src 'self'; " \
+    "img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; " \
+    "frame-ancestors 'self'; manifest-src 'self'; base-uri 'self';"
+
+/*
+ * http_response_new - Create a new response, with the server's security headers:
+ * X-Content-Type-Options, X-Frame-Options and HTTP_RESPONSE_CSP
  *
  * Caller must free with http_response_free().
  *

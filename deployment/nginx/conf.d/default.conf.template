@@ -42,12 +42,11 @@ server {
     # there's nothing to staple, and nginx would only warn about it.
 
     # Security headers (repeated from nginx.conf http block — server-level
-    # add_header directives override http-level ones, so we must be explicit)
+    # add_header directives override http-level ones, so we must be explicit).
+    # X-Content-Type-Options, X-Frame-Options and the Content-Security-Policy come
+    # from the auth server itself, on every response it makes.
     add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
-    add_header X-Frame-Options "SAMEORIGIN" always;
-    add_header X-Content-Type-Options "nosniff" always;
     add_header X-XSS-Protection "0" always;
-    add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'self'; manifest-src 'self'; base-uri 'self';" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
     add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
 
