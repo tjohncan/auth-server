@@ -5,6 +5,7 @@
 #include "server/http.h"
 #include "util/log.h"
 #include "util/str.h"
+#include "util/thread.h"
 #include "db/db_pool.h"
 
 #include <stdio.h>
@@ -1341,8 +1342,9 @@ int event_loop_pool_start(EventLoopPool *pool) {
 
     /* Start worker threads */
     for (int i = 0; i < pool->num_workers; i++) {
-        if (pthread_create(&pool->worker_threads[i], NULL, worker_thread_func, pool->event_loops[i]) != 0) {
-            log_error("Failed to create worker thread %d: %s", i, strerror(errno));
+        int rc = thread_create(&pool->worker_threads[i], worker_thread_func, pool->event_loops[i]);
+        if (rc != 0) {
+            log_error("Failed to create worker thread %d: %s", i, strerror(rc));
 
             /* Stop already-started threads */
             pool->running = false;

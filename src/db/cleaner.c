@@ -8,6 +8,7 @@
 #include "util/log.h"
 #include "util/config.h"
 #include "util/str.h"
+#include "util/thread.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -691,8 +692,9 @@ int cleaner_start(cleaner_config_t *config, pthread_t *thread_out) {
     }
 
     /* Start thread */
-    if (pthread_create(thread_out, NULL, cleaner_thread_main, config_copy) != 0) {
-        log_error("Cleaner: failed to create thread");
+    int rc = thread_create(thread_out, cleaner_thread_main, config_copy);
+    if (rc != 0) {
+        log_error("Cleaner: failed to create thread: %s", strerror(rc));
         free((char *)config_copy->connection_string);
         free(config_copy);
         return -1;
