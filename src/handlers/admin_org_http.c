@@ -623,6 +623,8 @@ HttpResponse *admin_create_resource_server_handler(const HttpRequest *req) {
         resp = response_json_error(409, "Another active resource server in this organization has this code name");
     } else if (result == 3) {
         resp = response_json_error(404, "Organization not found or access denied");
+    } else if (result == 4) {
+        resp = response_json_error(409, "The address is the URL of an MCP agent registered on this server");
     } else if (result != 0) {
         resp = response_json_error(500, "Resource server creation failed");
     } else {
@@ -740,6 +742,11 @@ HttpResponse *admin_update_resource_server_handler(const HttpRequest *req) {
         resp = response_json_error(409, "Another active resource server in this organization has this address");
     } else if (result == 2) {
         resp = response_json_error(409, "Another active resource server in this organization has this code name");
+    } else if (result == 4) {
+        resp = response_json_error(409, "The address is the URL of an MCP agent registered on this server");
+    } else if (result == 5) {
+        resp = response_json_error(409, "An MCP agent registered for this resource server is registered "
+                                        "for another one at that address");
     } else if (result != 0) {
         resp = response_json_error(404, "Resource server not found or update failed");
     } else {
@@ -1161,6 +1168,8 @@ HttpResponse *admin_update_client_handler(const HttpRequest *req) {
 
     if (result == 1) {
         resp = response_json_error(409, "Another active client in this organization has this code name");
+    } else if (result == 3) {
+        resp = response_json_error(409, "This client is registered from its document: the operator changes it by registering the document again");
     } else if (result != 0) {
         resp = response_json_error(404, "Client not found or update failed");
     } else {
@@ -1297,6 +1306,9 @@ HttpResponse *admin_create_client_redirect_uri_handler(const HttpRequest *req) {
 
     if (result == 1) {
         return response_json_error(404, "Client not found");
+    }
+    if (result == 3) {
+        return response_json_error(409, "This client is registered from its document: the operator changes it by registering the document again");
     }
     if (result == 2) {
         /* A repeat succeeds, as a repeated client-resource-server link does, and
@@ -1549,6 +1561,9 @@ HttpResponse *admin_create_client_resource_server_link_handler(const HttpRequest
     if (result == 1) {
         return response_json_error(404, "Client or resource server not found in the same organization");
     }
+    if (result == 3) {
+        return response_json_error(409, "This client is registered from its document: the operator changes it by registering the document again");
+    }
     if (result != 0) {
         return response_json_error(500, "Failed to create link");
     }
@@ -1595,6 +1610,9 @@ HttpResponse *admin_delete_client_resource_server_link_handler(const HttpRequest
 
     if (result == 1) {
         return response_json_error(404, "Link not found");
+    }
+    if (result == 3) {
+        return response_json_error(409, "This client is registered from its document: the operator changes it by registering the document again");
     }
     if (result != 0) {
         return response_json_error(500, "Failed to delete link");
@@ -1916,7 +1934,7 @@ HttpResponse *admin_create_client_key_handler(const HttpRequest *req) {
     char *client_id_str = read_text_field(req->body, "client_id", &bad);
     char *note = read_text_field(req->body, "note", &bad);
     char *user_secret = read_text_field(req->body, "secret", &bad);
-    char generated_secret[64] = {0};
+    char generated_secret[128] = {0};
     if (bad) {
         resp = bad;
         goto cleanup;
@@ -1935,6 +1953,15 @@ HttpResponse *admin_create_client_key_handler(const HttpRequest *req) {
         goto cleanup;
     }
 
+    /* The key ID first: a generated secret begins with it */
+    unsigned char client_id[16], key_id[16];
+    if (crypto_random_bytes(key_id, sizeof(key_id)) != 0) {
+        resp = response_json_error(500, "Failed to generate the key ID");
+        goto cleanup;
+    }
+    char key_id_hex[33];
+    bytes_to_hex(key_id, 16, key_id_hex, sizeof(key_id_hex));
+
     /* Determine mode: generate or use provided secret */
     const char *secret_to_use;
     int is_generated = 0;
@@ -1947,23 +1974,29 @@ HttpResponse *admin_create_client_key_handler(const HttpRequest *req) {
         }
         secret_to_use = user_secret;
     } else {
-        /* Generate mode */
-        if (crypto_random_token(generated_secret, sizeof(generated_secret), 32) < 0) {
+        /* Generate mode: "<key id>.<random>", so the secret alone names its key, as
+           client_secret_basic and client_secret_post need (they send no key ID). The
+           whole string is the secret, so it works with client_key_id too. */
+        char random_part[64];
+        if (crypto_random_token(random_part, sizeof(random_part), 32) < 0 ||
+            snprintf(generated_secret, sizeof(generated_secret), "%s.%s", key_id_hex,
+                     random_part) >= (int)sizeof(generated_secret)) {
+            OPENSSL_cleanse(random_part, sizeof(random_part));
             resp = response_json_error(500, "Failed to generate secret");
             goto cleanup;
         }
+        OPENSSL_cleanse(random_part, sizeof(random_part));
         secret_to_use = generated_secret;
         is_generated = 1;
     }
 
-    unsigned char client_id[16], key_id[16];
     if (hex_to_bytes(client_id_str, client_id, 16) != 0) {
         resp = response_json_error(400, "Invalid client_id format");
         goto cleanup;
     }
 
     int result = admin_create_client_key(db, ctx.user_account_pin, ctx.organization_key_pin,
-                                          client_id, secret_to_use, note, key_id);
+                                          client_id, key_id, secret_to_use, note);
 
     if (result == -2) {
         char msg[128];
@@ -1971,14 +2004,13 @@ HttpResponse *admin_create_client_key_handler(const HttpRequest *req) {
                  "Secret must be between %d and %d characters",
                  crypto_password_min_length(), PASSWORD_MAX_LENGTH);
         resp = response_json_error(400, msg);
+    } else if (result == 3) {
+        resp = response_json_error(409, "This client is registered from its document: the operator changes it by registering the document again");
     } else if (result == 1) {
         resp = response_json_error(409, "Key creation failed: client not found, or not a confidential client");
     } else if (result != 0) {
         resp = response_json_error(500, "Key creation failed");
     } else {
-        char key_id_hex[33];
-        bytes_to_hex(key_id, 16, key_id_hex, sizeof(key_id_hex));
-
         JsonBuf *jb = jsonbuf_new(2048);
         jsonbuf_appendf(jb, "{\"id\":\"%s\",\"key_id\":\"%s\"", key_id_hex, key_id_hex);
         if (is_generated) {

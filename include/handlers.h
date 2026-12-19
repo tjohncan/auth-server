@@ -250,6 +250,14 @@ HttpResponse *admin_create_user_handler(const HttpRequest *req);
 /* POST /api/admin/org-admins - Grant org admin privileges */
 HttpResponse *admin_make_org_admin_handler(const HttpRequest *req);
 
+/* POST /api/admin/client-documents - Register an MCP agent's client document for a resource
+   server (admin listener only) */
+HttpResponse *admin_register_client_document_handler(const HttpRequest *req);
+
+/* DELETE /api/admin/client-documents - Withdraw an agent's registration for a resource
+   server: no redirect URIs, every grant revoked (admin listener only) */
+HttpResponse *admin_withdraw_client_document_handler(const HttpRequest *req);
+
 /* GET /api/admin/list-all-organizations - List all organizations (localhost-only) */
 HttpResponse *admin_list_all_organizations_handler(const HttpRequest *req);
 
@@ -301,6 +309,12 @@ HttpResponse *add_email_handler(const HttpRequest *req);
 
 /* DELETE /api/user/emails - Remove email from current user */
 HttpResponse *delete_email_handler(const HttpRequest *req);
+
+/* GET /api/user/connected-apps - The MCP agents the user has connected */
+HttpResponse *connected_apps_handler(const HttpRequest *req);
+
+/* DELETE /api/user/connected-apps - Disconnect one: revoke the user's grants for it */
+HttpResponse *delete_connected_app_handler(const HttpRequest *req);
 
 /* POST /api/user/emails/set-primary - Set primary email */
 HttpResponse *set_primary_email_handler(const HttpRequest *req);
@@ -405,6 +419,15 @@ HttpResponse *token_handler(const HttpRequest *req);
 
 /* GET /.well-known/jwks.json - JWKS endpoint (public keys for token verification) */
 HttpResponse *jwks_handler(const HttpRequest *req);
+
+/* GET /.well-known/oauth-authorization-server - Authorization server metadata (RFC 8414) */
+HttpResponse *authorization_server_metadata_handler(const HttpRequest *req);
+
+/* The metadata document and the issuer's iss parameter, built from g_config once, at
+ * start, before any request: both follow from configuration alone, so a failure here
+ * refuses the start rather than answering every /authorize with 500.
+ * Returns 0, or -1 (logged) */
+int oauth_metadata_init(void);
 
 /* POST /revoke - OAuth2 token revocation endpoint (RFC 7009) */
 HttpResponse *revoke_handler(const HttpRequest *req);

@@ -1,4 +1,6 @@
 #include "handlers/admin.h"
+#include "handlers/client_document.h"
+#include "db/queries/client_document.h"
 #include "db/db_sql.h"
 #include "db/queries/org.h"
 #include "db/queries/client.h"
@@ -152,7 +154,7 @@ int admin_create_organization(db_handle_t *db,
         return -1;
     } else if (exists == 1) {
         log_info("Organization already exists: code_name='%s'", code_name);
-        return -1;
+        return 1;
     }
 
     /* Create organization */
@@ -331,6 +333,21 @@ int admin_update_resource_server(db_handle_t *db, long long user_account_pin,
         }
     }
 
+    /* Registration made sure an agent's URL was no server's address, and that a URL and a
+       resource name one row. A new address mustn't undo either, whether or not the server
+       is active: registration counts every server, and one can be reactivated. */
+    if (address && strcmp(address, existing.address) != 0 && client_documents_live()) {
+        int conflict = client_document_address_conflict(db, existing.pin, address);
+        if (conflict != 0) {
+            if (conflict > 0) {
+                log_info("Resource server update refused: %s",
+                         conflict == 1 ? "the address is a registered agent's URL"
+                                       : "an agent of this server is registered for another at the address");
+            }
+            return conflict == 1 ? 4 : conflict == 2 ? 5 : -1;
+        }
+    }
+
     if (resource_server_update(db, server_id, user_account_pin, organization_key_pin, display_name, address, note, is_active, allow_user_provisioning) != 0) {
         return -1;
     }
@@ -396,6 +413,15 @@ int admin_create_resource_server(db_handle_t *db, long long user_account_pin,
                      clash == 1 ? "address" : "code name");
         }
         return clash;
+    }
+    /* Registration refuses an agent's URL that is a server's address, so no server may
+       take one as its address afterwards (in a run where agents can exist) */
+    int conflict = client_documents_live() ? client_document_address_conflict(db, -1, address) : 0;
+    if (conflict != 0) {
+        if (conflict > 0) {
+            log_info("Resource server creation refused: the address is a registered agent's URL");
+        }
+        return conflict > 0 ? 4 : -1;
     }
 
     return resource_server_create(db, user_account_pin, organization_key_pin,
@@ -471,6 +497,28 @@ int admin_get_client(db_handle_t *db, long long user_account_pin,
     return 0;
 }
 
+/*
+ * A client registered from its document is the operator's to change, by registering the
+ * document again: a tenant who could add a redirect URI could send that agent's codes to
+ * an address of their own, under its name, and could use the client's UUID through the
+ * ordinary sign-in path, which has no consent step. A tenant may still deactivate it, or
+ * link users to it: who uses their resource server is theirs to decide. A client key is
+ * refused here too, though client_key_create takes keys only for confidential clients and
+ * a document client is public: the answer then says why, whatever that rule becomes.
+ *
+ * Returns: 3 if it's a document client, 0 if not, -1 if that couldn't be checked
+ */
+static int document_client_refused(db_handle_t *db, long long client_pin) {
+    /* A run where no document client can exist reads nothing for them */
+    if (!client_documents_live()) return 0;
+    int rc = client_document_url_of(db, client_pin, NULL, 0);
+    if (rc == 0) {
+        log_info("Refused: the client is registered from its document, and only the operator changes it");
+        return 3;
+    }
+    return rc == 1 ? 0 : -1;
+}
+
 int admin_update_client(db_handle_t *db, long long user_account_pin,
                         long long organization_key_pin,
                         const unsigned char *client_id,
@@ -499,6 +547,13 @@ int admin_update_client(db_handle_t *db, long long user_account_pin,
     admin_client_t existing;
     if (admin_get_client(db, user_account_pin, organization_key_pin, client_id, &existing) != 0) {
         return -1;
+    }
+
+    /* A document client takes deactivation, and nothing else, from a tenant */
+    if (display_name || note || require_mfa || access_token_ttl_seconds || issue_refresh_tokens ||
+        refresh_token_ttl_seconds || maximum_session_seconds || secret_rotation_seconds) {
+        int document = document_client_refused(db, existing.pin);
+        if (document != 0) return document;
     }
 
     /* One active client per code name in an organization. A client's code name
@@ -570,6 +625,8 @@ int admin_create_client_redirect_uri(db_handle_t *db, long long user_account_pin
         }
         return found;
     }
+    int document = document_client_refused(db, client.pin);
+    if (document != 0) return document;
     int registered = oauth_redirect_uri_validate(db, client.pin, redirect_uri);
     if (registered != 0) {
         if (registered > 0) {
@@ -644,6 +701,17 @@ int admin_list_resource_server_clients(db_handle_t *db, long long user_account_p
     return 0;
 }
 
+/* For a link change: the caller's client found first, so another organization's client
+   isn't told apart, then refused if it's a document client, whose one resource server is
+   its registration. Returns 0 to go on, 1 not the caller's client, 3, or -1. */
+static int linked_document_client(db_handle_t *db, long long user_account_pin,
+                                  long long organization_key_pin, const unsigned char *client_id) {
+    client_data_t client;
+    int found = client_get_by_id(db, client_id, user_account_pin, organization_key_pin, &client);
+    if (found != 0) return found > 0 ? 1 : -1;
+    return document_client_refused(db, client.pin);
+}
+
 int admin_create_client_resource_server_link(db_handle_t *db, long long user_account_pin,
                                               long long organization_key_pin,
                                               const unsigned char *client_id,
@@ -653,6 +721,8 @@ int admin_create_client_resource_server_link(db_handle_t *db, long long user_acc
         return -1;
     }
 
+    int document = linked_document_client(db, user_account_pin, organization_key_pin, client_id);
+    if (document != 0) return document;
     return client_resource_server_create(db, user_account_pin, organization_key_pin, client_id, resource_server_id);
 }
 
@@ -665,6 +735,8 @@ int admin_delete_client_resource_server_link(db_handle_t *db, long long user_acc
         return -1;
     }
 
+    int document = linked_document_client(db, user_account_pin, organization_key_pin, client_id);
+    if (document != 0) return document;
     return client_resource_server_delete(db, user_account_pin, organization_key_pin,
                                          client_id, resource_server_id);
 }
@@ -740,16 +812,24 @@ int admin_create_client_key(db_handle_t *db,
                              long long user_account_pin,
                              long long organization_key_pin,
                              const unsigned char *client_id,
+                             const unsigned char *key_id,
                              const char *secret,
-                             const char *note,
-                             unsigned char *out_key_id) {
-    if (!db || !client_id || !secret || !out_key_id) {
+                             const char *note) {
+    if (!db || !client_id || !key_id || !secret) {
         log_error("Invalid arguments to admin_create_client_key");
         return -1;
     }
 
-    int rc = client_key_create(db, user_account_pin, organization_key_pin,
-                          client_id, secret, note, out_key_id);
+    /* The caller's client found first, as for a redirect URI, then refused if it's a
+       document client */
+    client_data_t client;
+    int found = client_get_by_id(db, client_id, user_account_pin, organization_key_pin, &client);
+    if (found != 0) return found > 0 ? 1 : -1;
+    int document = document_client_refused(db, client.pin);
+    if (document != 0) return document;
+
+    int rc = client_key_create_with_id(db, user_account_pin, organization_key_pin,
+                                       client_id, key_id, secret, note);
     if (rc != 0) return rc;
 
     return 0;
@@ -861,7 +941,7 @@ int admin_create_user(db_handle_t *db,
         return -1;
     } else if (username_taken == 1) {
         log_info("Username already exists");
-        return -1;
+        return 1;
     }
 
     /* Check if email already exists */
@@ -871,7 +951,7 @@ int admin_create_user(db_handle_t *db,
             return -1;
         } else if (exists == 1) {
             log_info("Email already exists");
-            return -1;
+            return 1;
         }
     }
 
@@ -898,7 +978,7 @@ int admin_make_org_admin(db_handle_t *db,
         return -1;
     } else if (user_ex == 0) {
         log_info("User does not exist");
-        return -1;
+        return 1;
     }
 
     /* Validate organization exists */
@@ -907,7 +987,7 @@ int admin_make_org_admin(db_handle_t *db,
         return -1;
     } else if (org_ex == 0) {
         log_info("Organization does not exist: code_name='%s'", org_code_name);
-        return -1;
+        return 2;
     }
 
     /* Make user org admin (idempotent) */

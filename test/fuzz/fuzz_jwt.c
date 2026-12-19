@@ -14,6 +14,10 @@
  * This is the standard shape for fuzzing behind a signature check — the point is the
  * code past the gate, and only the holder of the secret can get bytes there, which in
  * production is this server verifying codes it minted itself.
+ *
+ * jwt_peek_auth_request_client_id has no gate: /token calls it on whatever a URL
+ * client sends as its code, before any authentication, and it parses the payload
+ * unverified. So it gets the same token, and the fuzzer's raw bytes as a token too.
  */
 #include "crypto/jwt.h"
 #include "crypto/hmac.h"
@@ -84,6 +88,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     /* Now decode the validly-signed token. Reaches every parser past the gate. */
     auth_request_claims_t claims;
     jwt_decode_auth_request(token, SECRET_B64, NULL, &claims);
+
+    /* The peek reads the payload with no gate at all: the same token, and the raw
+     * input as one, which reaches its own splitting and length checks */
+    unsigned char client_id[16];
+    jwt_peek_auth_request_client_id(token, client_id);
+    char raw[JWT_MAX_TOKEN_LENGTH];
+    size_t raw_len = size < sizeof(raw) - 1 ? size : sizeof(raw) - 1;
+    memcpy(raw, data, raw_len);
+    raw[raw_len] = '\0';
+    jwt_peek_auth_request_client_id(raw, client_id);
 
     return 0;
 }

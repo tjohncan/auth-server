@@ -49,3 +49,10 @@ input[type="email"] {
 .text-uid { font-family: monospace; font-size: 12px; }
 .page-hint { margin-top: 16px; }
 .display-email { font-size: 18px; margin-bottom: 24px; }
+
+/* Consent: Allow and Deny wait until the page has been in front of the user
+   (js/consent-arm.js, which sets consent-waiting) */
+.consent-waiting .consent-actions a {
+    pointer-events: none;
+    opacity: 0.5;
+}

@@ -257,6 +257,7 @@ const char *const CORS_PUBLIC_PATHS[] = {
     "/revoke",
     "/userinfo",
     "/.well-known/jwks.json",
+    "/.well-known/oauth-authorization-server",
 };
 
 const int CORS_PUBLIC_PATH_COUNT =
@@ -311,10 +312,11 @@ int router_validate_cors_paths(const Router *router) {
 /*
  * Answer a CORS preflight
  *
- * Only /userinfo actually preflights — it sends Authorization, which is not on
- * the CORS safelist. /token and /revoke are form-encoded POSTs, which are simple
- * requests the browser sends without asking. All four are answered anyway, from
- * the same array, so the cross-origin surface has exactly one definition.
+ * /userinfo always preflights: it sends Authorization, which is not on the CORS
+ * safelist. /token and /revoke are form-encoded POSTs, and the two documents plain
+ * GETs, which a browser sends without asking unless the page adds a header. Every
+ * path is answered anyway, from the same array, so the cross-origin surface has
+ * exactly one definition.
  *
  * No Access-Control-Max-Age: browsers then re-ask often, which is the cheap and
  * boring direction. A deployer who wants preflights cached can add it at the
@@ -391,7 +393,7 @@ HttpResponse *router_dispatch(Router *router, const HttpRequest *req) {
          *
          * Deliberately NOT an early return the way OPTIONS is above. The CORS
          * header is attached below and is keyed on the path, so a HEAD that
-         * returned early would silently lose it on the four public endpoints —
+         * returned early would silently lose it on the public endpoints —
          * and no test that only checked GET would notice.
          */
         HttpRequest as_get = *req;

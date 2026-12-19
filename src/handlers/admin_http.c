@@ -3,6 +3,7 @@
 
 #include "handlers.h"
 #include "handlers/admin.h"
+#include "handlers/client_document.h"
 #include "db/db.h"
 #include "db/db_pool.h"
 #include "db/queries/user.h"
@@ -20,6 +21,8 @@
 #include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <limits.h>
 #include <openssl/crypto.h>
 
 /* ============================================================================
@@ -288,8 +291,10 @@ HttpResponse *admin_create_organization_handler(const HttpRequest *req) {
         jsonbuf_append_escaped(jb, display_name);
         jsonbuf_appendf(jb, "\"}");
         resp = jsonbuf_to_response(jb, 200);
+    } else if (result == 1) {
+        resp = response_json_error(409, "Organization already exists");
     } else {
-        resp = response_json_error(409, "Organization already exists or creation failed");
+        resp = response_json_error(500, "Internal server error");  /* logged */
     }
 
 cleanup:
@@ -376,8 +381,10 @@ HttpResponse *admin_create_user_handler(const HttpRequest *req) {
 
         jsonbuf_appendf(jb, "}");
         resp = jsonbuf_to_response(jb, 200);
+    } else if (result == 1) {
+        resp = response_json_error(409, "User already exists");
     } else {
-        resp = response_json_error(409, "User already exists or creation failed");
+        resp = response_json_error(500, "Internal server error");  /* logged */
     }
 
 cleanup:
@@ -442,8 +449,10 @@ HttpResponse *admin_make_org_admin_handler(const HttpRequest *req) {
 
     /* Look up user by username to get user_id */
     unsigned char user_id[16];
-    if (user_lookup_id_by_username(db, username, user_id) != 0) {
-        resp = response_json_error(404, "User not found");
+    int found = user_lookup_id_by_username(db, username, user_id);
+    if (found != 0) {
+        resp = found > 0 ? response_json_error(404, "User not found")
+                         : response_json_error(500, "Internal server error");  /* logged */
         goto cleanup;
     }
 
@@ -462,14 +471,224 @@ HttpResponse *admin_make_org_admin_handler(const HttpRequest *req) {
         jsonbuf_append_escaped(jb, org_code_name);
         jsonbuf_appendf(jb, "'\"}");
         resp = jsonbuf_to_response(jb, 200);
+    } else if (result == 1) {
+        resp = response_json_error(404, "User not found");
+    } else if (result == 2) {
+        resp = response_json_error(404, "Organization not found");
     } else {
-        resp = response_json_error(404, "Organization not found or operation failed");
+        resp = response_json_error(500, "Internal server error");  /* logged */
     }
 
 cleanup:
     free(username);
     free(org_code_name);
     return resp;
+}
+
+/* ============================================================================
+ * POST /api/admin/client-documents
+ * ========================================================================== */
+
+/* A query parameter, decoded into out: 0 there, 1 left out, -1 too long or badly encoded */
+static int query_value(const HttpRequest *req, const char *name, char *out, size_t size) {
+    char *encoded = req->query_string ? http_query_get_param(req->query_string, name) : NULL;
+    if (!encoded) return 1;
+    int rc = str_url_decode(out, size, encoded) < 0 ? -1 : 0;
+    free(encoded);
+    return rc;
+}
+
+/* A true or false query parameter: 0 read, 1 left out, -1 anything else */
+static int query_bool(const HttpRequest *req, const char *name, int *out) {
+    char value[8];
+    int rc = query_value(req, name, value, sizeof(value));
+    if (rc != 0) return rc;
+    if (strcmp(value, "true") == 0) { *out = 1; return 0; }
+    if (strcmp(value, "false") == 0) { *out = 0; return 0; }
+    return -1;
+}
+
+/* Seconds in a query parameter: 0 read, 1 left out, -1 not a whole number from min up */
+static int query_seconds(const HttpRequest *req, const char *name, int min, int *out) {
+    char value[16];
+    int rc = query_value(req, name, value, sizeof(value));
+    if (rc != 0) return rc;
+    char *end;
+    errno = 0;
+    long n = strtol(value, &end, 10);
+    if (end == value || *end != '\0' || errno != 0 || n < min || n > INT_MAX) return -1;
+    *out = (int)n;
+    return 0;
+}
+
+/*
+ * Register an MCP agent's client document for a resource server
+ *
+ * The body is the document as fetched from its URL, and url names that URL, so the whole
+ * procedure is
+ *   curl -s "$url" | ./auth-server --admin POST "/api/admin/client-documents?url=$url&..." -
+ * The operator's alone: whoever registers a document vouches that the URL's publisher
+ * wrote it, and a tenant who could would put another app's name over redirect URIs of
+ * their own. auth-server never sees the fetch, so fetching from the URL itself is the
+ * operator's part; url makes a slip visible, since a document from anywhere else names
+ * another client_id.
+ *
+ * Query: url, resource_server_id and any_user (true or false) required; require_mfa,
+ * access_token_ttl_seconds, refresh_token_ttl_seconds and maximum_session_seconds
+ * optional, a registered client keeping its own where they're left out
+ * (client_document_options_t).
+ *
+ * Response: 200 {"client_id","url","created","changed"}; 400 for a document or
+ * parameter refused; 404 for a resource server that isn't there or isn't active; 409
+ * for a URL that collides (client_document_register); 500 if the server failed
+ */
+HttpResponse *admin_register_client_document_handler(const HttpRequest *req) {
+    if (!is_localhost(req)) {
+        return response_json_error(403, "Admin endpoints are served only on the admin listener, from this host");
+    }
+    /* Only with the setting on, so a run that starts with it off and no agent registered
+       knows none can appear (client_documents_decide) */
+    if (!g_config->client_id_documents) {
+        return response_json_error(409, "client_id_documents is off: turn it on to register agents");
+    }
+
+    HttpResponse *ct_err = require_content_type(req, "application/json");
+    if (ct_err) return ct_err;
+
+    db_handle_t *db = db_pool_get_connection();
+    if (!db) {
+        return response_json_error(500, "Database connection unavailable");
+    }
+    if (!req->body || req->body_length == 0) {
+        return response_json_error(400, "Request body required: the client's document");
+    }
+
+    char url[CLIENT_DOCUMENT_URL_MAX + 1];
+    if (query_value(req, "url", url, sizeof(url)) != 0) {
+        return response_json_error(400, "url is required: the URL the document was fetched from, "
+                                        "which is its client_id");
+    }
+
+    char rs_hex[64];
+    unsigned char rs_id[16];
+    if (query_value(req, "resource_server_id", rs_hex, sizeof(rs_hex)) != 0 ||
+        hex_to_bytes(rs_hex, rs_id, sizeof(rs_id)) != 0) {
+        return response_json_error(400, "resource_server_id is required: the ID of the resource "
+                                        "server the agent may sign in to");
+    }
+
+    client_document_options_t options = { 0 };
+    if (query_bool(req, "any_user", &options.any_user) != 0) {
+        return response_json_error(400, "any_user is required: true lets any user sign in "
+                                        "through the agent, false only users linked to it");
+    }
+    /* Each setting is read, left out (NULL: a registered client keeps its own), or refused */
+    int require_mfa, access_ttl, refresh_ttl, session_max;
+    int rc_mfa = query_bool(req, "require_mfa", &require_mfa);
+    int rc_access = query_seconds(req, "access_token_ttl_seconds", 0, &access_ttl);
+    int rc_refresh = query_seconds(req, "refresh_token_ttl_seconds", -1, &refresh_ttl);
+    int rc_session = query_seconds(req, "maximum_session_seconds", -1, &session_max);
+    if (rc_mfa < 0 || rc_access < 0 || rc_refresh < 0 || rc_session < 0) {
+        return response_json_error(400, "require_mfa is true or false; access_token_ttl_seconds "
+                                        "0 or more; refresh_token_ttl_seconds and "
+                                        "maximum_session_seconds -1 (no limit) or more");
+    }
+    if (rc_access == 0 && access_ttl > g_config->max_access_token_ttl_seconds) {
+        return response_json_error(400, "access_token_ttl_seconds is over max_access_token_ttl_seconds");
+    }
+    if (rc_mfa == 0) options.require_mfa = &require_mfa;
+    if (rc_access == 0) options.access_token_ttl_seconds = &access_ttl;
+    if (rc_refresh == 0) options.refresh_token_ttl_seconds = &refresh_ttl;
+    if (rc_session == 0) options.maximum_session_seconds = &session_max;
+
+    client_document_t doc;
+    char err[256];
+    if (client_document_read(req->body, &doc, err, sizeof(err)) != 0) {
+        return response_json_error(400, err);
+    }
+    if (strcmp(doc.url, url) != 0) {
+        client_document_free(&doc);
+        return response_json_error(400, "The document's client_id is not url: fetch the document "
+                                        "from its own URL");
+    }
+
+    unsigned char client_id[16];
+    int created = 0, changed = 0;
+    int rc = client_document_register(db, &doc, rs_id, &options, client_id, &created, &changed,
+                                      err, sizeof(err));
+    HttpResponse *resp;
+    if (rc == 0) {
+        char client_id_hex[33];
+        bytes_to_hex(client_id, sizeof(client_id), client_id_hex, sizeof(client_id_hex));
+        JsonBuf *jb = jsonbuf_new(1024);
+        jsonbuf_appendf(jb, "{\"client_id\":\"%s\",\"url\":\"", client_id_hex);
+        jsonbuf_append_escaped(jb, doc.url);
+        jsonbuf_appendf(jb, "\",\"created\":%s,\"changed\":%s}",
+                        created ? "true" : "false", changed ? "true" : "false");
+        resp = jsonbuf_to_response(jb, 200);
+    } else if (rc == 1) {
+        resp = response_json_error(404, "Resource server not found, or not active");
+    } else if (rc == 2) {
+        resp = response_json_error(409, err);
+    } else {
+        resp = response_json_error(500, "Internal server error");  /* logged */
+    }
+    client_document_free(&doc);
+    return resp;
+}
+
+/*
+ * Withdraw an MCP agent's registration for a resource server: the operator stops vouching
+ * for it, which a tenant can't undo (client_document_withdraw). Registering the document
+ * again restores it.
+ *
+ * Query: url and resource_server_id, both required.
+ *
+ * Response: 200 {"client_id","url","grants_revoked","codes_voided"}; 400 for a parameter
+ * missing; 404 if
+ * the URL isn't registered for that resource server; 500 if the server failed
+ */
+HttpResponse *admin_withdraw_client_document_handler(const HttpRequest *req) {
+    if (!is_localhost(req)) {
+        return response_json_error(403, "Admin endpoints are served only on the admin listener, from this host");
+    }
+    if (!client_documents_live()) {
+        return response_json_error(404, "No agent is registered on this server");
+    }
+
+    db_handle_t *db = db_pool_get_connection();
+    if (!db) {
+        return response_json_error(500, "Database connection unavailable");
+    }
+
+    char url[CLIENT_DOCUMENT_URL_MAX + 1];
+    if (query_value(req, "url", url, sizeof(url)) != 0) {
+        return response_json_error(400, "url is required: the agent's client ID, as registered");
+    }
+    char rs_hex[64];
+    unsigned char rs_id[16];
+    if (query_value(req, "resource_server_id", rs_hex, sizeof(rs_hex)) != 0 ||
+        hex_to_bytes(rs_hex, rs_id, sizeof(rs_id)) != 0) {
+        return response_json_error(400, "resource_server_id is required: the ID of the resource "
+                                        "server it's registered for");
+    }
+
+    unsigned char client_id[16];
+    int grants = 0, codes = 0;
+    int rc = client_document_withdraw(db, url, rs_id, client_id, &grants, &codes);
+    if (rc == 1) {
+        return response_json_error(404, "That URL isn't registered for that resource server");
+    }
+    if (rc != 0) {
+        return response_json_error(500, "Internal server error");  /* logged */
+    }
+    char client_id_hex[33];
+    bytes_to_hex(client_id, sizeof(client_id), client_id_hex, sizeof(client_id_hex));
+    JsonBuf *jb = jsonbuf_new(1024);
+    jsonbuf_appendf(jb, "{\"client_id\":\"%s\",\"url\":\"", client_id_hex);
+    jsonbuf_append_escaped(jb, url);
+    jsonbuf_appendf(jb, "\",\"grants_revoked\":%d,\"codes_voided\":%d}", grants, codes);
+    return jsonbuf_to_response(jb, 200);
 }
 
 /* ============================================================================

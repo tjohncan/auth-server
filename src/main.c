@@ -17,6 +17,7 @@
 #include "server/router.h"
 #include "server/http.h"
 #include "handlers.h"
+#include "handlers/client_document.h"
 #include "util/str.h"
 #include "util/template.h"
 #include "util/validation.h"
@@ -423,6 +424,9 @@ static const char *const rendered_templates[] = {
     "pages/accept-invitation-error.html",
     "pages/accept-invitation-invalid.html",
     "pages/accept-invitation-success.html",
+    "pages/authorize-consent.html",
+    "pages/authorize-consent-app.html",
+    "pages/authorize-unregistered.html",
 #ifdef EMAIL_SUPPORT
     "pages/passwordless-login.html",
     "pages/passwordless-login-invalid.html",
@@ -1108,6 +1112,16 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    /* Whether agents' clients can exist this run, decided once: with client_id_documents
+       off and none registered, nothing reads their tables; with it on, they must be there */
+    if (client_documents_decide(setup_db, config->client_id_documents) != 0) {
+        log_error("Refusing to start");
+        db_pool_shutdown();
+        encrypt_cleanup();
+        config_free(config);
+        return 1;
+    }
+
     /* Start cleaner thread */
     cleaner_config_t cleaner_cfg;
     cleaner_config_from_main_config(&cleaner_cfg, config);
@@ -1129,6 +1143,13 @@ int main(int argc, char **argv) {
 
     /* Set global context for HTTP handlers */
     g_config = config;
+
+    if (oauth_metadata_init() != 0) {
+        db_pool_shutdown();
+        encrypt_cleanup();
+        config_free(config);
+        return 1;
+    }
 
     /* Create router and register routes */
     log_info("Initializing router...");

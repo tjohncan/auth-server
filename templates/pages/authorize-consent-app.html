@@ -1,0 +1,19 @@
+<!DOCTYPE html><html lang="en"><head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; manifest-src 'self'; base-uri 'self';">
+<title>Allow access?</title>
+<link rel="stylesheet" href="/css/base.css">
+<link rel="stylesheet" href="/css/templates.css">
+<script src="/js/consent-arm.js"></script>
+</head><body>
+<div class="page-container">
+<h1>{{CLIENT_NAME}}</h1>
+<p>wants to act as you.</p>
+<div class="info">
+<p>Access it asks for: {{SCOPES}}</p>
+<p>The sign-in finishes in <strong>a program on this computer</strong>. Nothing can prove which program that is: allow only if you just started signing in with {{CLIENT_NAME}} yourself.</p>
+</div>
+<p class="consent-actions"><a href="{{ALLOW_HREF}}"><strong>Allow</strong></a> &nbsp; <a href="{{DENY_HREF}}">Deny</a></p>
+</div></body></html>

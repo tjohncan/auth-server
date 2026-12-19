@@ -437,7 +437,7 @@ static int purge_table(db_handle_t *db, cleaner_config_t *config, table_cleaner_
 static void cleaner_init(db_handle_t *db, cleaner_config_t *config) {
     g_num_active_cleaners = 0;
 
-    /* Define all possible static cleaners (16 entries, 15 tables) */
+    /* Define all possible static cleaners (17 entries, 15 tables) */
 #ifdef DB_BACKEND_SQLITE
     #define PK_SUB "rowid"
 #endif
@@ -461,6 +461,11 @@ static void cleaner_init(db_handle_t *db, cleaner_config_t *config) {
          config->retention_sessions_grace_days, 1, 0},
         {TBL_ACCESS_TOKEN, "Access tokens", "id", "expected_expiry", NULL,
          config->retention_tokens_grace_days, 1, 0},
+        /* A chain whose refresh tokens never expire (refresh_token_ttl_seconds of -1)
+           gives these two nothing to key on until it's revoked, so its rotated rows stay
+           as long as it lives. That's deliberate: replay detection reads them, and with a
+           row purged from a live chain, a replay of its token would be refused as unknown
+           instead of revoking the chain. */
         {TBL_REFRESH_TOKEN, "Refresh tokens", "id", "expected_expiry",
          " AND NOT EXISTS (SELECT 1 FROM " TBL_REFRESH_TOKEN " AS X "
          " WHERE X.origin_refresh_token_id = " TBL_REFRESH_TOKEN ".id) "
@@ -496,6 +501,13 @@ static void cleaner_init(db_handle_t *db, cleaner_config_t *config) {
          " AND is_confirmed = " BOOL_FALSE, RETENTION_UNCONFIRMED_MFA_DAYS, 0, 0},
         {TBL_RECOVERY_CODE, "Used recovery codes", "pin", "used_at",
          " AND is_used = " BOOL_TRUE, RETENTION_USED_RECOVERY_CODE_DAYS, 0, 0},
+        /* Codes never used, keyed on their set's revocation, which is NULL while the set
+           is active, so an active set's codes never match: losing them would lock their
+           user out of recovery. Once they're gone, the next task takes the empty set. */
+        {TBL_RECOVERY_CODE, "Unused codes of revoked sets", "pin",
+         "(SELECT S.revoked_at FROM " TBL_RECOVERY_CODE_SET " S"
+         " WHERE S.pin = " TBL_RECOVERY_CODE ".recovery_code_set_pin AND S.is_active = " BOOL_FALSE ")",
+         " AND is_used = " BOOL_FALSE, RETENTION_REVOKED_RECOVERY_SET_DAYS, 0, 0},
         {TBL_RECOVERY_CODE_SET, "Revoked recovery code sets", "pin", "revoked_at",
          " AND is_active = " BOOL_FALSE " AND NOT EXISTS (SELECT 1 FROM " TBL_RECOVERY_CODE
          " WHERE recovery_code_set_pin = " TBL_RECOVERY_CODE_SET ".pin)",

@@ -55,3 +55,9 @@ pct_lead="%C3"
 pct_cont="%A9"
 pct_bad="%FF"
 pct_nul="%00"
+
+# --- Client documents ---------------------------------------------------------
+k_redirect_uris="\"redirect_uris\":["
+k_client_id="\"client_id\":\""
+arr_open="["
+arr_close="]"

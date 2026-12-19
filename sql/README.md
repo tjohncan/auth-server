@@ -65,6 +65,8 @@ Organizations, resource servers, clients, and users.
 - `client_key` - Secrets for confidential clients
 - `client_redirect_uri` - Registered OAuth2 callback URLs per client
 - `client_resource_server` - Junction: which clients can access which APIs
+- `client_document` - The URL of an MCP agent's client document, one per client registered from it
+- `client_document_redirect_uri` - The redirect URIs a client document lists, apart from `client_redirect_uri`
 - `user_account` - Resource owners (people with credentials)
 - `user_email` - Email addresses associated with users
 - `user_mfa` - MFA methods enrolled by users

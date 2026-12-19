@@ -169,6 +169,48 @@ int validate_url_field(const char *url, const char *field_name,
 int validate_redirect_uri(const char *uri, char *error_msg, size_t error_len);
 
 /*
+ * redirect_uri_is_loopback - Whether a redirect URI is one a native client listens
+ * at on this machine: http://, then 127.0.0.1, [::1] or localhost, then an optional
+ * port, then '/', '?' or the end, all spelled exactly so (no case folding)
+ *
+ * Returns: 1 if it is, 0 if not
+ */
+int redirect_uri_is_loopback(const char *uri);
+
+/*
+ * redirect_uri_loopback_match - Whether a presented loopback redirect URI matches a
+ * registered one, ignoring the port on both sides (RFC 8252 Section 7.3: a native
+ * client picks its port when it runs). The scheme, host, path and query must be
+ * identical byte for byte.
+ *
+ * Returns: 1 if both are loopback-shaped and match, 0 otherwise
+ */
+int redirect_uri_loopback_match(const char *presented, const char *registered);
+
+/*
+ * host_is_this_computer - Whether a host, as a browser reads it, names this computer:
+ * localhost or a name under it (RFC 6761), or an IP address that reaches it, however it's
+ * spelled. IPv4 is read as the WHATWG URL Standard reads it (127.1, 0x7f.1 and 2130706433
+ * are all 127.0.0.1), and IPv6 in brackets with inet_pton. This computer is 127.0.0.0/8 and
+ * 0.0.0.0, and in IPv6 ::1, ::, or one of those IPv4 addresses mapped. A trailing dot names
+ * the same host. A name only DNS sends here can't be told.
+ *
+ * Returns: 1 if it does, 0 if not
+ */
+int host_is_this_computer(const char *host);
+
+/*
+ * redirect_uri_portless_on_this_computer - Whether a redirect URI is http to this computer
+ * (host_is_this_computer, read as a browser reads it: past any further slashes, after the
+ * userinfo, percent-decoded) and names no port, so a browser sends it to port 80. Any spelling counts, where
+ * redirect_uri_is_loopback takes three: this decides whether a sign-in is asked, not what
+ * matches. A host with non-ASCII in it counts too, since IDNA can map it to localhost.
+ *
+ * Returns: 1 if it is, 0 if not
+ */
+int redirect_uri_portless_on_this_computer(const char *uri);
+
+/*
  * validate_scope - Validate OAuth2 scope string (RFC 6749 Section 3.3)
  *
  * Rules:

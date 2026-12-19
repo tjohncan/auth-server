@@ -2,6 +2,7 @@
 #define HANDLERS_OAUTH_H
 
 #include "db/db.h"
+#include "crypto/signing_keys.h"
 
 /*
  * OAuth2 Handler Functions
@@ -39,6 +40,8 @@ typedef struct {
     char *code;  /* Authorization code (stateless JWT) - caller must free */
     char *state; /* State parameter (CSRF protection) - caller must free */
     long long user_account_pin;  /* Set on rc=-3 (MFA required) for method lookup */
+    char client_name[1024];      /* Set on rc=-8 for a client named by its ID: its
+                                    display name, for the consent page */
 } oauth_authorize_response_t;
 
 /*
@@ -63,6 +66,14 @@ void oauth_authorize_response_free(oauth_authorize_response_t *resp);
  *   code_challenge_method - PKCE method: "S256" (NULL if no PKCE)
  *   state           - State parameter from client (CSRF protection, optional)
  *   session_token   - Browser session token from cookie
+ *   document_pin    - For a client named by its document's URL, the document (its
+ *                     redirect URIs are the document's); 0 for a client named by its ID
+ *   consent         - The user's answer on the consent page, for a request that asks
+ *                     one: 1 allowed, -1 declined, 0 not asked yet. A document client's
+ *                     request asks, and so does a public client's whose loopback
+ *                     redirect URI matched only on another port. Ignored for any other.
+ *   auth_key        - The auth request key, when the caller fetched it already to check
+ *                     a consent (the caller frees it); NULL to fetch it here
  *   out_response    - Output: Authorization response (caller must free)
  *
  * Returns: 0 on success,
@@ -72,7 +83,10 @@ void oauth_authorize_response_free(oauth_authorize_response_t *resp);
  *          -4 if client not found or redirect_uri not registered (do NOT redirect),
  *          -5 if user is not linked to this client (access denied),
  *          -6 if the server failed before redirect_uri was trusted (do NOT redirect),
- *          -7 if the server failed after it was
+ *          -7 if the server failed after it was,
+ *          -8 if the user's consent is still to be asked (out_response->client_name
+ *             names a client named by its ID),
+ *          -9 if the user declined it
  */
 int oauth_authorize(db_handle_t *db,
                     const unsigned char *client_id,
@@ -82,6 +96,9 @@ int oauth_authorize(db_handle_t *db,
                     const char *code_challenge_method,
                     const char *state,
                     const char *session_token,
+                    long long document_pin,
+                    int consent,
+                    const signing_key_t *auth_key,
                     oauth_authorize_response_t *out_response);
 
 /*

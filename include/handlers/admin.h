@@ -74,7 +74,7 @@ typedef org_data_t admin_organization_t;
  *   note          - Optional description (can be NULL)
  *   out_id        - Output: Organization UUID (16 bytes), or NULL if not needed
  *
- * Returns: 0 on success, -1 on error
+ * Returns: 0 on success, 1 if the code name is taken, -1 on error
  */
 int admin_create_organization(db_handle_t *db,
                               const char *code_name,
@@ -168,11 +168,12 @@ int admin_list_resource_servers(db_handle_t *db, long long user_account_pin,
 /*
  * Create a resource server in an organization the caller administers. Refused,
  * with nothing made, when the organization isn't there or isn't the caller's
- * (the two look alike), or another active server in it has the address or the
- * code name.
+ * (the two look alike), another active server in it has the address or the
+ * code name, or the address is a registered agent's URL.
  *
  * Returns: 0 on success, 1 if the address is held, 2 if the code name is,
- * 3 if the organization isn't found, -1 on error
+ * 3 if the organization isn't found, 4 if the address is an agent's URL,
+ * -1 on error
  */
 int admin_create_resource_server(db_handle_t *db, long long user_account_pin,
                                    long long organization_key_pin,
@@ -191,10 +192,13 @@ int admin_get_resource_server(db_handle_t *db, long long user_account_pin,
 /*
  * Update a resource server. Refused, with nothing changed, when the result would
  * be active with an address or code name another active server in the
- * organization has.
+ * organization has, or when a new address is a registered agent's URL, or is
+ * another server's where an agent of this one is registered too (a URL and a
+ * resource would name two clients).
  *
  * Returns: 0 on success (an update that changes nothing included), 1 if the
- * address is held, 2 if the code name is, -1 on error or not found
+ * address is held, 2 if the code name is, 4 if the address is an agent's URL,
+ * 5 if it would give an agent two clients, -1 on error or not found
  */
 int admin_update_resource_server(db_handle_t *db, long long user_account_pin,
                                   long long organization_key_pin,
@@ -291,7 +295,8 @@ int admin_get_client(db_handle_t *db, long long user_account_pin,
  * client while another active client in the organization has its code name.
  *
  * Returns: 0 on success (an update that changes nothing included), 1 if the
- * code name is held, -1 on error or not found
+ * code name is held, 3 if it's a document client and anything but is_active
+ * would change (only the operator changes one), -1 on error or not found
  */
 int admin_update_client(db_handle_t *db, long long user_account_pin,
                         long long organization_key_pin,
@@ -324,7 +329,8 @@ int admin_list_client_redirect_uris(db_handle_t *db, long long user_account_pin,
  * never with success. See the query headers for each function's exact meaning.
  *
  * admin_create_client_redirect_uri checks the client and its URIs first, and
- * returns 2, inserting nothing, when the client has the URI already.
+ * returns 2, inserting nothing, when the client has the URI already, and 3 for a
+ * document client, whose redirect URIs are its document's.
  */
 int admin_create_client_redirect_uri(db_handle_t *db, long long user_account_pin,
                                       long long organization_key_pin,
@@ -356,6 +362,9 @@ int admin_list_resource_server_clients(db_handle_t *db, long long user_account_p
                                         int *out_count,
                                         int *out_total);
 
+/* Link and unlink a client and a resource server. Returns 0, 1 if the client or link
+   isn't the caller's, 3 for a document client (its one resource server is its
+   registration), -1 on error. */
 int admin_create_client_resource_server_link(db_handle_t *db, long long user_account_pin,
                                               long long organization_key_pin,
                                               const unsigned char *client_id,
@@ -401,13 +410,19 @@ int admin_revoke_resource_server_key(db_handle_t *db,
 
 typedef client_key_data_t admin_client_key_t;
 
+/*
+ * Create a confidential client's key under the key ID the caller chose (see
+ * client_key_create_with_id). Returns: 0, 1 if nothing was made (no such client, not
+ * confidential, or not the caller's), 3 for a client registered from its document, -2
+ * for a secret out of range, -1 on error.
+ */
 int admin_create_client_key(db_handle_t *db,
                              long long user_account_pin,
                              long long organization_key_pin,
                              const unsigned char *client_id,
+                             const unsigned char *key_id,
                              const char *secret,
-                             const char *note,
-                             unsigned char *out_key_id);
+                             const char *note);
 
 int admin_list_client_keys(db_handle_t *db,
                             long long user_account_pin,
@@ -442,7 +457,7 @@ int admin_revoke_client_key(db_handle_t *db,
  *   password     - Plaintext password (will be hashed)
  *   out_user_id  - Output: 16-byte UUID of created user
  *
- * Returns: 0 on success, -1 on error
+ * Returns: 0 on success, 1 if the username or email is taken, -1 on error
  */
 int admin_create_user(db_handle_t *db,
                      const char *username,
@@ -461,7 +476,8 @@ int admin_create_user(db_handle_t *db,
  *   user_id       - User UUID (16 bytes)
  *   org_code_name - Organization code name
  *
- * Returns: 0 on success, -1 on error
+ * Returns: 0 on success, 1 if the user isn't found, 2 if the organization isn't,
+ * -1 on error
  */
 int admin_make_org_admin(db_handle_t *db,
                         const unsigned char *user_id,

@@ -188,7 +188,7 @@ int user_lookup_id_by_username(db_handle_t *db, const char *username,
     } else if (rc == DB_DONE) {
         db_finalize(stmt);
         log_debug("User not found by username");
-        return -1;
+        return 1;
     } else {
         log_error("Error looking up user by username");
         db_finalize(stmt);

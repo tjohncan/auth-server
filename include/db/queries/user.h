@@ -49,7 +49,7 @@ int user_id_exists(db_handle_t *db, const unsigned char *user_id);
  *   username   - Username to look up
  *   out_user_id - Output: 16-byte UUID of user
  *
- * Returns: 0 on success, -1 on error or user not found
+ * Returns: 0 on success, 1 if no active user has the name, -1 on error
  */
 int user_lookup_id_by_username(db_handle_t *db, const char *username,
                                 unsigned char *out_user_id);

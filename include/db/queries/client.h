@@ -536,6 +536,19 @@ int client_key_create(db_handle_t *db,
                       unsigned char *out_key_id);
 
 /*
+ * client_key_create, with the key ID the caller chose: so a generated secret can name
+ * its key (<key id hex>.<random>, which client_secret_basic and client_secret_post use
+ * to find it). Returns as client_key_create does.
+ */
+int client_key_create_with_id(db_handle_t *db,
+                              long long user_account_pin,
+                              long long organization_key_pin,
+                              const unsigned char *client_id,
+                              const unsigned char *key_id,
+                              const char *secret,
+                              const char *note);
+
+/*
  * List Client API keys
  *
  * Dual-auth capable: session user OR organization key.

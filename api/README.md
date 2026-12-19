@@ -6,8 +6,8 @@ A path the server serves, asked with a method it doesn't take, answers
 `405 {"error": "Method not allowed"}` with an `Allow` header naming the methods it does
 (`HEAD` comes with `GET`). A path it doesn't serve answers `404`. `OPTIONS` is the
 exception: it's answered only on the paths a browser may call from another origin
-(`/token`, `/revoke`, `/userinfo` and `/.well-known/jwks.json`), as a CORS preflight, and is
-`404` on any other.
+(`/token`, `/revoke`, `/userinfo`, `/.well-known/jwks.json` and
+`/.well-known/oauth-authorization-server`), as a CORS preflight, and is `404` on any other.
 
 A `5xx` means the server failed, as during a database fault, and says nothing about what was
 sent: keep any tokens and credentials, and try again. A refused credential is never a `5xx`.
@@ -44,13 +44,14 @@ well-formed UTF-8.
 2. [Organization Management API (Session Auth)](#organization-management-api-session-auth)
 3. [Organization Management API (Org-Key Auth)](#organization-management-api-org-key-auth)
 4. [OAuth2 Endpoints (Public)](#oauth2-endpoints-public)
-5. [User Account Endpoints (Session Auth)](#user-account-endpoints-session-auth)
-6. [Email Verification Endpoints](#email-verification-endpoints)
-7. [Password Reset Endpoints](#password-reset-endpoints)
-8. [Passwordless Login Endpoints](#passwordless-login-endpoints)
-9. [MFA Endpoints (Session Auth)](#mfa-endpoints-session-auth)
-10. [RS User Provisioning API (RS Key Auth)](#rs-user-provisioning-api-rs-key-auth)
-11. [Invitation Endpoints (Public)](#invitation-endpoints-public)
+5. [Protecting an MCP Server](#protecting-an-mcp-server)
+6. [User Account Endpoints (Session Auth)](#user-account-endpoints-session-auth)
+7. [Email Verification Endpoints](#email-verification-endpoints)
+8. [Password Reset Endpoints](#password-reset-endpoints)
+9. [Passwordless Login Endpoints](#passwordless-login-endpoints)
+10. [MFA Endpoints (Session Auth)](#mfa-endpoints-session-auth)
+11. [RS User Provisioning API (RS Key Auth)](#rs-user-provisioning-api-rs-key-auth)
+12. [Invitation Endpoints (Public)](#invitation-endpoints-public)
 
 ---
 
@@ -255,8 +256,9 @@ Create a new organization (tenant).
 - **403 Forbidden** (not on the admin listener, or not from this host)
 - **409 Conflict** (code_name exists):
 ```json
-{"error": "Organization already exists or creation failed"}
+{"error": "Organization already exists"}
 ```
+- **500 Internal Server Error** (the server failed, which says nothing about the code_name)
 
 **Example**:
 ```bash
@@ -316,8 +318,9 @@ it from their account (in a build with email support).
 - **403 Forbidden** (not on the admin listener, or not from this host)
 - **409 Conflict** (username or email exists):
 ```json
-{"error": "User already exists or creation failed"}
+{"error": "User already exists"}
 ```
+- **500 Internal Server Error** (the server failed, which says nothing about the username or email)
 
 **Example**:
 ```bash
@@ -368,6 +371,10 @@ Grant organization admin privileges to a user.
 ```json
 {"error": "User not found"}
 ```
+```json
+{"error": "Organization not found"}
+```
+- **500 Internal Server Error** (the server failed, which says nothing about either)
 
 **Example**:
 ```bash
@@ -377,6 +384,146 @@ Grant organization admin privileges to a user.
   "org_code_name": "aaacorp"
 }
 EOF
+```
+
+---
+
+### POST /api/admin/client-documents
+
+**Purpose**: Register an MCP agent's client document for a resource server. An agent such as
+Claude Code identifies itself by the HTTPS URL of a small JSON document its publisher hosts
+(a Client ID Metadata Document): its name and the redirect URIs it accepts codes at.
+auth-server never fetches one. The operator fetches it and registers it here, vouching that the
+URL's publisher wrote it, which is why it's the admin listener's alone: a tenant who could would
+put another app's name over redirect URIs of their own. Each registration is an ordinary public
+client in the resource server's organization, linked to that one resource server; the same URL
+for another resource server is another client, with its own consent. Agents are registered
+only while `client_id_documents` is on, so a server that starts with it off and none registered
+reads nothing for them.
+
+auth-server never sees the fetch, so fetching the document from its own URL, and not from a
+mirror or a copy, is the operator's part. `url` names where it came from, and a document whose
+`client_id` is anything else is refused, which makes a slip visible.
+
+**Idempotency**: Idempotent. The same document again changes nothing; a changed one updates the
+client's name and its redirect URIs, writing only what changed. A setting the request names
+changes; one it leaves out keeps the client's value, and takes its default only when the client
+is made, so a scheduled registration that leaves settings out undoes nothing. A client that was
+deactivated stays deactivated.
+
+**Query Parameters**:
+
+| Parameter | Required | Description |
+|---|---|---|
+| `url` | Yes | The URL the document was fetched from, which must be its `client_id`. Percent-encode it if it holds `&`, `+` or `%` |
+| `resource_server_id` | Yes | The resource server the agent may sign in to |
+| `any_user` | Yes | `true`: any user may sign in through the agent. `false`: only users linked to its client |
+| `require_mfa` | No | `true` or `false` (default) |
+| `access_token_ttl_seconds` | No | Default 3600, at most `max_access_token_ttl_seconds` |
+| `refresh_token_ttl_seconds` | No | Default -1, no limit |
+| `maximum_session_seconds` | No | Default -1, no limit |
+
+**Request Body**: the document, as fetched from its URL. It must be:
+- one well-formed JSON object of at most 5 KB, each name in it once;
+- `client_id`: an `https` URL with a host and a path other than `/`, no userinfo, query, fragment
+  or `.` and `..` segments, at most 255 bytes, and no resource server's address;
+- `client_name`;
+- `redirect_uris`: 1 to 16, each `https`, `http` on `127.0.0.1`, `[::1]` or `localhost` (any
+  port matches, as for any client), or a private-use scheme in RFC 8252's reverse-domain form,
+  such as `com.example.app:/callback`; at most 500 bytes, no fragment, none twice;
+- in `client_id` and every redirect URI: printable ASCII without spaces, no `\`, and no `@` or
+  `%` in an `https` host. A browser ends a host at `\` where other parsers read on to an `@`, so
+  these keep the host a page shows the same as the host the browser goes to. An
+  internationalized host is given as its punycode (`xn--…`). An `http` redirect URI has no `@`
+  anywhere;
+- no `client_secret`, and an auth method of `none`: from `token_endpoint_auth_methods_supported`
+  if it's there, else `token_endpoint_auth_method`, else `none`;
+- not both `jwks` and `jwks_uri`, and no private key in `jwks`: no `d`, `p`, `q`, `dp`, `dq`,
+  `qi`, `oth` or `k` member. auth-server reads neither, but a document holding a private key
+  has leaked it;
+- `authorization_code` among its `grant_types` and `code` among its `response_types`, where
+  they're there. `refresh_token` among its grant types gives the client refresh tokens.
+
+**Response** (200 OK):
+```json
+{
+  "client_id": "8c2f0e1d4b5a49c7a1e2f3d4c5b6a798",
+  "url": "https://claude.ai/oauth/claude-code-client-metadata",
+  "created": true,
+  "changed": true
+}
+```
+
+`client_id` is the client's own ID, which tokens carry; the agent signs in with the URL.
+
+**Error Responses**:
+
+- **400 Bad Request** (a document or parameter refused, saying why)
+- **403 Forbidden** (not on the admin listener, or not from this host)
+- **404 Not Found** (the resource server isn't there, or isn't active)
+- **409 Conflict** (`client_id_documents` is off; or the URL is a resource server's address, or is registered for another
+  resource server at the same address, where a URL and a resource would name two clients; or
+  an active client in the resource server's organization already has the code name the new
+  client would take, `doc-` and 32 hex digits)
+- **500 Internal Server Error** (the server failed; nothing is left made)
+
+**Example**:
+```bash
+url=https://claude.ai/oauth/claude-code-client-metadata
+curl -s "$url" |
+  ./auth-server --admin POST "/api/admin/client-documents?url=$url&resource_server_id=<id>&any_user=true" -
+```
+
+A document that changes is registered again the same way, and a scheduled job can do it.
+
+---
+
+### DELETE /api/admin/client-documents
+
+Withdraw an agent's registration for a resource server, on the admin listener only. This is the
+operator's "no" to a registration's "yes", for when the operator stops vouching for the
+publisher or the registration was made in error. A tenant can't undo it, as a tenant could undo
+deactivating the client. In one transaction:
+- the document's redirect URIs are removed, so nothing signs in through the client, whatever its
+  active flag says;
+- its codes not yet exchanged are spent, so a code issued just before is refused at `/token`
+  afterwards, as a replayed one is;
+- every grant any user holds for it is revoked: refresh tokens and the access tokens issued from
+  them, and the access token of a sign-in that issued no refresh token.
+
+After it, `/token` refuses the registration's codes and refresh tokens, whenever they were made.
+So a sign-in caught in flight by the withdrawal, whose code lands after the transaction spent the
+others, gets at most an access token. Revoked access tokens read as inactive at
+[`POST /introspect`](#post-introspect) and `/userinfo`. A resource server that verifies tokens
+itself accepts one until it expires, which is an hour unless the registration set
+`access_token_ttl_seconds`.
+
+The registration itself stays, so the organization API still guards the client, and registering
+the document again restores its redirect URIs.
+
+**Query Parameters**: `url` and `resource_server_id`, both required.
+
+**Response** (200 OK): how many grants were revoked, and how many codes spent.
+```json
+{
+  "client_id": "8c2f0e1d4b5a49c7a1e2f3d4c5b6a798",
+  "url": "https://claude.ai/oauth/claude-code-client-metadata",
+  "grants_revoked": 3,
+  "codes_voided": 0
+}
+```
+
+**Error Responses**:
+
+- **400 Bad Request** (a parameter missing)
+- **403 Forbidden** (not on the admin listener, or not from this host)
+- **404 Not Found** (the URL isn't registered for that resource server, or no agent is
+  registered on this server)
+- **500 Internal Server Error** (the server failed; nothing is changed)
+
+**Example**:
+```bash
+./auth-server --admin DELETE "/api/admin/client-documents?url=https://claude.ai/oauth/claude-code-client-metadata&resource_server_id=<id>"
 ```
 
 ---
@@ -762,7 +909,8 @@ Body: `organization_id`, `code_name`, `display_name`, `address`, `note` (require
 
 Returns `404` if the organization doesn't exist or the caller doesn't administer it, and `409`,
 naming which, if another active resource server in it has the address or the code name (the
-rule below). Neither makes anything.
+rule below), or if the address is the URL of an MCP agent the operator registered
+([`POST /api/admin/client-documents`](#post-apiadminclient-documents)). None makes anything.
 
 **PUT /api/admin/resource-servers**
 Update resource server.
@@ -775,6 +923,11 @@ given code name. An update that would leave this server active with an address o
 another active server has answers `409`, naming which, and changes nothing. Only reactivating a
 server, or giving an active one another address, can do that: a deactivated server can keep an
 address an active one has taken, and its other changes still save.
+
+An MCP agent registered for a resource server names it by its URL and the server's address, so
+an address change also answers `409`, active server or not, when the new address is a registered
+agent's URL, or when an agent registered for this server is registered for another server at the
+new address: the agent's URL and that address would then name two clients.
 
 Deactivating a resource server stops tokens being issued for it, and from then on its
 outstanding access tokens fail introspection and `/userinfo`. If the server itself only
@@ -826,6 +979,11 @@ The durations follow the same rules as on create. The console's edit form sends 
 TTL back with every change, so a client stored over the access-token limit can't be edited
 there until its TTL is lowered.
 
+A client registered from its document ([`POST /api/admin/client-documents`](#post-apiadminclient-documents)) is the operator's to change, by registering the document again: an update to one answers `409`, unless it only sets `is_active`. Deactivating it
+is how an organization keeps an agent out of its resource server. The operator withdraws one
+with [`DELETE /api/admin/client-documents`](#delete-apiadminclient-documents), which the
+organization can't undo.
+
 In an organization, only one active client may have a given code name. Reactivating a client
 while another active client has its code name answers `409`, and changes nothing.
 
@@ -843,14 +1001,26 @@ Body: `client_id`, `redirect_uri`, `note` (required except note)
 
 The URI must use http or https, in either case (RFC 3986 §3.1), and must not contain a fragment
 (`#`), where the code would land and never reach the client's server (RFC 6749 §3.1.2); either
-answers `400`. `/authorize` compares a URI exactly, so a client sends it as registered. URIs
-registered before the fragment rule aren't rechecked. Plain http is allowed to any host: it
+answers `400`. `/authorize` compares a URI exactly, so a client sends it as registered, with
+one exception: a loopback URI, `http://` and `127.0.0.1`, `[::1]` or `localhost` spelled just so,
+matches on any port, since a native app picks its port when it runs (RFC 8252 §7.3). Register
+it with no port, or any one, and everything but the port must still match. Any program on
+the computer could be listening on a port the client didn't register, so for a public client
+a sign-in there asks the user first: a page names the client, warns that nothing can prove
+which program finishes the sign-in, and offers Allow and Deny (RFC 8252 §8.6). A URI
+registered without a port registers none, so every sign-in through it is asked, port 80
+included. That holds for an http URI to this computer in any spelling a browser reads so
+(`LOCALHOST`, `app.localhost`, `127.1`), though only the three plain spellings match on any
+port. A name only DNS sends to this computer, such as `lvh.me`, can't be told apart. A URI
+registered with the very port the app uses is asked nothing there. URIs registered
+before the fragment rule aren't rechecked. Plain http is allowed to any host: it
 exposes the code and state on the wire to that client's own users only, PKCE keeps a code seen
 there from being redeemed, and it's the client deployer's call. (OAuth 2.1 and RFC 9700 §2.6
 would allow it only to localhost.)
 
 Returns `404` if the client doesn't exist or isn't in an organization the caller administers.
-A URI the client already has answers `200` `{"message": "Redirect URI already registered;
+A client registered from its document ([`POST /api/admin/client-documents`](#post-apiadminclient-documents)) is the operator's to change, by registering the document again: adding a redirect URI to one answers `409`, since its redirect URIs are its
+document's. A URI the client already has answers `200` `{"message": "Redirect URI already registered;
 nothing changed"}`, so a setup script can run twice; a `note` sent with it isn't saved. To
 change a URI's note, remove the URI and add it again.
 
@@ -884,7 +1054,8 @@ Link client to resource server (grant access).
 Body: `client_id`, `resource_server_id` (both required)
 
 Linking a pair that is already linked succeeds. Returns `404` if either side doesn't exist,
-they are in different organizations, or the caller doesn't administer them.
+they are in different organizations, or the caller doesn't administer them. A client registered from its document ([`POST /api/admin/client-documents`](#post-apiadminclient-documents)) is the operator's to change, by registering the document again: linking or
+unlinking one answers `409`, since its one resource server is its registration.
 
 A client that sends no `resource` falls back on its one link, so a second link makes its code
 exchanges and refreshes answer `invalid_target`. The bundled library and the console's own client
@@ -957,19 +1128,23 @@ or is already revoked. Success means an active key was revoked by this call.
 
 API key management for confidential client authentication.
 
+<a id="client-keys"></a>
 **POST /api/admin/client-keys**
 Create new client API key (confidential clients only).
 
 Body:
 - `client_id` (required) - Client UUID (must be confidential type)
-- `secret` (optional) - User-provided secret (if omitted, generates secure 32-byte token)
+- `secret` (optional) - User-provided secret. If omitted, one is generated: `<key id>.<random>`,
+  32 random bytes after the key's ID, so the secret alone names its key ([Client authentication](#client-authentication))
 - `note` (optional) - Description
 
 Response: Same format as resource server keys (with generated secret shown once, 
     or confirmation message for user-provided)
 
 Returns `409` if the client doesn't exist, isn't the caller's, or isn't confidential; no key
-is created and no secret is returned.
+is created and no secret is returned. A client registered from its document
+([`POST /api/admin/client-documents`](#post-apiadminclient-documents)) answers `409` saying so:
+it's public, and the operator's to change.
 
 **GET /api/admin/client-keys**
 List client API keys.
@@ -1190,10 +1365,39 @@ curl -X POST http://localhost:8080/login \
 
 OAuth2 token endpoint (RFC 6749 Section 3.2). Exchanges authorization codes or refresh tokens for access tokens.
 
+A `client_id` that is a URL ([A client ID that is a URL](#a-client-id-that-is-a-url)) is found
+through the credential: the code's or the refresh token's client must be the one that URL is
+registered as, or the grant is `invalid_grant`. Such a client authenticates with nothing: a
+`client_secret`, a `client_key_id` or an `Authorization` header is `invalid_client` (401), as
+the Client ID Metadata Document draft requires. It has `authorization_code` and `refresh_token`
+only, and `resource` works as for any client. An agent uses its URL: its own client ID is
+`invalid_client` here, with the setting on or off, since only the URL's path checks that the
+registration still stands. A withdrawn registration's code or refresh token is
+`invalid_grant`. With `client_id_documents` off, a URL is `invalid_client` too: no agent signs
+in or refreshes while it's off, and its grants hold for when it's on again. Access tokens
+already issued stay valid until they expire.
+
 **Supported Grant Types**:
 - `authorization_code` - Exchange authorization code for tokens
 - `refresh_token` - Refresh access token
 - `client_credentials` - Machine-to-machine authentication
+
+#### Client authentication
+
+A confidential client authenticates by any of these, at `/token` and `/revoke`, one per
+request (RFC 6749 Section 2.3):
+- **`client_secret_basic`**: `Authorization: Basic base64(client_id ":" client_secret)`, each
+  part URL-encoded first (RFC 6749 Section 2.3.1), which the server decodes. `client_id` can
+  then be left out of the form; if it's there, it must be the same.
+- **`client_secret_post`**: `client_id` and `client_secret` in the form.
+- **`client_key_id` and `client_secret` in the form**: this server's own form, which any key
+  works with.
+
+A generated secret ([`POST /api/admin/client-keys`](#client-keys)) begins with its key's ID,
+`<key id>.<random>`, so the two standard methods find the key from the secret alone. A secret
+the caller chose has no such prefix, and needs `client_key_id`. Basic credentials alongside a
+`client_secret` in the form are `invalid_request`; ones that don't decode, or don't match, are
+`invalid_client` (401).
 
 **Token Format**:
 - **Access tokens**: ES256-signed JWTs (JSON Web Tokens) with cryptographic signatures
@@ -1393,14 +1597,20 @@ OAuth2 authorization endpoint (RFC 6749 Section 3.1). Initiates authorization co
 **Prerequisites**:
 - User must be authenticated (valid session cookie)
 - Client must be registered and active
-- redirect_uri must be registered for the client
+- redirect_uri must be registered for the client: exactly, except that a loopback redirect URI
+  matches one registered with any port, or none (see [Client Redirect URIs](#client-redirect-uris))
 - MFA completed if required by client OR if user opts to always require MFA (and has a confirmed MFA method)
 
 **Success Response** (302 Found):
 ```http
 HTTP/1.1 302 Found
-Location: https://app.example.com/callback?code=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...&state=abc123
+Location: https://app.example.com/callback?code=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...&state=abc123&iss=https%3A%2F%2Fauth.example.com
 ```
+
+Every response that goes to the redirect_uri, an error's included, ends with `iss`: the
+server's issuer (RFC 9207), as `/.well-known/oauth-authorization-server` names it, so a client
+that talks to several authorization servers can tell whose response it is. The redirects to
+`/login` don't carry it.
 
 **Error Responses**:
 
@@ -1416,7 +1626,7 @@ Location: /login?mfa_step=1&return=%2Fauthorize%3Fresponse_type%3Dcode%26client_
 
 - **302 Found** (MFA required but no methods enrolled — redirects with OAuth2 error):
 ```http
-Location: https://app.example.com/callback?error=access_denied&error_description=MFA%20required%20but%20no%20methods%20enrolled
+Location: https://app.example.com/callback?error=access_denied&error_description=MFA%20required%20but%20no%20methods%20enrolled&iss=https%3A%2F%2Fauth.example.com
 ```
 
 - **400 Bad Request** (missing response_type, client_id or redirect_uri — pre-trust, no redirect):
@@ -1431,18 +1641,61 @@ Location: https://app.example.com/callback?error=access_denied&error_description
 
 - **302 Found** (post-trust validation error — redirects with OAuth2 error):
 ```http
-Location: https://app.example.com/callback?error=invalid_request&error_description=Invalid%20authorization%20request&state=abc123
+Location: https://app.example.com/callback?error=invalid_request&error_description=Invalid%20authorization%20request&state=abc123&iss=https%3A%2F%2Fauth.example.com
 ```
 
 - **302 Found** (the server failed, after the redirect_uri was trusted — redirects with OAuth2 error, and a retry may work):
 ```http
-Location: https://app.example.com/callback?error=server_error&error_description=The%20server%20failed%3B%20try%20again&state=abc123
+Location: https://app.example.com/callback?error=server_error&error_description=The%20server%20failed%3B%20try%20again&state=abc123&iss=https%3A%2F%2Fauth.example.com
 ```
 
 - **500 Internal Server Error** (the server failed before the redirect_uri could be trusted — no redirect):
 ```json
 {"error": "Internal server error"}
 ```
+
+#### A client ID that is a URL
+
+With `client_id_documents` on, `client_id` may be the `https` URL of an MCP agent's client
+document that the operator registered for a resource server
+([`POST /api/admin/client-documents`](#post-apiadminclient-documents)). The request must then
+name `resource`, the resource server's `address`: the URL and the resource name the
+registration. `redirect_uri` must be one of the document's, exactly, or a loopback one on any
+port. The agent's client UUID can't sign in on its own, since it has no redirect URIs of the
+ordinary kind.
+
+Every such sign-in asks the user. Once the user is signed in, `/authorize` answers **200** with
+a consent page. It leads with the client ID's host, which is what the operator registered. It
+shows the document's `client_name` labeled as the app's own name for itself, and where the
+sign-in finishes: the redirect URI's host, or, for a loopback or custom-scheme redirect URI, a
+program on this computer, with a warning that nothing can prove which. Then come the resource
+server and the scopes asked for.
+
+Allow and Deny are links back to the same request with `consent=<token>` appended. The token
+holds for this browser's session, this exact request and ten minutes. It must be the request's
+last parameter, and its only `consent`, and the request must come from a click: `Sec-Fetch-Site: same-origin` and
+`Sec-Fetch-User: ?1`, with no `Sec-Purpose`, which current browsers send on a user's click and
+not on a script's navigation or a prefetch. Allow answers with a code as usual; Deny with
+`error=access_denied`. A second click on Allow within the ten minutes gets a second code, for
+the same client, redirect URI and PKCE challenge, so only the verifier the first one needs can
+redeem it.
+
+In the browser, Allow and Deny stay inert until the page has been in front of the user: its
+window visible and focused for a third of a second, then a pointer movement, a touch or a key
+press. Leaving the page or its window losing focus starts that over. A double-click begun on
+another page, whose second click would land here as this page appears, then finds them inert
+(`static/js/consent-arm.js`). Without script, they work as plain links.
+
+- **400 Bad Request**, a page, and no redirect: the URL and the resource name no active
+  registration. Nothing vouches for its redirect URI, so the page says the app isn't registered
+  here.
+- **400 Bad Request** (JSON): `resource` missing, a `consent` parameter that isn't last or comes
+  twice, one without a click, or a token that's out of date, tampered with, or another
+  session's or request's.
+- **500 Internal Server Error**: the lookup failed, or two registrations answered for the pair,
+  which registration and the organization API keep from happening.
+
+With the setting off, a URL `client_id` is an unknown client.
 
 **Authorization Code**:
 - Format: Stateless JWT signed with HMAC-SHA256
@@ -1456,6 +1709,52 @@ Location: https://app.example.com/callback?error=server_error&error_description=
 ```bash
 # Redirect user to authorization endpoint (after login)
 http://localhost:8080/authorize?response_type=code&client_id=555e5478e10b41c4a554098765432100&redirect_uri=https://app.example.com/callback&scope=read+write&state=xyz789&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256
+```
+
+---
+
+### GET /.well-known/oauth-authorization-server
+
+Authorization server metadata (RFC 8414): where this server's endpoints are and what it
+supports, for clients that find it from its issuer, as MCP clients do. It follows from
+`server_host` alone (the issuer is `public_base_url`: `https://` and the host, or
+`http://localhost:<port>` for a server named `localhost`), so it's built once and served from
+memory.
+
+**Response** (200 OK, `Cache-Control: max-age=3600, public`):
+```json
+{
+  "issuer": "https://auth.example.com",
+  "authorization_endpoint": "https://auth.example.com/authorize",
+  "token_endpoint": "https://auth.example.com/token",
+  "jwks_uri": "https://auth.example.com/.well-known/jwks.json",
+  "revocation_endpoint": "https://auth.example.com/revoke",
+  "introspection_endpoint": "https://auth.example.com/introspect",
+  "response_types_supported": ["code"],
+  "response_modes_supported": ["query"],
+  "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+  "code_challenge_methods_supported": ["S256"],
+  "token_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
+  "revocation_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
+  "authorization_response_iss_parameter_supported": true
+}
+```
+
+With `client_id_documents` on, it also says `"client_id_metadata_document_supported": true`, which
+MCP clients read to decide whether to send their document's URL as `client_id`. Only a URL the
+operator registered signs in ([A client ID that is a URL](#a-client-id-that-is-a-url)): auth-server
+never fetches one.
+
+It lists only what a client following the standards can use. A public client sends no secret
+(`none`); a confidential one sends its secret by HTTP Basic or in the form
+([Client authentication](#client-authentication)), and `client_key_id` is this server's own
+addition, which needs no name here. Introspection's credentials are a resource server's, as
+[`POST /introspect`](#post-introspect) describes; leaving its methods out of the document says
+exactly that, "determined by other means" (RFC 8414 Section 2).
+
+**Example**:
+```bash
+curl http://localhost:8080/.well-known/oauth-authorization-server
 ```
 
 ---
@@ -1510,6 +1809,12 @@ curl http://localhost:8080/.well-known/jwks.json
 ### POST /revoke
 
 OAuth2 token revocation endpoint (RFC 7009). Allows clients to revoke access or refresh tokens.
+
+A `client_id` that is a URL ([A client ID that is a URL](#a-client-id-that-is-a-url)) is found
+through the token, as at [`POST /token`](#post-token). A token that isn't that URL's client's is
+answered as any token that isn't the client's: 200, with nothing revoked. Revoking only takes
+access away, so an agent may revoke its tokens by its URL or its client ID, with
+`client_id_documents` on or off, and after its registration is withdrawn.
 
 **Security**: Confidential clients must authenticate (`client_key_id` + `client_secret`). Public
 clients identify themselves with `client_id` alone — they hold no secret, and requiring one would
@@ -1714,6 +2019,50 @@ curl http://localhost:8080/userinfo \
 
 ---
 
+## Protecting an MCP Server
+
+An MCP server is a resource server here. An MCP client (an AI app acting for its user) finds
+auth-server through the MCP server, reads [the metadata](#get-well-knownoauth-authorization-server),
+and signs its user in with the authorization code flow and PKCE. The MCP server's part:
+
+1. **Register it** as a resource server whose `address` is the MCP server's canonical URL, as
+   clients send it in `resource` (RFC 8707), such as `https://mcp.example.com/mcp`. `/token`
+   compares it character for character, so leave off a trailing slash the URL doesn't have.
+2. **Publish Protected Resource Metadata** (RFC 9728) on the MCP server, at
+   `/.well-known/oauth-protected-resource`, with the server's path appended when it isn't at the
+   root (`https://mcp.example.com/.well-known/oauth-protected-resource/mcp`):
+   ```json
+   {
+     "resource": "https://mcp.example.com/mcp",
+     "authorization_servers": ["https://auth.example.com"]
+   }
+   ```
+   `resource` is the resource server's `address`, exactly, and `authorization_servers` holds
+   auth-server's issuer.
+3. **Challenge a request without a good token** with `401` and
+   `WWW-Authenticate: Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"`,
+   adding `scope="..."` when the operation needs particular scopes. A token without a scope the
+   operation needs gets `403` and
+   `WWW-Authenticate: Bearer error="insufficient_scope", scope="...", resource_metadata="..."`.
+4. **Check every token**: its ES256 signature against
+   [`/.well-known/jwks.json`](#get-well-knownjwksjson), `iss` equal to the issuer, `aud` equal to
+   the resource server's ID, and `exp`; or ask [`POST /introspect`](#post-introspect), which also
+   sees revocation. Refuse a token issued for another resource server, and never pass one on to
+   another API: a call there needs a token of its own.
+
+**An MCP client that takes a client ID** signs in with one the operator creates: a public
+client with the `authorization_code` grant, linked to the MCP server's resource server. A
+desktop client listens on a port it picks when it runs, so register its redirect URI without
+a port and it matches any (see [Client Redirect URIs](#client-redirect-uris)). Each such sign-in
+then asks the user first, on a page that names the client, since nothing can prove which
+program is listening on that port. Claude Code, given `--client-id`, calls back to
+`http://localhost/callback` on its own port. Several apps can share one such client, with every
+redirect URI they use, but then auth-server can't tell them apart: the page names the one
+client whichever app is signing in, and revoking or deactivating the client cuts off all of
+them. A client of their own each keeps them apart.
+
+---
+
 ## User Account Endpoints (Session Auth)
 
 User profile and settings endpoints. Require valid browser session cookie from POST /login.
@@ -1754,6 +2103,11 @@ Get current user's profile information.
 | has_mfa                  | boolean | True if user has at least one confirmed MFA method |
 | require_mfa              | boolean | True if user opted in to enforce MFA on themselves |
 | allow_passwordless_login | boolean | True if user allows login via emailed link         |
+| client_id_documents      | boolean | Present, true, only while the server's `client_id_documents` is on |
+
+`client_id_documents` tells the account page to offer Connected Apps. A server without agents
+sends the response without it, and the page then makes no request for them; with it, the page
+asks for the list only when the user opens that section.
 
 **Error Response** (401 Unauthorized):
 ```json
@@ -1974,6 +2328,68 @@ curl -X DELETE http://localhost:8080/api/user/emails \
   -H "Content-Type: application/json" \
   -d '{"email": "alice.work@company.com"}'
 ```
+
+---
+
+### GET /api/user/connected-apps
+
+The MCP agents the current user has connected: those signed in with their document's URL
+([A client ID that is a URL](#a-client-id-that-is-a-url)) that the user holds a live refresh
+token for. A refresh token is live when it isn't revoked, isn't expired, and is the newest of
+its grant. The account page lists them.
+
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
+
+**Success Response** (200 OK):
+```json
+{
+  "connected_apps": [
+    {
+      "client_id": "8c2f0e1d4b5a49c7a1e2f3d4c5b6a798",
+      "url": "https://claude.ai/oauth/claude-code-client-metadata",
+      "client_name": "Claude Code",
+      "resource_server": "Example MCP",
+      "connected_at": 1763800000
+    }
+  ]
+}
+```
+
+`url`'s host is who the operator registered; `client_name` is the app's own name for itself.
+`connected_at` is when the user first connected the app: the Unix time its oldest live grant
+began, which a refresh doesn't move. At most 100 are listed, the oldest first.
+
+---
+
+### DELETE /api/user/connected-apps
+
+Disconnect an MCP agent: revoke every grant the current user holds for it, with its refresh
+tokens and the access tokens issued from them. The agent signs in again only through a new
+consent.
+
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
+
+**Request Body**:
+```json
+{
+  "client_id": "8c2f0e1d4b5a49c7a1e2f3d4c5b6a798"
+}
+```
+
+**Success Response** (200 OK):
+```json
+{
+  "message": "App disconnected"
+}
+```
+
+**Error Responses**:
+- **400 Bad Request** (no `client_id`, or not hex)
+- **404 Not Found** (not an agent signed in by its URL: other clients' tokens end at their own
+  sign-out or revocation)
+- **500 Internal Server Error** (the server failed; nothing is revoked)
+
+Idempotent: an agent with no grant left answers 200 as well.
 
 ---
 

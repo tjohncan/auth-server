@@ -67,20 +67,27 @@ static int json_escape_string(const char *input, char *output, size_t output_len
  *
  * Deliberately narrower than RFC 8259 — no \uXXXX, no \b, no \f — and narrower
  * than json_unescape() in util/json.c, which handles all three. That is safe
- * only because of two things, both of which must hold for it to stay safe:
+ * because of two things, both of which must hold for it to stay safe:
  * json_escape_string() above refuses to encode any claim that would need those
- * sequences, and production callers reach this function only after the payload's
- * HMAC has been verified (crypto_hmac_compare, jwt_decode_auth_request_with_secret),
- * so the only payloads parsed here are ones this file produced. Widening the
+ * sequences, and the decoders reach this function only after the payload's HMAC
+ * has been verified (crypto_hmac_compare, jwt_decode_auth_request_with_secret),
+ * so the only claims they return are ones this file produced. Widening the
  * escape side without widening this one reintroduces mint-but-never-redeem
  * tokens.
+ *
+ * One caller parses a payload it hasn't verified: jwt_peek_auth_request_client_id,
+ * which /token calls on whatever a URL client sends as its code, before any
+ * authentication. It reads only the client ID, which picks the client whose
+ * document URL is compared, and the exchange then verifies the code in full, so
+ * a forged payload gains nothing. What it relies on here is memory safety alone.
  *
  * Note that the boundary is custody of the signing secret, not well-formedness:
  * anything holding the key can author arbitrary payload bytes and they will
  * clear the gate. test/fuzz/fuzz_jwt.c does exactly that on purpose — it owns a
- * fixed secret and signs fuzzer-authored payloads — because memory safety here
- * has to hold for any bytes at all, independent of the argument above. That is
- * what the jwt corpus under ASan+UBSan establishes.
+ * fixed secret and signs fuzzer-authored payloads, and hands the same token and
+ * the raw input to the peek — because memory safety here has to hold for any
+ * bytes at all, independent of the argument above. That is what the jwt corpus
+ * under ASan+UBSan establishes.
  */
 static int json_unescape_string(const char *input, char *output, size_t output_len) {
     size_t out_pos = 0;
@@ -860,6 +867,26 @@ int jwt_decode_auth_request(const char *token,
 
     log_info("Auth request JWT validation failed with both current and prior secrets");
     return -1;
+}
+
+int jwt_peek_auth_request_client_id(const char *token, unsigned char *out_client_id) {
+    if (!token || !out_client_id) return -1;
+    const char *payload_b64 = strchr(token, '.');
+    if (!payload_b64) return -1;
+    payload_b64++;
+    const char *end = strchr(payload_b64, '.');
+    size_t len = end ? (size_t)(end - payload_b64) : 0;
+    unsigned char payload_json[2048];
+    if (len == 0 || len > 4 * (sizeof(payload_json) / 3)) return -1;
+    int n = crypto_base64url_decode(payload_b64, len, payload_json, sizeof(payload_json) - 1);
+    if (n <= 0) return -1;
+    payload_json[n] = '\0';
+    char client_id_hex[65];
+    if (parse_json_string((const char *)payload_json, "client_id", client_id_hex,
+                          sizeof(client_id_hex)) != 0) {
+        return -1;
+    }
+    return hex_to_bytes(client_id_hex, out_client_id, 16) == 0 ? 0 : -1;
 }
 
 /* Helper: Decode auth request JWT with a specific secret */

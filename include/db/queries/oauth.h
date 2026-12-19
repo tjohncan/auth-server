@@ -45,9 +45,23 @@ int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
                         oauth_client_info_t *out_client);
 
 /*
+ * oauth_client_lookup, with the client's document URL from the same row in out_url ("" if
+ * it has none): what a URL client's token request compares its client_id with, in the one
+ * query a hex client's lookup costs. out_listed (may be NULL) says whether the document
+ * still lists a redirect URI: a withdrawn registration lists none, since registering takes
+ * at least one. It's 0 for a client with no document.
+ *
+ * Returns: as oauth_client_lookup
+ */
+int oauth_client_lookup_with_url(db_handle_t *db, const unsigned char *client_id,
+                                 oauth_client_info_t *out_client, char *out_url, size_t url_size,
+                                 int *out_listed);
+
+/*
  * Validate redirect URI is registered for client
  *
- * Performs exact string match validation.
+ * Performs exact string match validation: whether the client has this exact URI,
+ * as registration asks. /authorize asks oauth_redirect_uri_allowed instead.
  * OAuth2 security requirement: no wildcard matching allowed.
  *
  * Parameters:
@@ -59,6 +73,29 @@ int oauth_client_lookup(db_handle_t *db, const unsigned char *client_id,
  */
 int oauth_redirect_uri_validate(db_handle_t *db, long long client_pin,
                                  const char *redirect_uri);
+
+/*
+ * Whether /authorize may send a code to this redirect URI: the exact match first,
+ * then, for a loopback redirect URI (redirect_uri_is_loopback) only, one of the
+ * client's registered with any port, or none (RFC 8252 Section 7.3). Nothing else
+ * about it may differ.
+ *
+ * Returns: 1 if registered exactly, 2 if it reaches a port on this computer the client
+ * didn't register: a loopback URI matched on another port, or an http URI to this computer
+ * in any spelling (redirect_uri_portless_on_this_computer) registered without a port, which
+ * a browser sends to port 80 (any program on the computer could be listening, so a public
+ * client's user is asked), 0 if not allowed, -1 on error
+ */
+int oauth_redirect_uri_allowed(db_handle_t *db, long long client_pin,
+                               const char *redirect_uri);
+
+/*
+ * A client's display name, for the page that asks the user about a sign-in.
+ *
+ * Returns: 0 found, 1 no such client, -1 on error
+ */
+int oauth_client_display_name(db_handle_t *db, long long client_pin,
+                              char *out, size_t out_size);
 
 /*
  * Check if a user account is linked to a client (client_user membership)
@@ -502,6 +539,30 @@ int oauth_revoke_token(db_handle_t *db,
                        const char *token,
                        const char *token_type_hint,
                        long long client_pin);
+
+/*
+ * Revoke every grant a user holds for a client, as when the user disconnects an app:
+ * each grant's refresh tokens and the access tokens issued from them (revoke_grant), in
+ * one transaction.
+ *
+ * Returns: how many grants were revoked (0 if the user held none), or -1 on error
+ */
+int oauth_revoke_user_client_grants(db_handle_t *db, long long user_account_pin,
+                                    long long client_pin);
+
+/*
+ * Cut every credential any user holds for a client, or is about to, inside the caller's
+ * transaction, as when the operator withdraws an agent's registration:
+ * - its unexchanged codes are spent, so a later exchange is refused as a replay;
+ * - every grant is revoked: each grant's refresh tokens and the access tokens issued from
+ *   them (revoke_grant), and any live access token from a sign-in that issued no refresh
+ *   token.
+ *
+ * Returns: 0, with out_grants and out_codes set to how many grants were revoked and codes
+ * spent, or -1 on error (the caller rolls back)
+ */
+int oauth_revoke_client_credentials_in(db_handle_t *db, long long client_pin,
+                                       int *out_grants, int *out_codes);
 
 /*
  * Revoke entire token chain from replay attack detection

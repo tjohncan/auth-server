@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <regex.h>
+#include <arpa/inet.h>
 
 /* Well-formed UTF-8, so what's stored can always be sent back as JSON */
 static int utf8_ok(const char *value, const char *what, char *error_msg, size_t error_len) {
@@ -424,6 +425,173 @@ int validate_redirect_uri(const char *uri, char *error_msg, size_t error_len) {
     }
 
     return 0;
+}
+
+/*
+ * A loopback redirect URI's parts around its port: the scheme and host, and what
+ * follows the port. Strict on purpose: exactly http://, then one of the three hosts,
+ * then optionally ':' and 1 to 5 digits, then '/', '?' or the end. No case folding,
+ * and no other spelling of an address, so nothing that only resembles one (a longer
+ * host, userinfo, an encoded dot) is loopback here: it gets the exact match only.
+ *
+ * Returns: 1 with host_end (the length of scheme and host) and rest (what follows
+ * the port) set, or 0 if uri isn't loopback-shaped
+ */
+static int loopback_parts(const char *uri, size_t *host_end, const char **rest) {
+    static const char *const hosts[] = { "127.0.0.1", "[::1]", "localhost" };
+    if (strncmp(uri, "http://", 7) != 0) return 0;
+    const char *host = uri + 7;
+    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); i++) {
+        size_t n = strlen(hosts[i]);
+        if (strncmp(host, hosts[i], n) != 0) continue;
+        const char *p = host + n;
+        if (*p == ':') {
+            size_t digits = strspn(p + 1, "0123456789");
+            if (digits == 0 || digits > 5) return 0;
+            p += 1 + digits;
+        }
+        if (*p != '\0' && *p != '/' && *p != '?') return 0;
+        *host_end = (size_t)(host + n - uri);
+        *rest = p;
+        return 1;
+    }
+    return 0;
+}
+
+int redirect_uri_is_loopback(const char *uri) {
+    size_t host_end;
+    const char *rest;
+    return uri && loopback_parts(uri, &host_end, &rest);
+}
+
+int redirect_uri_loopback_match(const char *presented, const char *registered) {
+    size_t presented_end, registered_end;
+    const char *presented_rest, *registered_rest;
+    if (!presented || !registered ||
+        !loopback_parts(presented, &presented_end, &presented_rest) ||
+        !loopback_parts(registered, &registered_end, &registered_rest)) {
+        return 0;
+    }
+    return presented_end == registered_end &&
+           memcmp(presented, registered, presented_end) == 0 &&
+           strcmp(presented_rest, registered_rest) == 0;
+}
+
+/* An IPv4 address as a browser reads a host (the WHATWG URL Standard's IPv4 parser): one
+   to four numbers joined by dots, each decimal, 0x-led hex or 0-led octal, the last filling
+   the bytes the others leave. So 127.1, 0x7f.1 and 2130706433 are all 127.0.0.1. 1 with
+   *out set, or 0 if the host's first n bytes aren't one. */
+static int browser_ipv4(const char *host, size_t n, unsigned long long *out) {
+    unsigned long long part[4];
+    int parts = 0;
+    size_t i = 0;
+    for (;;) {
+        if (parts == 4) return 0;
+        int base = 10;
+        if (n - i >= 2 && host[i] == '0' && (host[i + 1] == 'x' || host[i + 1] == 'X')) {
+            base = 16;
+            i += 2;
+        } else if (n - i >= 2 && host[i] == '0' && host[i + 1] != '.') {
+            base = 8;
+            i += 1;
+        }
+        unsigned long long value = 0;
+        size_t digits = 0;
+        for (; i < n && host[i] != '.'; i++, digits++) {
+            int c = (unsigned char)host[i], digit;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (base == 16 && (c | 0x20) >= 'a' && (c | 0x20) <= 'f') digit = (c | 0x20) - 'a' + 10;
+            else return 0;
+            if (digit >= base) return 0;
+            value = value * (unsigned)base + (unsigned)digit;
+            if (value > 0xFFFFFFFFULL) return 0;
+        }
+        if (digits == 0 && base == 10) return 0;  /* an empty part; "0x" alone is 0 */
+        part[parts++] = value;
+        if (i == n) break;
+        if (++i == n) return 0;  /* a dot with nothing after it */
+    }
+    for (int k = 0; k < parts - 1; k++) {
+        if (part[k] > 255) return 0;
+    }
+    if (part[parts - 1] >= 1ULL << (8 * (5 - parts))) return 0;
+    unsigned long long address = part[parts - 1];
+    for (int k = 0; k < parts - 1; k++) address |= part[k] << (24 - 8 * k);
+    *out = address;
+    return 1;
+}
+
+/* Whether a host names this computer: localhost or a name under it (RFC 6761), or an IP
+   address that reaches it, however it's spelled: 127.0.0.0/8 or 0.0.0.0, and in IPv6 ::1,
+   ::, or one of those IPv4 addresses mapped (::ffff:127.0.0.1). A trailing dot names the
+   same host. */
+int host_is_this_computer(const char *host) {
+    size_t n = strlen(host);
+    if (n > 0 && host[n - 1] == '.') n--;
+    if ((n == 9 && strncasecmp(host, "localhost", 9) == 0) ||
+        (n > 10 && strncasecmp(host + n - 10, ".localhost", 10) == 0)) {
+        return 1;
+    }
+    unsigned long long ipv4;
+    if (n > 0 && browser_ipv4(host, n, &ipv4)) return (ipv4 >> 24) == 127 || ipv4 == 0;
+    char literal[INET6_ADDRSTRLEN];
+    unsigned char a[16];
+    if (n < 2 || host[0] != '[' || host[n - 1] != ']' || n - 2 >= sizeof(literal)) return 0;
+    memcpy(literal, host + 1, n - 2);
+    literal[n - 2] = '\0';
+    if (inet_pton(AF_INET6, literal, a) != 1) return 0;
+    static const unsigned char zeros[15] = { 0 };
+    static const unsigned char mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+    if (memcmp(a, zeros, 15) == 0) return a[15] <= 1;  /* :: or ::1 */
+    if (memcmp(a, mapped, 12) != 0) return 0;
+    return a[12] == 127 || (a[12] | a[13] | a[14] | a[15]) == 0;
+}
+
+int redirect_uri_portless_on_this_computer(const char *uri) {
+    if (!uri || strncasecmp(uri, "http://", 7) != 0) return 0;
+    /* The authority, as a browser reads it: after every '/' and backslash (92) that follow
+       "http:", which it skips, so http:///localhost/ is localhost; ending at '/', '?', '#',
+       or a backslash, which it reads as '/' in an http URL. The host follows its last '@',
+       and ends at a ':' outside an IPv6 literal's brackets. */
+    static const char slashes[] = { '/', 92, 0 };
+    static const char stop[] = { '/', '?', '#', 92, 0 };
+    const char *authority = uri + 5 + strspn(uri + 5, slashes);
+    size_t len = strcspn(authority, stop);
+    const char *host = authority;
+    for (size_t i = 0; i < len; i++) {
+        if (authority[i] == '@') host = authority + i + 1;
+    }
+    size_t host_len = len - (size_t)(host - authority);
+    const char *close = host_len > 0 && host[0] == '[' ? memchr(host, ']', host_len) : NULL;
+    const char *from = close ? close : host;
+    const char *colon = memchr(from, ':', host_len - (size_t)(from - host));
+    if (colon && colon + 1 < host + host_len) return 0;  /* it names a port */
+    size_t name_len = colon ? (size_t)(colon - host) : host_len;
+
+    /* Percent-decoded, as a browser decodes a host */
+    char name[256];
+    size_t n = 0;
+    for (size_t i = 0; i < name_len; i++) {
+        if (n + 1 >= sizeof(name)) return 0;
+        if (host[i] == '%' && i + 2 < name_len &&
+            isxdigit((unsigned char)host[i + 1]) && isxdigit((unsigned char)host[i + 2])) {
+            char hex[3] = { host[i + 1], host[i + 2], 0 };
+            name[n++] = (char)strtol(hex, NULL, 16);
+            i += 2;
+        } else {
+            name[n++] = host[i];
+        }
+    }
+    name[n] = 0;
+    if (n == 0 || strlen(name) != n) return 0;  /* empty, or a NUL decoded */
+    /* A browser reads a host with non-ASCII in it through IDNA, which maps many characters
+       to ASCII letters and digits (fullwidth letters spell localhost). Rather than map
+       them, such a host is taken to be able to name this computer: being asked costs a
+       click */
+    for (size_t i = 0; i < n; i++) {
+        if ((unsigned char)name[i] >= 0x80) return 1;
+    }
+    return host_is_this_computer(name);
 }
 
 /* ============================================================================

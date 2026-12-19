@@ -92,6 +92,10 @@ typedef struct {
     /* OAuth2 token limits */
     int max_access_token_ttl_seconds;  /* Maximum TTL for client access tokens (default 59 days) */
 
+    /* Client ID Metadata Documents: URL client IDs the operator has registered, and the
+       metadata saying so (0=off, 1=on; default off) */
+    int client_id_documents;
+
     /* JWT settings */
     int jwt_clock_skew_seconds;  /* Clock skew tolerance for JWT validation (default 0) */
 

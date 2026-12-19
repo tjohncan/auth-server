@@ -14,6 +14,8 @@ void register_routes(Router *router) {
     router_add(router, HTTP_POST, "/api/admin/organizations", admin_create_organization_handler);
     router_add(router, HTTP_POST, "/api/admin/users", admin_create_user_handler);
     router_add(router, HTTP_POST, "/api/admin/org-admins", admin_make_org_admin_handler);
+    router_add(router, HTTP_POST, "/api/admin/client-documents", admin_register_client_document_handler);
+    router_add(router, HTTP_DELETE, "/api/admin/client-documents", admin_withdraw_client_document_handler);
     router_add(router, HTTP_GET, "/api/admin/list-all-organizations", admin_list_all_organizations_handler);
     router_add(router, HTTP_POST, "/api/admin/organization-keys", admin_create_organization_key_handler);
 
@@ -58,6 +60,8 @@ void register_routes(Router *router) {
     router_add(router, HTTP_GET, "/api/user/emails", emails_handler);
     router_add(router, HTTP_POST, "/api/user/emails", add_email_handler);
     router_add(router, HTTP_DELETE, "/api/user/emails", delete_email_handler);
+    router_add(router, HTTP_GET, "/api/user/connected-apps", connected_apps_handler);
+    router_add(router, HTTP_DELETE, "/api/user/connected-apps", delete_connected_app_handler);
     router_add(router, HTTP_POST, "/api/user/emails/set-primary", set_primary_email_handler);
 #ifdef EMAIL_SUPPORT
     router_add(router, HTTP_POST, "/email-verification-token", create_email_verification_token_handler);
@@ -92,6 +96,8 @@ void register_routes(Router *router) {
     router_add(router, HTTP_POST, "/revoke", revoke_handler);
     router_add(router, HTTP_POST, "/introspect", introspect_handler);
     router_add(router, HTTP_GET, "/.well-known/jwks.json", jwks_handler);
+    router_add(router, HTTP_GET, "/.well-known/oauth-authorization-server",
+               authorization_server_metadata_handler);
     router_add(router, HTTP_GET, "/userinfo", userinfo_handler);
 
     /* Invitation endpoints */

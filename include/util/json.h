@@ -196,4 +196,39 @@ void jsonbuf_append_escaped(JsonBuf *jb, const char *src);
  */
 void jsonbuf_free(JsonBuf *jb);
 
+/* ============================================================================
+ * Documents: a whole JSON object, and arrays of strings in it
+ * ============================================================================ */
+
+/*
+ * json_object_valid - Whether text is exactly one well-formed JSON object (RFC 8259),
+ * nested at most 32 deep, whitespace around it allowed. Its own keys must be unique
+ * and spelled without escapes, so every reader of it finds the same one value under
+ * each name: json_get_* read the first, which another parser might not.
+ *
+ * Returns: 1 if it is, 0 if not
+ */
+int json_object_valid(const char *json);
+
+/*
+ * json_get_string_array - Extract an array of strings at a top-level key
+ *
+ * Parameters:
+ *   json       - JSON object to read
+ *   key        - Key to look for
+ *   max        - Most strings to take
+ *   out_values - Output: newly allocated strings, unescaped, when 0 is returned;
+ *                free with json_free_string_array
+ *   out_count  - Output: how many
+ *
+ * Returns: 0 on success (an empty array included); 1 if the key isn't there, or its
+ *          value is null; -1 if its value is anything but an array of strings, holds
+ *          more than max, or holds one json_unescape refuses
+ */
+int json_get_string_array(const char *json, const char *key, int max,
+                          char ***out_values, int *out_count);
+
+/* Free what json_get_string_array returned */
+void json_free_string_array(char **values, int count);
+
 #endif /* UTIL_JSON_H */
