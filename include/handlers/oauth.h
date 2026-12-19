@@ -2,6 +2,7 @@
 #define HANDLERS_OAUTH_H
 
 #include "db/db.h"
+#include "db/queries/oauth.h"
 #include "crypto/signing_keys.h"
 
 /*
@@ -110,7 +111,8 @@ int oauth_authorize(db_handle_t *db,
  *
  * Parameters:
  *   db             - Database handle
- *   client_id      - Client UUID (16 bytes)
+ *   client_row     - The client, as the caller's authentication looked it up
+ *                    (oauth_client_lookup): active, in an active organization
  *   code           - Authorization code from client
  *   redirect_uri   - Redirect URI (must match code's redirect_uri)
  *   code_verifier  - PKCE code verifier (optional for confidential clients, required for public)
@@ -125,7 +127,7 @@ int oauth_authorize(db_handle_t *db,
  *          the code still holds
  */
 int oauth_exchange_authorization_code(db_handle_t *db,
-                                       const unsigned char *client_id,
+                                       const oauth_client_info_t *client_row,
                                        const char *code,
                                        const char *redirect_uri,
                                        const char *code_verifier,
@@ -141,7 +143,8 @@ int oauth_exchange_authorization_code(db_handle_t *db,
  *
  * Parameters:
  *   db             - Database handle
- *   client_id      - Client UUID (16 bytes)
+ *   client_row     - The client, as the caller's authentication looked it up
+ *                    (oauth_client_lookup): active, in an active organization
  *   refresh_token  - Refresh token from client
  *   scope          - Requested scope (optional, must be subset of original)
  *   resource       - Resource server address (RFC 8707, optional - NULL uses client's single linked resource if unambiguous)
@@ -155,7 +158,7 @@ int oauth_exchange_authorization_code(db_handle_t *db,
  *          still holds
  */
 int oauth_refresh_access_token(db_handle_t *db,
-                                const unsigned char *client_id,
+                                const oauth_client_info_t *client_row,
                                 const char *refresh_token,
                                 const char *scope,
                                 const char *resource,

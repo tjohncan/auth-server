@@ -507,27 +507,22 @@ static int issue_access_token(db_handle_t *db, const signing_key_t *signing_key,
 }
 
 int oauth_exchange_authorization_code(db_handle_t *db,
-                                       const unsigned char *client_id,
+                                       const oauth_client_info_t *client_row,
                                        const char *code,
                                        const char *redirect_uri,
                                        const char *code_verifier,
                                        const char *resource,
                                        oauth_token_response_t *out_response) {
-    if (!db || !client_id || !code || !redirect_uri || !out_response) {
+    if (!db || !client_row || !code || !redirect_uri || !out_response) {
         log_error("Invalid arguments to oauth_exchange_authorization_code");
         return -2;
     }
 
     memset(out_response, 0, sizeof(*out_response));
 
-    /* Step 1: Look up client */
-    oauth_client_info_t client;
-    int lookup = oauth_client_lookup(db, client_id, &client);
-    if (lookup != 0) {
-        if (lookup == -2) return -2;  /* logged */
-        log_info("Client not found");
-        return -1;
-    }
+    /* Step 1: The client, as the caller's authentication read it: active, in an active
+       organization. Reading it again would be the same row, one more query. */
+    oauth_client_info_t client = *client_row;
 
     /* Step 1b: Validate grant type */
     if (strcmp(client.grant_type, "authorization_code") != 0) {
@@ -783,26 +778,21 @@ int oauth_exchange_authorization_code(db_handle_t *db,
 }
 
 int oauth_refresh_access_token(db_handle_t *db,
-                                const unsigned char *client_id,
+                                const oauth_client_info_t *client_row,
                                 const char *refresh_token,
                                 const char *scope,
                                 const char *resource,
                                 oauth_token_response_t *out_response) {
-    if (!db || !client_id || !refresh_token || !out_response) {
+    if (!db || !client_row || !refresh_token || !out_response) {
         log_error("Invalid arguments to oauth_refresh_access_token");
         return -2;
     }
 
     memset(out_response, 0, sizeof(*out_response));
 
-    /* Step 1: Look up client */
-    oauth_client_info_t client;
-    int lookup = oauth_client_lookup(db, client_id, &client);
-    if (lookup != 0) {
-        if (lookup == -2) return -2;  /* logged */
-        log_info("Client not found");
-        return -1;
-    }
+    /* Step 1: The client, as the caller's authentication read it (see
+       oauth_exchange_authorization_code) */
+    oauth_client_info_t client = *client_row;
 
     /* Check client issues refresh tokens */
     if (!client.issue_refresh_tokens) {

@@ -566,11 +566,13 @@ HttpResponse *token_handler(const HttpRequest *req) {
                                          "code and redirect_uri required for authorization_code grant");
         }
 
-        /* Authenticate the client before consuming the auth code */
+        /* Authenticate the client before consuming the auth code. The exchange takes the
+           client this reads. */
+        oauth_client_info_t client;
         HttpResponse *auth_err = authenticate_token_client(db, req, client_id, by_url,
                                                             code_url[0] ? code_url : NULL,
                                                             client_key_id_str, client_secret,
-                                                            "authorization_code", NULL);
+                                                            "authorization_code", &client);
         if (auth_err) {
             free(grant_type);
             cleanse_free(code);
@@ -586,7 +588,7 @@ HttpResponse *token_handler(const HttpRequest *req) {
         cleanse_free(client_secret);
 
         oauth_token_response_t token_resp;
-        int rc = oauth_exchange_authorization_code(db, client_id, code, redirect_uri,
+        int rc = oauth_exchange_authorization_code(db, &client, code, redirect_uri,
                                                     code_verifier, resource, &token_resp);
 
         cleanse_free(code);
@@ -653,10 +655,12 @@ HttpResponse *token_handler(const HttpRequest *req) {
             return response_oauth_error(400, "invalid_scope", scope_err);
         }
 
-        /* Authenticate the client before rotating the refresh token */
+        /* Authenticate the client before rotating the refresh token. The refresh takes
+           the client this reads. */
+        oauth_client_info_t client;
         HttpResponse *auth_err = authenticate_token_client(db, req, client_id, by_url, NULL,
                                                             client_key_id_str, client_secret,
-                                                            "refresh_token", NULL);
+                                                            "refresh_token", &client);
         if (auth_err) {
             free(grant_type);
             cleanse_free(refresh_token);
@@ -671,7 +675,7 @@ HttpResponse *token_handler(const HttpRequest *req) {
         cleanse_free(client_secret);
 
         oauth_token_response_t token_resp;
-        int rc = oauth_refresh_access_token(db, client_id, refresh_token, scope, resource, &token_resp);
+        int rc = oauth_refresh_access_token(db, &client, refresh_token, scope, resource, &token_resp);
 
         cleanse_free(refresh_token);
         free(scope);
