@@ -1548,13 +1548,17 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
                                         state[0] ? state : NULL);
     }
 
-    /* Where a sign-in returns to: this request, without a consent it carried. A request too
-       long to return to is refused, never cut short. */
-    char current_url[2048];
+    /* Where a sign-in returns to: this request, without a consent it carried, encoded for
+       the login page's return parameter. A request too long to return to is refused, never
+       cut short, and too long is either its own length or its encoded one: encoding the
+       query again triples each '%', '&' and '=', so a request that fits the first can
+       still overflow the second. */
+    char current_url[2048], encoded_url[4096];
     if (rc == -2 || rc == -3) {
         int n = snprintf(current_url, sizeof(current_url), "%s?%.*s", req->path,
                          (int)query_len, query_string);
-        if (n < 0 || (size_t)n >= sizeof(current_url)) {
+        if (n < 0 || (size_t)n >= sizeof(current_url) ||
+            str_url_encode(encoded_url, sizeof(encoded_url), current_url) < 0) {
             return authorize_error_redirect(redirect_uri, "invalid_request",
                                             "The request is too long to sign in with",
                                             state[0] ? state : NULL);
@@ -1563,14 +1567,7 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
 
     if (rc == -2) {
         /* Not authenticated - redirect to login page */
-        char encoded_url[4096];
         char login_location[4112];  /* encoded_url + "/login?return=" prefix */
-
-        /* URL-encode the return parameter */
-        if (str_url_encode(encoded_url, sizeof(encoded_url), current_url) < 0) {
-            log_error("Failed to URL-encode return parameter");
-            return response_json_error(500, "Internal server error");
-        }
 
         /* Build login redirect with return parameter */
         snprintf(login_location, sizeof(login_location),
@@ -1597,13 +1594,7 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
 
         if (mfa_count > 0) {
             /* User has MFA methods - redirect to login page MFA challenge */
-            char encoded_url[4096];
             char login_location[4128];  /* encoded_url + "/login?mfa_step=1&return=" prefix */
-
-            if (str_url_encode(encoded_url, sizeof(encoded_url), current_url) < 0) {
-                log_error("Failed to URL-encode return parameter");
-                return response_json_error(500, "Internal server error");
-            }
 
             snprintf(login_location, sizeof(login_location),
                      "/login?mfa_step=1&return=%s", encoded_url);
