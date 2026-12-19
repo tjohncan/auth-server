@@ -159,6 +159,8 @@ HTTP endpoint implementations.
 - `mfa_http.c` - HTTP endpoints for MFA operations (TOTP setup/confirm, verify, recover)
 - `rs.c` - Resource servers invite users and manage their access to clients
 - `rs_http.c` - HTTP endpoints for the user provisioning API
+- `client_document.c` - MCP agents' client documents: checking one, the operator's registration
+    and withdrawal, and whether agents sign in on this run (`client_id_documents`)
 - `static.c` - Static file serving for management console
 - `routes.c` - The route table: every API endpoint, by method and exact path
 
@@ -169,8 +171,10 @@ Each handler domain (admin, session, OAuth, MFA, user provisioning) follows the 
 ### 1. Database Query Layer (`src/db/queries/`)
 Entity-based query functions for direct database operations.
 
-- **Files**: `org.c`, `user.c`, `client.c`, `resource_server.c`, `oauth.c`, `mfa.c`, and `secret.c`
-    (a secret hashed again under the configured settings, when it's used)
+- **Files**: `org.c`, `user.c`, `client.c`, `resource_server.c`, `oauth.c`, `mfa.c`,
+    `client_document.c` (agents' registered documents, which `/authorize` and `/token` read for a
+    client ID that is a URL), and `secret.c` (a secret hashed again under the configured settings,
+    when it's used)
 - **Responsibility**: Prepared statements, parameter binding, result extraction
 - **Used by**: Admin handlers, OAuth2 handlers
 - **Design**: Natural keys (code_name, username) instead of internal PINs
@@ -416,6 +420,7 @@ src/
 │       ├── resource_server.c
 │       ├── oauth.c
 │       ├── mfa.c
+│       ├── client_document.c
 │       └── secret.c
 ├── crypto/             # Cryptographic primitives
 │   ├── random.c
@@ -451,6 +456,7 @@ src/
 │   ├── mfa_http.c
 │   ├── rs.c
 │   ├── rs_http.c
+│   ├── client_document.c
 │   ├── routes.c
 │   └── static.c
 └── main.c              # Server entry point
@@ -478,6 +484,7 @@ include/
 │       ├── resource_server.h
 │       ├── oauth.h
 │       ├── mfa.h
+│       ├── client_document.h
 │       └── secret.h
 ├── crypto/
 │   ├── random.h
@@ -504,7 +511,8 @@ include/
 │   ├── session.h
 │   ├── oauth.h
 │   ├── mfa.h
-│   └── rs.h
+│   ├── rs.h
+│   └── client_document.h
 └── handlers.h
 
 test/
