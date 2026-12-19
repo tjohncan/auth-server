@@ -1443,6 +1443,15 @@ HttpResponse *accept_invitation_handler(const HttpRequest *req) {
    cookie marks with the return_to's SHA-256. Elsewhere the link signs in and stops. */
 #define RETURN_COOKIE_NAME "__Host-passwordless-return"
 
+/* What a confirmed link answers: a page that goes on to its one URL, given twice */
+#define CONTINUE_PAGE "<!DOCTYPE html><html lang=\"en\"><head>" \
+    "<meta charset=\"UTF-8\">" \
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">" \
+    "<meta name=\"color-scheme\" content=\"dark\">" \
+    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'self';\">" \
+    "<meta http-equiv=\"refresh\" content=\"0;url=%s\">" \
+    "</head><body><p><a href=\"%s\">Continue</a></p></body></html>"
+
 /*
  * GET /request-passwordless-login
  *
@@ -1728,12 +1737,27 @@ HttpResponse *passwordless_login_handler(const HttpRequest *req) {
         str_copy(location, sizeof(location), "/");
     }
 
-    HttpResponse *resp = http_response_new(303);
+    /* A page that goes on by itself, not a redirect. A browser checks every hop of the
+       redirects that answer a form against the form's form-action, and Chrome and Edge
+       refuse the hop from /authorize to a client on another origin under the confirmation
+       page's form-action 'self', so the sign-in never got back to the app. A refresh is a
+       navigation of its own, which form-action doesn't govern. */
+    size_t escaped_size = strlen(location) * 6 + 1;
+    char *escaped = malloc(escaped_size), *page = NULL;
+    if (escaped && str_html_escape(escaped, escaped_size, location) > 0) {
+        int n = snprintf(NULL, 0, CONTINUE_PAGE, escaped, escaped);
+        page = n > 0 ? malloc((size_t)n + 1) : NULL;
+        if (page) snprintf(page, (size_t)n + 1, CONTINUE_PAGE, escaped, escaped);
+    }
+    free(escaped);
+
+    HttpResponse *resp = page ? http_response_new(200) : NULL;
     if (!resp) {
         /* Not a clean unwind: the session row is already committed, so this leaves one
          * behind that no cookie ever reached. It ages out on its own TTL, and the
          * alternative is dereferencing NULL. */
         log_error("Failed to allocate response for passwordless login");
+        free(page);
         OPENSSL_cleanse(cookie_header, sizeof(cookie_header));
         return response_json_error(500, "Internal server error");
     }
@@ -1743,15 +1767,8 @@ HttpResponse *passwordless_login_handler(const HttpRequest *req) {
         http_response_add_header(resp, "Set-Cookie", RETURN_COOKIE_NAME
                                  "=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0");
     }
-    http_response_set_header(resp, "Location", location);
-    http_response_set(resp, CONTENT_TYPE_HTML,
-        "<!DOCTYPE html><html lang=\"en\"><head>"
-        "<meta charset=\"UTF-8\">"
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"
-        "<meta name=\"color-scheme\" content=\"dark\">"
-        "<meta http-equiv=\"Content-Security-Policy\" "
-        "content=\"default-src 'none'; style-src 'self';\">"
-        "</head><body><p>Redirecting...</p></body></html>");
+    http_response_set(resp, CONTENT_TYPE_HTML, page);
+    free(page);
     return resp;
 }
 

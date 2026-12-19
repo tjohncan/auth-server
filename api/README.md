@@ -3136,10 +3136,15 @@ Consume a passwordless login token and create a session.
 |-------|--------|----------|--------------------------|
 | token | string | Yes      | Passwordless login token |
 
-**Success Response** (303 See Other):
+**Success Response** (200 OK):
 - Sets `__Host-session` cookie (HttpOnly, Secure, SameSite=Lax)
-- Redirects to `/authorize?{return_to}` if return_to was stored and this browser's
-  `__Host-passwordless-return` cookie matches it, otherwise `/`, and clears that cookie
+- An HTML page that goes on by itself (a meta refresh, and a Continue link) to
+  `/authorize?{return_to}` if return_to was stored and this browser's
+  `__Host-passwordless-return` cookie matches it, otherwise to `/`, and clears that cookie
+- Not a redirect: a browser checks every hop of the redirects that answer a form against the
+  form's `form-action`. Chrome and Edge then refuse the hop from `/authorize` to a client on
+  another origin, under the confirmation page's `form-action 'self'`. A refresh is a
+  navigation of its own.
 
 **Behavior**:
 - Validates the token (must be valid, unexpired, unused, user active, passwordless still allowed)

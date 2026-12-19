@@ -3982,7 +3982,9 @@ static int test_email_links(void) {
 
     /* 4. Anyone can ask for a sign-in link to someone's address, with a return_to of
           their own. The link goes on to that sign-in only in the browser that asked for
-          it; elsewhere it signs in and goes to the account. */
+          it; elsewhere it signs in and goes to the account. It goes on by a page, never a
+          redirect: Chrome refuses a cross-origin hop in the redirects that answer the
+          confirmation page's form, under its form-action 'self'. */
     if (login("mailer", "the reset password", cookie, sizeof(cookie)) != 0) FAIL("can't sign in");
     r = post_json("/api/user/passwordless-login", cookie, "{\"enabled\":true}");
     if (r.status != 200) FAIL("allowing passwordless sign-in answered %d", r.status);
@@ -4003,16 +4005,19 @@ static int test_email_links(void) {
         snprintf(form, sizeof(form), "token=%s", token);
         r = request("POST", "/passwordless-login", i ? mark : NULL, NULL,
                     "application/x-www-form-urlencoded", form);
-        const char *expected = i ? "/authorize?response_type=code&client_id=c&state=s" : "/";
+        const char *expected = i
+            ? "content=\"0;url=/authorize?response_type=code&amp;client_id=c&amp;state=s\""
+            : "content=\"0;url=/\"";
         int signed_in = r.cookie && strncmp(r.cookie, "__Host-session=", 15) == 0;
-        int went = r.location && strcmp(r.location, expected) == 0;
+        int went = r.status == 200 && !r.location && strstr(r.body, expected) != NULL;
         if (!signed_in || !went) {
-            FAIL("a sign-in link in %s answered %d, going to %s", browsers[i], r.status,
-                 r.location ? r.location : "nowhere");
+            FAIL("a sign-in link in %s answered %d%s%s: %s", browsers[i], r.status,
+                 r.location ? ", redirecting to " : "", r.location ? r.location : "", r.body);
         }
         reply_free(&r);
     }
-    printf("✓ a sign-in link goes on to the sign-in it was asked for only in the browser that asked\n");
+    printf("✓ a sign-in link goes on, by a page, to the sign-in it was asked for only in the "
+           "browser that asked\n");
 
     return 0;
 }
