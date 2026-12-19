@@ -1461,20 +1461,34 @@ HttpResponse *accept_invitation_handler(const HttpRequest *req) {
  */
 HttpResponse *request_passwordless_login_page_handler(const HttpRequest *req) {
 
-    /* Extract return_to from query string (authorize query params, or empty) */
+    /* return_to: the authorize query, which the login page sends URL-encoded as this one
+       parameter. Decoded once, it's that query again, for the form to post and the
+       confirmed link to go on to; left encoded, /authorize would find nothing in it.
+       One that doesn't decode is dropped, and the link then only signs in. */
     char *return_to = NULL;
     if (req->query_string)
         return_to = http_query_get_param(req->query_string, "return_to");
 
-    char escaped_return_to[2048];
-    escaped_return_to[0] = '\0';
-    if (return_to && return_to[0]) {
-        str_html_escape(escaped_return_to, sizeof(escaped_return_to), return_to);
+    char decoded[2048] = "";
+    if (return_to && str_url_decode(decoded, sizeof(decoded), return_to) < 0) {
+        decoded[0] = '\0';
     }
     free(return_to);
 
+    size_t escaped_size = strlen(decoded) * 6 + 1;
+    char *escaped_return_to = malloc(escaped_size);
+    if (!escaped_return_to) {
+        log_error("Failed to allocate the passwordless request page's return_to");
+        return response_html_error(500, "Internal server error");
+    }
+    escaped_return_to[0] = '\0';
+    if (decoded[0]) {
+        str_html_escape(escaped_return_to, escaped_size, decoded);
+    }
+
     HttpResponse *resp = response_template(200, "pages/request-passwordless-login.html",
         "RETURN_TO", escaped_return_to, NULL);
+    free(escaped_return_to);
     return resp ? resp : response_json_error(500, "Template error");
 }
 

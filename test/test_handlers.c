@@ -4111,6 +4111,15 @@ static int test_email_links(void) {
     r = post_json("/api/user/passwordless-login", cookie, "{\"enabled\":true}");
     if (r.status != 200) FAIL("allowing passwordless sign-in answered %d", r.status);
     reply_free(&r);
+    /* The login page sends the authorize query to the request page URL-encoded, as one
+       parameter, and the page's form posts it back as the query itself: left encoded,
+       the confirmed link would go to an /authorize that reads nothing */
+    r = request("GET", "/request-passwordless-login?return_to=response_type%3Dcode%26client_id%3Dc"
+                "%26state%3Ds", NULL, NULL, NULL, NULL);
+    int carried = r.status == 200 &&
+                  strstr(r.body, "value=\"response_type=code&amp;client_id=c&amp;state=s\"") != NULL;
+    reply_free(&r);
+    if (!carried) FAIL("the request page didn't carry the authorize query decoded");
     const char *ask = "{\"email\":\"mailer@example.com\","
                       "\"return_to\":\"response_type=code&client_id=c&state=s\"}";
     static const char *const browsers[] = { "another browser", "the browser that asked" };
@@ -4138,6 +4147,7 @@ static int test_email_links(void) {
         }
         reply_free(&r);
     }
+    printf("✓ the request page carries the login page's authorize query decoded\n");
     printf("✓ a sign-in link goes on, by a page, to the sign-in it was asked for only in the "
            "browser that asked\n");
 
