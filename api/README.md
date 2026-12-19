@@ -1280,9 +1280,10 @@ User authentication endpoint. Creates browser session on successful login.
 
 The `username` field accepts either a username or a verified email address. If the
 value contains `@` (which no username can), it is treated as an email lookup against
-verified addresses. That works in every build: without `EMAIL_SUPPORT`, an address is
-verified by accepting an invitation, and an account provisioned with only an address has
-no username to sign in with.
+verified addresses. Only a link that reached the mailbox verifies an address, so a server
+that can't email has none of its own, and its accounts sign in by username (a build without
+email support asks for one on its login page). An address verified while the server could
+email still signs in.
 
 **Request Body**:
 ```json
@@ -3681,14 +3682,14 @@ the account as it is, with `"created": false`, and `"invitation": {"emailed": tr
   with no link means that hand-off failed, and any earlier link still works; provisioning again
   sends a fresh one.
 - Otherwise (no email support, no `email_command`, or provisioning by username alone) the link
-  comes back for the resource server to deliver, and only for an account this call created. A
-  server that can't email still verifies the address when the link is accepted, on the resource
-  server's word. Such a deployment trusts every resource server it lets provision with that, so
-  enable provisioning only for ones you trust. A link lost or expired there (they expire after
-  72 hours by default) can't be issued again. The operator sets a password
+  comes back for the resource server to deliver, and only for an account this call created.
+  Accepting it sets the password and verifies nothing: the link proved nothing about the
+  mailbox, and a verified address is a fact every tenant relies on. So a server that can't email
+  verifies no address, and its accounts sign in by username. A link lost or expired there (they
+  expire after 72 hours by default) can't be issued again. The operator sets a password
   (`POST /api/admin/users/set-password`) and gives it to the user, who signs in with the
-  username; the address stays unverified. To free the address instead, the operator removes it
-  from that account (`DELETE /api/admin/users/emails`).
+  username. To free the address instead, the operator removes it from that account
+  (`DELETE /api/admin/users/emails`).
 - An account created while the server could email, by an address alone, has no username. If the
   server later runs without email and its link expires, it can't sign in: the operator removes
   the address (`DELETE /api/admin/users/emails`), and the resource server provisions it again
@@ -3697,7 +3698,7 @@ the account as it is, with `"created": false`, and `"invitation": {"emailed": tr
 
 **Usernames**: a username is a first-come handle with no proof behind it, and provisioning by
 username returns whichever account holds that name. A resource server that cares who someone is
-should go by an address marked `is_verified`.
+should go by an address marked `is_verified`, which only a server that can email produces.
 
 **Example**:
 ```bash

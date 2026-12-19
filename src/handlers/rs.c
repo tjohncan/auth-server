@@ -123,8 +123,12 @@ int rs_handler_provision_user(db_handle_t *db, long long rs_pin,
     out_info->is_active = 1;
     out_info->was_created = 1;
 
-    /* Create invitation token */
-    if (user_create_invitation_token(db, user_pin, email_pin,
+    /* Create invitation token. Accepting one verifies the address it names, as proof of
+       control, so only one that goes to the mailbox names it. One handed back to the
+       resource server proves nothing about the mailbox: it sets the password, and the
+       address stays unverified, or any tenant could make a verified address for a
+       mailbox it doesn't control. */
+    if (user_create_invitation_token(db, user_pin, by_email ? email_pin : 0,
                                       invitation_ttl, source_ip,
                                       out_info->invitation_token) != 0) {
         log_error("Failed to create invitation token for new user");

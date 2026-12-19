@@ -183,8 +183,9 @@ HttpResponse *rs_provision_user_handler(const HttpRequest *req) {
     /* Accepting an invitation verifies the address it was sent to, as proof
      * of control. So when the server can email the link, only the mailbox
      * gets it: a resource server holding it could verify an address it
-     * doesn't control. A server with no email command configured can't email,
-     * and is treated as a build without email support. */
+     * doesn't control. A link handed back names no address, and verifies
+     * nothing (rs_handler_provision_user). A server with no email command
+     * configured can't email, and is treated as a build without email support. */
     int by_email = 0;
 #ifdef EMAIL_SUPPORT
     by_email = email && g_config->email_command && g_config->email_command[0];

@@ -4214,10 +4214,21 @@ static int test_provisioning(void) {
     printf("✓ a failed hand-off says so, and the link the user has still works\n");
 #endif
 
-    /* 3. Accepted, the address is verified, and finds the account without
-          inviting it. The account has no username: it signs in by the address,
-          with or without email support */
+    /* 3. Accepted, an invitation that went to the mailbox verifies the address, which
+          then finds the account without inviting it, and signs in. One handed back to
+          the resource server proved nothing about the mailbox, so it verifies nothing:
+          the address stays unverified, another account's claim to it stays, and the
+          account signs in by its username. */
     char accepted[33], token[64], cookie[256];
+#ifndef EMAIL_SUPPORT
+    char claimant[33], claimant_json[64];
+    r = admin_port("POST", "/api/admin/users", NULL,
+                   "{\"username\":\"claimant\",\"email\":\"accepted@example.com\","
+                   "\"password\":\"claimant password\"}");
+    int claimed = r.status == 200 && field(&r, "user_id", claimant, sizeof(claimant)) == 0;
+    reply_free(&r);
+    if (!claimed) FAIL("could not give another account the address");
+#endif
     r = provision(AS("accepted"), "accepted@example.com");
     if (r.status != 200 || field(&r, "user_id", accepted, sizeof(accepted)) != 0 ||
         invited(&r, "accepted@example.com", token, sizeof(token)) != 0) {
@@ -4227,6 +4238,7 @@ static int test_provisioning(void) {
     if (user_consume_invitation_token(db_pool_get_connection(), token, "an accepted password") != 0) {
         FAIL("a fresh invitation was refused");
     }
+#ifdef EMAIL_SUPPORT
     r = provision(NULL, "accepted@example.com");
     if (!provisioned(&r, accepted, 0) || strstr(r.body, "\"invitation\"") ||
         !strstr(r.body, "\"is_verified\":true")) {
@@ -4239,6 +4251,24 @@ static int test_provisioning(void) {
         FAIL("an account provisioned by address can't sign in by it, or signs in with anything");
     }
     printf("✓ a verified address signs in, and finds its account alone\n");
+#else
+    r = provision(NULL, "accepted@example.com");
+    int unverified = r.status == 400;
+    reply_free(&r);
+    snprintf(claimant_json, sizeof(claimant_json), "{\"user_id\":\"%s\"}", claimant);
+    r = admin_port("GET", "/api/admin/users/emails", NULL, claimant_json);
+    int kept = r.status == 200 && strstr(r.body, "accepted@example.com") != NULL;
+    reply_free(&r);
+    if (!unverified || !kept) {
+        FAIL("a handed-back invitation, accepted, verified the address (%d), or another "
+             "account lost its claim to it (%d)", !unverified, !kept);
+    }
+    if (login("accepted@example.com", "an accepted password", cookie, sizeof(cookie)) == 0 ||
+        login("accepted", "an accepted password", cookie, sizeof(cookie)) != 0) {
+        FAIL("the account signs in by an address it never proved, or not by its username");
+    }
+    printf("✓ a handed-back invitation, accepted, verifies nothing, and another account's claim stays\n");
+#endif
 
     /* 4. Deactivated while pending: found, inactive, and not invited */
     char banned[33];
