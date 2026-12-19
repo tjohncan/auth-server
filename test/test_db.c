@@ -110,6 +110,15 @@ static int read_digest(db_handle_t *db, const char *sql, char *out, size_t out_s
                            "(SELECT sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name)"
 #endif
 
+/* What a start that failed between a history table and its triggers leaves: the
+   organization table's history table, without its update trigger */
+#ifdef DB_BACKEND_POSTGRESQL
+#define DROP_ORG_UPDATE_TRIGGER \
+    "DROP TRIGGER \"tg_organization_before_update\" ON security.organization"
+#else
+#define DROP_ORG_UPDATE_TRIGGER "DROP TRIGGER \"tg_organization_before_update\""
+#endif
+
 /* One organization, resource server and confidential client, the client linked
  * to the server as it must be to get tokens for it; pins are all 1. A test whose
  * tokens have users links each user to the client too (client_user). */
@@ -499,7 +508,8 @@ done:
  * a table keyed by pin copies the row as it was into its history table (SQLite's
  * history__<table>, PostgreSQL's <schema>_history.<table>), marked 'U' or 'D'.
  * Running the init again on a database that already has them must not stack a
- * second set of triggers, which would write every change twice.
+ * second set of triggers, which would write every change twice. A history table
+ * found without its triggers gets them: the table alone doesn't mean history is on.
  *
  * Returns 0 on success.
  */
@@ -520,6 +530,11 @@ static int test_history_tables(const config_t *config) {
         log_error("History: could not create the history tables");
         goto done;
     }
+    if (db_execute_direct(sdb, DROP_ORG_UPDATE_TRIGGER) != 0 ||
+        db_init_history_tables(sdb, SCRATCH_DB_TYPE, 0) != 0) {
+        log_error("History: could not drop a trigger and start again");
+        goto done;
+    }
 
     if (db_execute_direct(sdb,
             "INSERT INTO " TBL_ORGANIZATION " (id, code_name, display_name) "
@@ -538,7 +553,8 @@ static int test_history_tables(const config_t *config) {
         log_error("History: expected 'U:Before D:After', got '%s'", value);
         goto done;
     }
-    log_info("  an update and a delete each keep the row as it was, once (OK)");
+    log_info("  an update and a delete each keep the row as it was, once, a trigger a "
+             "failed start left out made again (OK)");
 
     failed = 0;
 
