@@ -994,7 +994,8 @@ static HttpResponse *authorize_error_redirect(const char *redirect_uri, const ch
  * Clients named by their document's URL, and their consent
  * ========================================================================== */
 
-/* A page from templates/, with values the caller has escaped already */
+/* A page from templates/, with values the caller has escaped already; NULL (logged) if it
+   can't be made, which the caller answers as it may */
 static HttpResponse *html_page(int status, const char *name, const char **keys,
                                const char **vals, int n) {
     char *html = template_render_pairs(name, keys, vals, n);
@@ -1002,7 +1003,7 @@ static HttpResponse *html_page(int status, const char *name, const char **keys,
     if (!resp) {
         free(html);
         log_error("Failed to render %s", name);
-        return response_json_error(500, "Internal server error");
+        return NULL;
     }
     http_response_set_header(resp, "Content-Type", CONTENT_TYPE_HTML);
     http_response_set_header(resp, "Cache-Control", "no-store");
@@ -1188,7 +1189,8 @@ static HttpResponse *unregistered_page(const char *url) {
     }
     const char *keys[] = { "CLIENT_HOST" };
     const char *vals[] = { from };
-    return html_page(400, "pages/authorize-unregistered.html", keys, vals, 1);
+    HttpResponse *page = html_page(400, "pages/authorize-unregistered.html", keys, vals, 1);
+    return page ? page : response_json_error(500, "Internal server error");
 }
 
 /* The consent page. For a document client: the client ID's host first, as the operator
@@ -1196,7 +1198,9 @@ static HttpResponse *unregistered_page(const char *url) {
    goes, and a warning when that's a program on this computer, which nothing can identify;
    the resource and the scopes. For a public client named by its ID whose loopback
    redirect URI matched only on another port (no signin): its display name, the scopes,
-   and that warning. Allow and Deny are links back to this request, each with its token. */
+   and that warning. Allow and Deny are links back to this request, each with its token.
+   NULL (logged) if the server failed: the redirect URI is trusted by now, so the caller
+   answers there with server_error, which an agent waiting on it hears. */
 static HttpResponse *consent_page(db_handle_t *db, const char *client_url,
                                   const client_document_signin_t *signin, const char *app_name,
                                   const char *redirect_uri, const char *scope,
@@ -1204,7 +1208,7 @@ static HttpResponse *consent_page(db_handle_t *db, const char *client_url,
     signing_key_t *key = NULL;
     if (signing_key_get_or_rotate(db, SIGNING_KEY_AUTH_REQUEST, &key) != 0) {
         log_error("Failed to get the auth request key for a consent page");
-        return response_json_error(500, "Internal server error");
+        return NULL;
     }
     size_t query_len = strlen(query);
     char allow[160], deny[160];
@@ -1213,7 +1217,7 @@ static HttpResponse *consent_page(db_handle_t *db, const char *client_url,
     signing_key_free(key);
     if (tokens != 0) {
         log_error("Failed to make a consent page's tokens");
-        return response_json_error(500, "Internal server error");
+        return NULL;
     }
 
     char *allow_href = NULL, *deny_href = NULL;
@@ -1224,7 +1228,6 @@ static HttpResponse *consent_page(db_handle_t *db, const char *client_url,
     HttpResponse *resp = NULL;
     if (!allow_href || !deny_href || !allow_html || !deny_html) {
         log_error("Failed to allocate a consent page's links");
-        resp = response_json_error(500, "Internal server error");
         goto done;
     }
     snprintf(allow_href, href_size, "/authorize?%s&consent=%s", query, allow);
@@ -1238,9 +1241,11 @@ static HttpResponse *consent_page(db_handle_t *db, const char *client_url,
         const char *app_vals[] = { app_html, app_scope_html,
                                    escaped(allow_href, allow_html, href_size * 6),
                                    escaped(deny_href, deny_html, href_size * 6) };
-        resp = !allow_html[0] || !deny_html[0]
-             ? response_json_error(500, "Internal server error")
-             : html_page(200, "pages/authorize-consent-app.html", app_keys, app_vals, 4);
+        if (!allow_html[0] || !deny_html[0]) {
+            log_error("A consent page's links didn't fit");
+            goto done;
+        }
+        resp = html_page(200, "pages/authorize-consent-app.html", app_keys, app_vals, 4);
         goto done;
     }
 
@@ -1275,7 +1280,7 @@ static HttpResponse *consent_page(db_handle_t *db, const char *client_url,
                            escaped(allow_href, allow_html, href_size * 6),
                            escaped(deny_href, deny_html, href_size * 6) };
     if (!allow_html[0] || !deny_html[0]) {
-        resp = response_json_error(500, "Internal server error");
+        log_error("A consent page's links didn't fit");
         goto done;
     }
     resp = html_page(200, "pages/authorize-consent.html", keys, vals, 7);
@@ -1532,7 +1537,9 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
                                           auth_response.client_name, redirect_uri, scope,
                                           session_token, query_string);
         cleanse_free(session_token);
-        return page;
+        return page ? page : authorize_error_redirect(redirect_uri, "server_error",
+                                                      SERVER_ERROR_DESCRIPTION,
+                                                      state[0] ? state : NULL);
     }
     cleanse_free(session_token);
 

@@ -3322,6 +3322,26 @@ static int url_sign_in_checks(void) {
         }
     }
 
+    /* 1c. A consent page the server fails to make comes after the redirect URI is trusted,
+           so the failure goes there as server_error, as any client's would, and the agent
+           listening on it hears of it */
+    db_handle_t *keys_db = db_pool_get_connection();
+    if (db_execute_direct(keys_db, HIDE_TABLE(KEYS_, "auth_request_signing")) != 0) {
+        FAIL("could not hide the auth request keys");
+    }
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int failed_status = r.status;
+    int sent_back = r.location && strncmp(r.location, "http://localhost:54321/callback?", 32) == 0 &&
+                    strstr(r.location, "error=server_error") && strstr(r.location, "state=s1");
+    reply_free(&r);
+    if (db_execute_direct(keys_db, SHOW_TABLE(KEYS_, "auth_request_signing")) != 0) {
+        FAIL("could not show the auth request keys");
+    }
+    if (failed_status != 302 || !sent_back) {
+        FAIL("a consent page the server failed to make answered %d, not server_error at the "
+             "redirect URI", failed_status);
+    }
+
     /* 2. Refused, each without a redirect: a tampered token, a click a browser didn't vouch
           for, a parameter after consent, and the token in another session */
     char tampered[4096];
@@ -3807,6 +3827,7 @@ static int url_sign_in_checks(void) {
     printf("✓ consent is refused tampered, in another session, unclicked, prefetched or not last\n");
     printf("✓ a consent token's time has one spelling, and one out of range is refused\n");
     printf("✓ a redirect to this computer gets the warning, over https too\n");
+    printf("✓ a consent page the server fails to make answers server_error at the redirect URI\n");
     printf("✓ its codes and tokens are its own: another URL, a secret or a revoked token is refused\n");
     printf("✓ an assertion is client authentication too, and any grant but its two is refused, naming them\n");
     printf("✓ a code with its signature altered is refused under its own URL\n");
