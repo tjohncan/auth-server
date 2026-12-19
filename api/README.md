@@ -3014,8 +3014,15 @@ The flow has three steps:
 
 **OAuth redirect preservation**: When a user arrives at the login page via
 `/authorize?...`, the authorize query string is stored in the token row as
-`return_to`. After login, the user is redirected to `/authorize?{return_to}`
+`return_to`. After login, the user goes on to `/authorize?{return_to}`
 to complete the OAuth flow. The `return_to` value never appears in the email link.
+
+Anyone can ask for a link to someone's address, with a `return_to` of their own: an
+authorization request for their client, under their PKCE challenge. So the link goes on to
+`return_to` only in the browser that asked for it, which the request marks with a
+`__Host-passwordless-return` cookie holding the `return_to`'s SHA-256. Opened anywhere else,
+the link signs in and goes to `/`. An app's sign-in can't finish in another browser anyway:
+the app's state and PKCE verifier are in the one that started it.
 
 ---
 
@@ -3076,6 +3083,8 @@ Request a passwordless login email.
 - Token TTL is configured via `passwordless_login_token_ttl_seconds` (default 600s / 10 min)
 - `return_to` is stored in the database, never included in the email link
 - `return_to` is validated: max 2000 chars, no newlines
+- With a `return_to`, the answer sets the `__Host-passwordless-return` cookie (HttpOnly,
+  Secure, SameSite=Lax, for the link's lifetime), whether or not the address has an account
 
 **Example**:
 ```bash
@@ -3129,7 +3138,8 @@ Consume a passwordless login token and create a session.
 
 **Success Response** (303 See Other):
 - Sets `__Host-session` cookie (HttpOnly, Secure, SameSite=Lax)
-- Redirects to `/authorize?{return_to}` if return_to was stored, otherwise `/`
+- Redirects to `/authorize?{return_to}` if return_to was stored and this browser's
+  `__Host-passwordless-return` cookie matches it, otherwise `/`, and clears that cookie
 
 **Behavior**:
 - Validates the token (must be valid, unexpired, unused, user active, passwordless still allowed)

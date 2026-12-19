@@ -13,6 +13,7 @@
 #include "db/queries/mfa.h"
 #include "crypto/password.h"
 #include "crypto/random.h"
+#include "crypto/sha256.h"
 #include "util/data.h"
 #include "util/log.h"
 #include "util/str.h"
@@ -1436,6 +1437,12 @@ HttpResponse *accept_invitation_handler(const HttpRequest *req) {
  * Passwordless Login Handlers
  * ========================================================================== */
 
+/* Anyone can ask for a sign-in link to someone's address, with a return_to of their own
+   choosing: an authorization request for their client, under their PKCE challenge. So a
+   link continues the sign-in it was asked for only in the browser that asked, which this
+   cookie marks with the return_to's SHA-256. Elsewhere the link signs in and stops. */
+#define RETURN_COOKIE_NAME "__Host-passwordless-return"
+
 /*
  * GET /request-passwordless-login
  *
@@ -1504,6 +1511,17 @@ HttpResponse *request_passwordless_login_handler(const HttpRequest *req) {
         }
     }
 
+    /* This browser's mark for the return_to, whether or not an account has the address,
+       so the answer says nothing about one */
+    char return_cookie[192] = "";
+    char return_hash[SHA256_HEX_LENGTH];
+    if (return_to && crypto_sha256_hex(return_to, strlen(return_to), return_hash,
+                                       sizeof(return_hash)) == 0) {
+        snprintf(return_cookie, sizeof(return_cookie),
+                 RETURN_COOKIE_NAME "=%s; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=%d",
+                 return_hash, g_config->passwordless_login_token_ttl_seconds);
+    }
+
     char token[44];
     int result = user_create_passwordless_login_token(
         db, email,
@@ -1538,10 +1556,14 @@ HttpResponse *request_passwordless_login_handler(const HttpRequest *req) {
         return response_json_error(500, EMAIL_NOT_SENT);
     }
 
-    return response_json_ok(
+    HttpResponse *resp = response_json_ok(
         "{\"message\":\"If that email belongs to a verified account "
         "with passwordless login enabled, a login link has been sent. "
         "Check your inbox.\"}");
+    if (resp && return_cookie[0]) {
+        http_response_add_header(resp, "Set-Cookie", return_cookie);
+    }
+    return resp;
 }
 
 /*
@@ -1605,7 +1627,8 @@ HttpResponse *passwordless_login_page_handler(const HttpRequest *req) {
  * POST /passwordless-login
  *
  * Public endpoint (no auth). Consumes the token, creates a session,
- * sets the session cookie, and redirects to return_to or /.
+ * sets the session cookie, and goes on to return_to, in the browser that
+ * asked for the link, or to /.
  * Expects form-encoded body: token=...
  */
 HttpResponse *passwordless_login_handler(const HttpRequest *req) {
@@ -1686,9 +1709,20 @@ HttpResponse *passwordless_login_handler(const HttpRequest *req) {
     OPENSSL_cleanse(session_token, token_buf_size);
     free(session_token);
 
-    /* Determine redirect location */
+    /* Where it goes on: the sign-in the link was asked for, in the browser that asked for
+       it, or else the account */
+    const char *cookie_in = http_request_get_header(req, "Cookie");
+    char *marked = cookie_in ? http_cookie_get_value(cookie_in, RETURN_COOKIE_NAME) : NULL;
+    char return_hash[SHA256_HEX_LENGTH];
+    int continues = return_to[0] && marked &&
+                    crypto_sha256_hex(return_to, strlen(return_to), return_hash,
+                                      sizeof(return_hash)) == 0 &&
+                    strcmp(marked, return_hash) == 0;
+    int had_mark = marked != NULL;
+    free(marked);
+
     char location[2560];
-    if (return_to[0]) {
+    if (continues) {
         snprintf(location, sizeof(location), "/authorize?%s", return_to);
     } else {
         str_copy(location, sizeof(location), "/");
@@ -1705,6 +1739,10 @@ HttpResponse *passwordless_login_handler(const HttpRequest *req) {
     }
     http_response_add_header(resp, "Set-Cookie", cookie_header);
     OPENSSL_cleanse(cookie_header, sizeof(cookie_header));
+    if (had_mark) {
+        http_response_add_header(resp, "Set-Cookie", RETURN_COOKIE_NAME
+                                 "=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0");
+    }
     http_response_set_header(resp, "Location", location);
     http_response_set(resp, CONTENT_TYPE_HTML,
         "<!DOCTYPE html><html lang=\"en\"><head>"
