@@ -139,6 +139,14 @@ docker compose restart
 # Update (rebuild and restart)
 docker compose up -d --build
 
+# An update that changes nginx/: render the template again (step 2), check the result, and
+# restart nginx. A reload isn't enough, the 12-hourly one included: nginx.conf is mounted
+# as a single file, and git replaces a file it updates, so nginx goes on reading the one
+# it started with until it restarts.
+envsubst '${DOMAIN}' < nginx/conf.d/default.conf.template > nginx/conf.d/default.conf
+docker compose exec nginx nginx -t
+docker compose restart nginx
+
 # Certificate renewal is automatic (certbot checks every 12h, nginx reloads to pick up new certs).
 # To force a manual renewal:
 docker compose run --rm certbot renew
