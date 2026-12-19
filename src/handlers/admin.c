@@ -203,9 +203,8 @@ int admin_get_organization(db_handle_t *db, long long user_account_pin,
 
     /* Call query layer */
     org_data_t org;
-    if (org_get_by_id(db, org_id, user_account_pin, organization_key_pin, &org) != 0) {
-        return -1;
-    }
+    int found = org_get_by_id(db, org_id, user_account_pin, organization_key_pin, &org);
+    if (found != 0) return found;
 
     /* org_data_t and admin_organization_t have identical layout */
     memcpy(out_org, &org, sizeof(org));
@@ -232,9 +231,8 @@ int admin_update_organization(db_handle_t *db, long long user_account_pin,
 
     /* Verify organization exists and caller is authorized */
     admin_organization_t existing;
-    if (admin_get_organization(db, user_account_pin, organization_key_pin, org_id, &existing) != 0) {
-        return -1;
-    }
+    int found = admin_get_organization(db, user_account_pin, organization_key_pin, org_id, &existing);
+    if (found != 0) return found;
 
     /* Call query layer */
     if (org_update(db, org_id, user_account_pin, organization_key_pin, display_name, note, is_active) != 0) {
@@ -280,9 +278,8 @@ int admin_get_resource_server(db_handle_t *db, long long user_account_pin,
     }
 
     resource_server_data_t server;
-    if (resource_server_get_by_id(db, server_id, user_account_pin, organization_key_pin, &server) != 0) {
-        return -1;
-    }
+    int found = resource_server_get_by_id(db, server_id, user_account_pin, organization_key_pin, &server);
+    if (found != 0) return found;
 
     memcpy(out_server, &server, sizeof(server));
 
@@ -309,9 +306,8 @@ int admin_update_resource_server(db_handle_t *db, long long user_account_pin,
 
     /* Verify resource server exists and caller is authorized */
     admin_resource_server_t existing;
-    if (admin_get_resource_server(db, user_account_pin, organization_key_pin, server_id, &existing) != 0) {
-        return -1;
-    }
+    int found = admin_get_resource_server(db, user_account_pin, organization_key_pin, server_id, &existing);
+    if (found != 0) return found > 0 ? 3 : -1;
 
     /* One active server per address and per code name in an organization.
        Checked here, against the row as it stands, so a clash is answered and
@@ -488,9 +484,8 @@ int admin_get_client(db_handle_t *db, long long user_account_pin,
     }
 
     client_data_t client;
-    if (client_get_by_id(db, client_id, user_account_pin, organization_key_pin, &client) != 0) {
-        return -1;
-    }
+    int found = client_get_by_id(db, client_id, user_account_pin, organization_key_pin, &client);
+    if (found != 0) return found;
 
     memcpy(out_client, &client, sizeof(client));
 
@@ -545,9 +540,8 @@ int admin_update_client(db_handle_t *db, long long user_account_pin,
 
     /* Verify client exists and caller is authorized */
     admin_client_t existing;
-    if (admin_get_client(db, user_account_pin, organization_key_pin, client_id, &existing) != 0) {
-        return -1;
-    }
+    int found = admin_get_client(db, user_account_pin, organization_key_pin, client_id, &existing);
+    if (found != 0) return found > 0 ? 2 : -1;
 
     /* A document client takes deactivation, and nothing else, from a tenant */
     if (display_name || note || require_mfa || access_token_ttl_seconds || issue_refresh_tokens ||

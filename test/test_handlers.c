@@ -2511,6 +2511,27 @@ static int test_database_failures(void) {
     if (authorize(code, sizeof(code)) != 0) FAIL("/authorize, once the database worked, made no code");
     printf("✓ /authorize answers a failed server with 500 or server_error, by whether it can redirect\n");
 
+    /* 7. An org admin's read or update of one client, its query failing, answers 500: a
+          404 would say the client isn't there, and nothing would retry */
+    char one_client[128];
+    snprintf(one_client, sizeof(one_client), "/api/admin/clients?id=%s", g_ui_client);
+    if (db_execute_direct(conn, HIDE_TABLE(SECURITY_, "client")) != 0) FAIL("could not hide the clients");
+    r = request("GET", one_client, g_admin_cookie, NULL, NULL, NULL);
+    int read_status = r.status;
+    reply_free(&r);
+    r = request("PUT", one_client, g_admin_cookie, NULL, "application/json", "{\"note\":\"n\"}");
+    int update_status = r.status;
+    reply_free(&r);
+    if (db_execute_direct(conn, SHOW_TABLE(SECURITY_, "client")) != 0) FAIL("could not show the clients");
+    r = request("GET", one_client, g_admin_cookie, NULL, NULL, NULL);
+    int read_again = r.status;
+    reply_free(&r);
+    if (read_status != 500 || update_status != 500 || read_again != 200) {
+        FAIL("with its query failing, reading a client answered %d and updating it %d; once the "
+             "database worked, reading it %d", read_status, update_status, read_again);
+    }
+    printf("✓ an org admin's read or update of one item answers 500 for a database failure, not 404\n");
+
     return 0;
 }
 

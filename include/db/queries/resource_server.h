@@ -132,7 +132,8 @@ int resource_server_list_all(db_handle_t *db, long long user_account_pin,
  * - Session auth: Verifies user is org admin
  * - Org key auth: Verifies specific key is active
  *
- * Returns: 0 on success, -1 on error or not found
+ * Returns: 0 on success, 1 if there's no such resource server or the caller can't
+ * see it, -1 on error
  */
 int resource_server_get_by_id(db_handle_t *db, const unsigned char *server_id,
                                long long user_account_pin,

@@ -422,7 +422,11 @@ int resource_server_get_by_id(db_handle_t *db, const unsigned char *server_id,
 
     if (rc != DB_ROW) {
         db_finalize(stmt);
-        log_debug("Resource server not found or user not authorized");
+        if (rc == DB_DONE) {
+            log_debug("Resource server not found or user not authorized");
+            return 1;
+        }
+        log_error("Failed to look up resource server");
         return -1;
     }
 
