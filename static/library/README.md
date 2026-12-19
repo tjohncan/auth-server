@@ -103,6 +103,7 @@ new OAuthClient(config)
 - `config.onSessionExpired` (function, optional) - Called when session cannot be recovered (refresh token expired or revoked). Not called for this instance's own `logout()`
 - `config.onTokenRefresh` (function, optional) - Called after successful token refresh with new token data
 - `config.tokenStorage` (string, optional) - Token storage: `'local'` (default, cross-tab) or `'session'` (per-tab, disables cross-tab coordination)
+- `config.issuer` (string, optional) - The issuer the server names in its authorization responses, as its metadata's `issuer` gives it (default: `authUrl`, without a trailing slash). Set it only if the app reaches the server by a URL other than its public one
 
 The library sends no `resource`, so the client needs exactly one linked resource server. With more, the code exchange and every refresh answer `invalid_target`.
 
@@ -137,7 +138,7 @@ const tokens = await client.handleCallback();
 }
 ```
 
-**Throws:** Error if authorization failed or parameters invalid
+**Throws:** Error if authorization failed or parameters invalid, or if the response doesn't name the server's issuer (`iss`, RFC 9207). The server names itself in every authorization response, so one naming another issuer, or none, was carried in from elsewhere (a mix-up), and its code, or its error, isn't the server's
 
 ---
 

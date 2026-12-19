@@ -80,9 +80,13 @@ class OAuthClient {
      * @param {Function} [config.onSessionExpired] - Called when session cannot be recovered (refresh token expired/revoked); not for this instance's own logout()
      * @param {Function} [config.onTokenRefresh] - Called after successful token refresh with new token data
      * @param {string} [config.tokenStorage='local'] - Token storage: 'local' (cross-tab) or 'session' (per-tab)
+     * @param {string} [config.issuer] - The issuer the server names in its authorization responses (its metadata's issuer), if not authUrl
      */
     constructor(config) {
         this.authUrl = config.authUrl;
+        /* The issuer every authorization response must name (RFC 9207): the server's public
+         * base URL, which authUrl is unless the app reaches the server by another */
+        this.issuer = (config.issuer || config.authUrl || '').replace(/\/+$/, '');
         this.clientId = config.clientId;
         this.redirectUri = config.redirectUri;
         this.scope = config.scope || 'openid';
@@ -184,6 +188,16 @@ class OAuthClient {
         const code = params.get('code');
         const state = params.get('state');
         const error = params.get('error');
+
+        /* RFC 9207: the server names itself in every authorization response, an error
+         * included, and its metadata says so (authorization_response_iss_parameter_supported).
+         * One that names another issuer, or none, isn't its: a mix-up, another server's
+         * response carried into this flow. It's refused before anything in it is read. */
+        const iss = params.get('iss');
+        if (iss !== this.issuer) {
+            throw new Error(`Authorization response from ${iss ? `issuer ${iss}` : 'no named issuer'}, ` +
+                            `not ${this.issuer} - possible mix-up attack`);
+        }
 
         // Check for OAuth errors
         if (error) {
