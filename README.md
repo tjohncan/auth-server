@@ -669,7 +669,8 @@ under the machine-secret method, and the shipped nginx config puts `/api/user/mf
 under the same strict per-IP limit as `/login`.
 If you delegate a job to the edge, the edge has to actually do it: the shipped nginx config
 enforces a strict per-IP limit on `/login` specifically (10r/m, burst 10), separate from the
-generous limit on ordinary traffic. Per-IP limiting does not stop a distributed or
+generous limit on ordinary traffic, and holds `/api/user/password`, which checks the current
+password, to the same budget. Per-IP limiting does not stop a distributed or
 credential-stuffing attack — that is what a WAF in front of nginx is for — but it closes the
 single-IP hole, which a generic site-wide limit does not. It does assume nginx can see the
 client's address, which holds when nginx is the edge (as it is in the shipped compose file);

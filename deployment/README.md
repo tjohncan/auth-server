@@ -32,8 +32,9 @@ those responsibilities belong to the infrastructure layer in front of it.
 Internal traffic between the proxy and auth-server is unencrypted within the trusted network.
 
 **Rate limiting** is handled by nginx (`limit_req_zone`, configured at 10 req/s per IP with
-burst of 20; and per IP, 10 a minute for sign-ins and recovery codes, `POST /login` and
-`POST /api/user/mfa/recover`, and 30 a minute for `/revoke`) or a cloud WAF. This is a deliberate architectural choice: rate limiting at
+burst of 20; and per IP, 10 a minute for what checks a password or recovery code, `POST /login`,
+`POST /api/user/mfa/recover` and `POST /api/user/password`, and 30 a minute for `/revoke`) or a
+cloud WAF. This is a deliberate architectural choice: rate limiting at
 the infrastructure edge is simpler, more efficient, and easier to tune than application-level
 throttling. The server's job is authentication logic, not traffic policing.
 
