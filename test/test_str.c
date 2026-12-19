@@ -209,7 +209,11 @@ void test_str_url_encode_decode(void) {
         assert(str_url_decode(decoded, sizeof(decoded), escapes[i].in) >= 0);
         assert(strcmp(decoded, escapes[i].out) == 0);
     }
+    /* A refused %00 still leaves dst terminated, so a caller that reads or cleanses the
+       buffer by its length stays inside it */
+    memset(decoded, 'X', sizeof(decoded));
     assert(str_url_decode(decoded, sizeof(decoded), "a%00b") == -1);
+    assert(memchr(decoded, '\0', sizeof(decoded)) == decoded + 1);
     printf("Only %%XX with two hex digits decodes; malformed escapes copy literally; %%00 refused\n");
 
     /* What the router asks of a query string or form body. A character may arrive

@@ -215,7 +215,10 @@ int str_url_decode(char *dst, size_t dst_size, const char *src) {
         int val = url_escape_value(p);
         if (val >= 0) {
             /* Reject NULL byte injection (%00) */
-            if (val == 0) return -1;
+            if (val == 0) {
+                dst[written] = '\0';
+                return -1;
+            }
             dst[written++] = (char)val;
             p += 3;
         } else if (*p == '+') {

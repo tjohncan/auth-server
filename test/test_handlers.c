@@ -972,13 +972,10 @@ static int token_form(const char *path, const char *form, char *body, size_t siz
     return status;
 }
 
-/* "Authorization: Basic ..." for an ID and a secret, in standard base64 with padding, as
-   an off-the-shelf OAuth library sends it (each part is URL-encoded first; these need none
-   but what the caller does) */
-static void basic_header(const char *id, const char *secret, char *out, size_t size) {
-    char plain[512], b64[768];
-    snprintf(plain, sizeof(plain), "%s:%s", id, secret);
-    size_t n = crypto_base64url_encode((const unsigned char *)plain, strlen(plain), b64, sizeof(b64) - 4);
+/* "Authorization: Basic ..." for these bytes, in standard base64 with padding */
+static void basic_header_bytes(const char *plain, size_t len, char *out, size_t size) {
+    char b64[768];
+    size_t n = crypto_base64url_encode((const unsigned char *)plain, len, b64, sizeof(b64) - 4);
     for (size_t i = 0; i < n; i++) {
         if (b64[i] == '-') b64[i] = '+';
         else if (b64[i] == '_') b64[i] = '/';
@@ -986,6 +983,14 @@ static void basic_header(const char *id, const char *secret, char *out, size_t s
     while (n % 4) b64[n++] = '=';
     b64[n] = '\0';
     snprintf(out, size, "Authorization: Basic %s\r\n", b64);
+}
+
+/* The header for an ID and a secret, as an off-the-shelf OAuth library sends it (each
+   part is URL-encoded first; these need none but what the caller does) */
+static void basic_header(const char *id, const char *secret, char *out, size_t size) {
+    char plain[512];
+    int len = snprintf(plain, sizeof(plain), "%s:%s", id, secret);
+    basic_header_bytes(plain, (size_t)len, out, size);
 }
 
 /*
@@ -1087,6 +1092,33 @@ static int test_client_credentials(void) {
              post, basic, basic_decoded, two_methods, wrong, listed);
     }
     printf("✓ client_secret_basic and client_secret_post work with a generated secret alone\n");
+
+    /* Basic credentials that don't decode are malformed: %00 in the ID or in the secret,
+       or a NUL byte among the decoded bytes, which mustn't leave a prefix of what was sent
+       to name a client by */
+    static const char *const undecodable[] = {
+        "an encoded NUL in the ID", "an encoded NUL in the secret", "a NUL byte after the ID"
+    };
+    char plain[256];
+    int plain_len = snprintf(plain, sizeof(plain), "%s?x:%s", svc, cs);
+    plain[strlen(svc)] = '\0';
+    for (int i = 0; i < 3; i++) {
+        if (i == 0) {
+            snprintf(encoded, sizeof(encoded), "%s%%00", svc);
+            basic_header(encoded, cs, header, sizeof(header));
+        } else if (i == 1) {
+            snprintf(encoded, sizeof(encoded), "%.33s%%00%s", cs, cs + 33);
+            basic_header(svc, encoded, header, sizeof(header));
+        } else {
+            basic_header_bytes(plain, (size_t)plain_len, header, sizeof(header));
+        }
+        r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded",
+                    "grant_type=client_credentials");
+        int status = r.status, malformed = r.body && strstr(r.body, "Malformed Basic credentials");
+        reply_free(&r);
+        if (status != 401 || !malformed) FAIL("Basic credentials with %s answered %d", undecodable[i], status);
+    }
+    printf("✓ Basic credentials that don't decode, or hold a NUL byte, are malformed\n");
 
     /* A check that fails says nothing about the token: no answer, not "inactive" */
     db_handle_t *conn = db_pool_get_connection();

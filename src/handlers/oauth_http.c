@@ -304,7 +304,10 @@ static HttpResponse *client_credentials(const HttpRequest *req, const char *body
             url64[n] = '\0';
             raw_len = crypto_base64url_decode(url64, n, raw, sizeof(raw) - 1);
         }
-        char *colon = raw_len > 0 ? memchr(raw, ':', (size_t)raw_len) : NULL;
+        /* A NUL among the decoded bytes would end the ID or the secret early, so a request
+           could name a client by a prefix of what it sent */
+        char *colon = raw_len > 0 && !memchr(raw, '\0', (size_t)raw_len)
+                    ? memchr(raw, ':', (size_t)raw_len) : NULL;
         if (!refused && colon) {
             raw[raw_len] = '\0';
             *colon = '\0';
@@ -325,7 +328,11 @@ static HttpResponse *client_credentials(const HttpRequest *req, const char *body
                 refused = response_oauth_error(401, "invalid_client", "Malformed Basic credentials");
             }
             free(id);
-            cleanse_free(secret);
+            /* By its size: a failed decode can leave it partly written, or not written */
+            if (secret) {
+                OPENSSL_cleanse(secret, secret_size);
+                free(secret);
+            }
         } else if (!refused) {
             refused = response_oauth_error(401, "invalid_client", "Malformed Basic credentials");
         }
