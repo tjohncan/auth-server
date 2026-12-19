@@ -3575,9 +3575,12 @@ All endpoints require RS key authentication and `allow_user_provisioning = true`
   linked to this resource server's clients. That's what lets a resource server tell whether
   someone already has an account before it invites them. It can find anyone by `user_id`,
   username or verified address, and the reply gives that user's username and all their
-  addresses, verified or not. Each organization's admins (or its org keys) switch provisioning
-  on for their own resource servers, so on a shared server every organization is trusted with
-  that much.
+  addresses, verified or not. It can also link any of them to its own clients. A client
+  registered by its ID asks the user nothing at sign-in, so a user it links who is signed in
+  to this server, and lands on its `/authorize`, is signed in to its app without a page or a
+  click: the app learns who the visitor is. Each organization's admins (or its org keys)
+  switch provisioning on for their own resource servers, so on a shared server every
+  organization is trusted with that much.
 - **Scope**: Client-user operations scoped to clients linked to the authenticated RS
 - **Content-Type**: `application/json` for all endpoints (including GET)
 - **Audience**: Resource server backends
