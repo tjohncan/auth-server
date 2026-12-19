@@ -95,7 +95,7 @@ static HttpResponse *rs_authenticate(const HttpRequest *req,
     }
 
     log_key_usage(out->db, KEY_USAGE_RESOURCE_SERVER, rs_key_pin, operation,
-                  http_request_get_client_ip(req, NULL),
+                  http_request_get_client_ip(req),
                   http_request_get_user_agent(req));
 
     return NULL;
@@ -194,7 +194,7 @@ HttpResponse *rs_provision_user_handler(const HttpRequest *req) {
     rs_user_info_t info = {0};
     int rc = rs_handler_provision_user(auth.db, auth.rs_pin, username, email,
                                         g_config->invitation_token_ttl_seconds,
-                                        http_request_get_client_ip(req, NULL),
+                                        http_request_get_client_ip(req),
                                         by_email, creatable, &info);
 
     if (rc != 0) {

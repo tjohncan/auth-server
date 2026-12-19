@@ -149,12 +149,11 @@ int http_set_client_ip_header(const char *name);
  *
  * Parameters:
  *   req       - Parsed HTTP request
- *   socket_ip - Returned when the header is absent, or holds something that
- *               isn't an IPv4 or IPv6 address (every caller passes NULL)
  *
- * Returns: Client IP string (thread-local or header value, don't free)
+ * Returns: Client IP string (thread-local or header value, don't free), or NULL
+ * when the header is absent or holds something that isn't an IPv4 or IPv6 address
  */
-const char *http_request_get_client_ip(const HttpRequest *req, const char *socket_ip);
+const char *http_request_get_client_ip(const HttpRequest *req);
 
 /*
  * http_request_get_user_agent - The User-Agent header, fit for storing: at most

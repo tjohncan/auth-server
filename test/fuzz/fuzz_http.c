@@ -32,9 +32,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         http_request_get_header(&req, "Content-Length");
 
         /* Client IP: memcpy()s an attacker-controlled X-Forwarded-For / X-Real-IP
-         * value into a fixed 46-byte buffer. Every production caller passes NULL
-         * for the socket_ip fallback, so we do too. */
-        http_request_get_client_ip(&req, NULL);
+         * value into a fixed 46-byte buffer. */
+        http_request_get_client_ip(&req);
     }
 
     /* The two layers read one request: on a request the socket layer frames (its

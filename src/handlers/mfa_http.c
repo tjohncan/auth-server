@@ -287,7 +287,7 @@ HttpResponse *mfa_verify_handler(const HttpRequest *req) {
 
     /* Verify TOTP code */
     int result = mfa_verify(db, session.user_account_pin, method_id, code,
-                            http_request_get_client_ip(req, NULL),
+                            http_request_get_client_ip(req),
                             http_request_get_user_agent(req));
     OPENSSL_cleanse(code, strlen(code));
     free(code);

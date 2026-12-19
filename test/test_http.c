@@ -757,7 +757,7 @@ static int client_ip_is(const char *headers, const char *expected) {
     snprintf(raw, sizeof(raw), "GET /x HTTP/1.0\r\n%s\r\n", headers);
     HttpRequest req = http_request_parse(raw, strlen(raw));
     assert(req.method == HTTP_GET);
-    const char *ip = http_request_get_client_ip(&req, NULL);
+    const char *ip = http_request_get_client_ip(&req);
     int same = expected ? (ip && strcmp(ip, expected) == 0) : ip == NULL;
     http_request_cleanup(&req);
     return same;

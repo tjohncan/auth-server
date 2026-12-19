@@ -442,13 +442,13 @@ const char *http_request_get_user_agent(const HttpRequest *req) {
     return stored;
 }
 
-const char *http_request_get_client_ip(const HttpRequest *req, const char *socket_ip) {
+const char *http_request_get_client_ip(const HttpRequest *req) {
     /* X-Real-IP, as the shipped nginx sets it: overwritten with the real peer. No
      * falling back to X-Forwarded-For when it's absent, since its first entry is
      * whatever the client sent. */
     if (g_client_ip_header == CLIENT_IP_X_REAL_IP) {
         const char *real_ip = http_request_get_header(req, "X-Real-IP");
-        return (real_ip && is_ip_address(real_ip)) ? real_ip : socket_ip;
+        return (real_ip && is_ip_address(real_ip)) ? real_ip : NULL;
     }
 
     /* The last X-Forwarded-For entry: the address the nearest proxy appended to
@@ -461,21 +461,21 @@ const char *http_request_get_client_ip(const HttpRequest *req, const char *socke
                 forwarded = req->headers[i].value;
             }
         }
-        if (!forwarded) return socket_ip;
+        if (!forwarded) return NULL;
 
         const char *comma = strrchr(forwarded, ',');
         const char *last = comma ? comma + 1 : forwarded;
         while (*last == ' ' || *last == '\t') last++;
         size_t len = strlen(last);
         while (len > 0 && (last[len - 1] == ' ' || last[len - 1] == '\t')) len--;
-        if (len == 0) return socket_ip;
+        if (len == 0) return NULL;
 
         /* Thread-local buffer for the extracted address (one per thread) */
         static __thread char last_ip[INET6_ADDRSTRLEN];
         if (len >= sizeof(last_ip)) len = sizeof(last_ip) - 1;
         memcpy(last_ip, last, len);
         last_ip[len] = '\0';
-        return is_ip_address(last_ip) ? last_ip : socket_ip;
+        return is_ip_address(last_ip) ? last_ip : NULL;
     }
 
     /* DESIGN DECISION: no proxy header means no client IP, and we do NOT substitute
@@ -483,15 +483,12 @@ const char *http_request_get_client_ip(const HttpRequest *req, const char *socke
      * through the reverse proxy (it terminates TLS), which sets one of the headers
      * above; behind that proxy the socket peer is the proxy's own address, so logging
      * it as the client would record a wrong, misleading value (often 127.0.0.1) rather
-     * than an honest "unknown". Every caller passes NULL for socket_ip and every audit
-     * sink treats a NULL source_ip as unknown (binds SQL NULL), so unknown is
-     * representable. Direct-connection identity, where the socket peer IS the client, is
-     * needed only for localhost-only endpoints and is enforced separately by
-     * is_localhost() on req->remote_ip — which cannot be spoofed by these headers.
-     *
-     * TODO: socket_ip is therefore vestigial — every caller passes NULL, so this
-     * always returns NULL. The parameter could be dropped. */
-    return socket_ip;
+     * than an honest "unknown". Every audit sink treats a NULL source_ip as unknown
+     * (binds SQL NULL), so unknown is representable. Direct-connection identity, where
+     * the socket peer IS the client, is needed only for localhost-only endpoints and is
+     * enforced separately by is_localhost() on req->remote_ip — which cannot be spoofed
+     * by these headers. */
+    return NULL;
 }
 
 size_t http_find_header_end(const char *buffer, size_t length, size_t already_scanned) {

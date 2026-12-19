@@ -192,7 +192,7 @@ HttpResponse *login_handler(const HttpRequest *req) {
 
     int rc = session_authenticate_and_create(
         db, username, password,
-        http_request_get_client_ip(req, NULL),  /* source_ip */
+        http_request_get_client_ip(req),  /* source_ip */
         http_request_get_user_agent(req),  /* user_agent */
         g_config->session_ttl_seconds,
         &session_token,
@@ -905,7 +905,7 @@ HttpResponse *create_email_verification_token_handler(const HttpRequest *req) {
     int result = user_create_email_verification_token(
         db, session.user_account_pin, email,
         g_config->email_verification_token_ttl_seconds,
-        http_request_get_client_ip(req, NULL),
+        http_request_get_client_ip(req),
         token);
 
     if (result != 0) {
@@ -1102,7 +1102,7 @@ HttpResponse *request_password_reset_handler(const HttpRequest *req) {
     int result = user_create_password_reset_token(
         db, email,
         g_config->password_reset_token_ttl_seconds,
-        http_request_get_client_ip(req, NULL),
+        http_request_get_client_ip(req),
         token);
 
     if (result == 0) {
@@ -1536,7 +1536,7 @@ HttpResponse *request_passwordless_login_handler(const HttpRequest *req) {
     int result = user_create_passwordless_login_token(
         db, email,
         g_config->passwordless_login_token_ttl_seconds,
-        http_request_get_client_ip(req, NULL),
+        http_request_get_client_ip(req),
         return_to, token);
 
     if (result == 0) {
@@ -1699,7 +1699,7 @@ HttpResponse *passwordless_login_handler(const HttpRequest *req) {
     unsigned char session_id[16];
     rc = oauth_session_create(db, user_pin, user_id, session_token,
                               "passwordless",
-                              http_request_get_client_ip(req, NULL),
+                              http_request_get_client_ip(req),
                               http_request_get_user_agent(req),
                               g_config->session_ttl_seconds,
                               session_id);
