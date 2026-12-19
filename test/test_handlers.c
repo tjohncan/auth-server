@@ -3496,6 +3496,61 @@ static int url_sign_in_checks(void) {
         FAIL("a grant begun ten days back, refreshed since, lists as connected %lld s ago", connected_ago);
     }
 
+    /* 5b2. An agent whose document doesn't list refresh_token keeps only an access token
+            from its sign-in. Connected Apps lists it, and disconnecting it revokes that
+            token, as withdrawal would. */
+    char rs3[33], rs3_key[33], rs3_secret[128], doc3[512], query3[320], client3[33] = "";
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"signin_mcp3\","
+             "\"display_name\":\"Signin MCP 3\",\"address\":\"https://mcp3.signin.example/mcp\"}", g_org_id);
+    if (admin_create("/api/admin/resource-servers", json, "id", rs3, sizeof(rs3)) != 0) return 1;
+    snprintf(json, sizeof(json), "{\"resource_server_id\":\"%s\"}", rs3);
+    r = post_json("/api/admin/resource-server-keys", g_admin_cookie, json);
+    if (field(&r, "key_id", rs3_key, sizeof(rs3_key)) != 0 ||
+        field(&r, "secret", rs3_secret, sizeof(rs3_secret)) != 0) {
+        FAIL("an RS key create answered %d", r.status);
+    }
+    reply_free(&r);
+    snprintf(doc3, sizeof(doc3), "{\"client_id\":\"" CLAUDE_DOC_URL "\",\"client_name\":\"No refresh\","
+             "\"redirect_uris\":[\"http://localhost/callback\"],\"token_endpoint_auth_method\":\"none\"}");
+    snprintf(query3, sizeof(query3), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", rs3);
+    if (register_status(query3, doc3, body, sizeof(body)) != 200) FAIL("registering without refresh_token: %s", body);
+    char *id3 = json_get_string(body, "client_id");
+    if (id3) snprintf(client3, sizeof(client3), "%s", id3);
+    free(id3);
+    snprintf(target, sizeof(target), SIGNIN_QUERY, SIGNIN_URL_ENC, SIGNIN_REDIRECT_ENC,
+             "https%3A%2F%2Fmcp3.signin.example%2Fmcp");
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    char link3[4096];
+    int paged = r.status == 200 && r.body && consent_link(r.body, "allow", link3, sizeof(link3)) == 0;
+    reply_free(&r);
+    if (!paged) FAIL("no consent page for the agent without refresh_token");
+    r = request("GET", link3, g_admin_cookie, CLICKED, NULL, NULL);
+    c = r.location ? strstr(r.location, "?code=") : NULL;
+    code[0] = '\0';
+    if (c) snprintf(code, sizeof(code), "%.*s", (int)strcspn(c + 6, "&"), c + 6);
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int exchanged3 = token_form("/token", form, body, sizeof(body));
+    char *at3 = json_get_string(body, "access_token");
+    char *rt_none = json_get_string(body, "refresh_token");
+    int access_only = at3 && !rt_none;
+    free(rt_none);
+    r = request("GET", "/api/user/connected-apps", g_admin_cookie, NULL, NULL, NULL);
+    int listed3 = r.status == 200 && r.body && client3[0] && strstr(r.body, client3);
+    reply_free(&r);
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\"}", client3);
+    r = request("DELETE", "/api/user/connected-apps", g_admin_cookie, NULL, "application/json", json);
+    int disconnected3 = r.status;
+    reply_free(&r);
+    int active3 = at3 ? introspect_active(at3, rs3, rs3_key, rs3_secret) : -1;
+    free(at3);
+    if (exchanged3 != 200 || !access_only || !listed3 || disconnected3 != 200 || active3 != 0) {
+        FAIL("an agent without refresh_token exchanged %d (access token only %d), listed %d, "
+             "disconnecting answered %d, and its token then introspected %d", exchanged3,
+             access_only, listed3, disconnected3, active3);
+    }
+
     /* 5c. The operator withdraws the registration: the grant is revoked, and the URL signs
            in no more, though the client is still active; registering again restores it.
            It also cuts a code not yet exchanged, and the access token of a sign-in that
@@ -3759,6 +3814,7 @@ static int url_sign_in_checks(void) {
     printf("✓ an unregistered URL gets a page, and the agent's UUID can't skip consent\n");
     printf("✓ that page repeats no words a link chose, only a plain host name\n");
     printf("✓ the account lists the connected agent, and disconnecting it revokes its grant\n");
+    printf("✓ an agent that keeps only access tokens is listed, and disconnecting it revokes them\n");
     printf("✓ an agent lists as connected since its grant began, which a refresh doesn't move\n");
     printf("✓ the operator withdraws a registration: its grants revoked, its URL signing in no more, "
            "until registered again\n");

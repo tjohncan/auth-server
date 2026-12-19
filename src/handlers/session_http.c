@@ -704,7 +704,8 @@ HttpResponse *connected_apps_handler(const HttpRequest *req) {
  * DELETE /api/user/connected-apps
  *
  * Disconnect an agent: revoke every grant the user holds for it, its refresh tokens and
- * the access tokens issued from them. Body: {"client_id":"<hex>"}. 404 if it isn't an
+ * the access tokens issued from them, an access token no refresh token reached, and a
+ * code not yet exchanged. Body: {"client_id":"<hex>"}. 404 if it isn't an
  * agent the user can disconnect (not a document client); 200 even if no grant was left.
  */
 HttpResponse *delete_connected_app_handler(const HttpRequest *req) {

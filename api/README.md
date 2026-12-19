@@ -2335,9 +2335,10 @@ curl -X DELETE http://localhost:8080/api/user/emails \
 ### GET /api/user/connected-apps
 
 The MCP agents the current user has connected: those signed in with their document's URL
-([A client ID that is a URL](#a-client-id-that-is-a-url)) that the user holds a live refresh
-token for. A refresh token is live when it isn't revoked, isn't expired, and is the newest of
-its grant. The account page lists them.
+([A client ID that is a URL](#a-client-id-that-is-a-url)) that the user holds a live grant of.
+That's a refresh token that isn't revoked, isn't expired, and is the newest of its grant, or an
+access token that isn't revoked or expired, which is all an agent whose document doesn't list
+`refresh_token` holds. The account page lists them.
 
 **Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
@@ -2365,8 +2366,12 @@ began, which a refresh doesn't move. At most 100 are listed, the oldest first.
 ### DELETE /api/user/connected-apps
 
 Disconnect an MCP agent: revoke every grant the current user holds for it, with its refresh
-tokens and the access tokens issued from them. The agent signs in again only through a new
-consent.
+tokens and the access tokens issued from them, an access token no refresh token reached, and a
+code not yet exchanged. The agent signs in again only through a new consent.
+
+A resource server that checks access tokens itself, against `/.well-known/jwks.json`, can't see
+the revocation: it accepts a token it already holds until the token's `exp`
+(`access_token_ttl_seconds`). One that asks `POST /introspect` refuses it at once.
 
 **Authentication**: Session cookie required (MFA must be completed if the user requires it)
 

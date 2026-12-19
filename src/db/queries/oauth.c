@@ -1979,35 +1979,17 @@ static int revoke_client_grants_in(db_handle_t *db, long long user_account_pin,
     return count;
 }
 
-int oauth_revoke_user_client_grants(db_handle_t *db, long long user_account_pin,
-                                    long long client_pin) {
-    if (db_execute_trusted(db, BEGIN_WRITE) != 0) {
-        log_error("Failed to begin revoking a user's grants for a client");
-        return -1;
-    }
-    int count = revoke_client_grants_in(db, user_account_pin, client_pin);
-    if (count < 0) {
-        db_execute_trusted(db, "ROLLBACK");
-        return -1;  /* logged */
-    }
-    if (db_execute_trusted(db, "COMMIT") != 0) {
-        db_execute_trusted(db, "ROLLBACK");
-        log_error("Failed to commit revoking a user's grants for a client");
-        return -1;
-    }
-    return count;
-}
-
-/* Run an UPDATE ... RETURNING bound to one client's pin. Returns how many rows it changed,
-   or -1 (logged) */
+/* Run an UPDATE ... RETURNING bound to one client's pin, and to one user's (user_account_pin
+   > 0) as its second parameter. Returns how many rows it changed, or -1 (logged) */
 static int update_client_rows(db_handle_t *db, const char *sql, long long client_pin,
-                              const char *what) {
+                              long long user_account_pin, const char *what) {
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
         log_error("Failed to prepare the statement to %s", what);
         return -1;
     }
     db_bind_int64(stmt, 1, client_pin);
+    if (user_account_pin > 0) db_bind_int64(stmt, 2, user_account_pin);
     int count = 0, rc;
     while ((rc = db_step(stmt)) == DB_ROW) count++;
     db_finalize(stmt);
@@ -2016,6 +1998,46 @@ static int update_client_rows(db_handle_t *db, const char *sql, long long client
         return -1;
     }
     return count;
+}
+
+int oauth_revoke_user_client_grants(db_handle_t *db, long long user_account_pin,
+                                    long long client_pin) {
+    if (db_execute_trusted(db, BEGIN_WRITE) != 0) {
+        log_error("Failed to begin revoking a user's grants for a client");
+        return -1;
+    }
+
+    /* What withdrawal does for every user (oauth_revoke_client_credentials_in), narrowed
+       to this one: the codes first, so an exchange under way is waited for or refused;
+       then the grants refresh tokens reach; then a live access token no refresh token
+       reached, from a sign-in that issued none: a grant of its own */
+    const char *codes_sql =
+        "UPDATE " TBL_AUTHORIZATION_CODE " "
+        "SET is_exchanged = " BOOL_TRUE ", exchanged_at = " NOW ", updated_at = " NOW " "
+        "WHERE client_pin = " P"1 AND user_account_pin = " P"2 AND is_exchanged = " BOOL_FALSE " "
+        "AND expected_expiry > " NOW " "
+        "RETURNING id";
+    const char *access_sql =
+        "UPDATE " TBL_ACCESS_TOKEN " "
+        "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
+        "WHERE client_pin = " P"1 AND user_account_pin = " P"2 AND is_revoked = " BOOL_FALSE " "
+        "AND expected_expiry > " NOW " "
+        "RETURNING id";
+    int codes = update_client_rows(db, codes_sql, client_pin, user_account_pin,
+                                   "spend a user's codes for a client");
+    int grants = codes < 0 ? -1 : revoke_client_grants_in(db, user_account_pin, client_pin);
+    int alone = grants < 0 ? -1 : update_client_rows(db, access_sql, client_pin, user_account_pin,
+                                                     "revoke a user's access tokens for a client");
+    if (alone < 0) {
+        db_execute_trusted(db, "ROLLBACK");
+        return -1;  /* logged */
+    }
+    if (db_execute_trusted(db, "COMMIT") != 0) {
+        db_execute_trusted(db, "ROLLBACK");
+        log_error("Failed to commit revoking a user's grants for a client");
+        return -1;
+    }
+    return grants + alone;
 }
 
 int oauth_revoke_client_credentials_in(db_handle_t *db, long long client_pin,
@@ -2033,7 +2055,7 @@ int oauth_revoke_client_credentials_in(db_handle_t *db, long long client_pin,
         "WHERE client_pin = " P"1 AND is_exchanged = " BOOL_FALSE " "
         "AND expected_expiry > " NOW " "
         "RETURNING id";
-    int codes = update_client_rows(db, codes_sql, client_pin, "spend a client's codes");
+    int codes = update_client_rows(db, codes_sql, client_pin, -1, "spend a client's codes");
     if (codes < 0) return -1;
 
     int grants = revoke_client_grants_in(db, -1, client_pin);
@@ -2047,7 +2069,7 @@ int oauth_revoke_client_credentials_in(db_handle_t *db, long long client_pin,
         "WHERE client_pin = " P"1 AND is_revoked = " BOOL_FALSE " "
         "AND expected_expiry > " NOW " "
         "RETURNING id";
-    int alone = update_client_rows(db, access_sql, client_pin, "revoke a client's access tokens");
+    int alone = update_client_rows(db, access_sql, client_pin, -1, "revoke a client's access tokens");
     if (alone < 0) return -1;
 
     *out_grants = grants + alone;
