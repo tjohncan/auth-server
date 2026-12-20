@@ -262,6 +262,17 @@ int user_add_email(db_handle_t *db, long long user_account_pin,
                    const char *email);
 
 /*
+ * Whether this account's address was sent a verification email in the last hour.
+ * The account's cap on those (five an hour, across its addresses) counts the links
+ * its addresses hold, which go with an address removed, so the user's own removal
+ * waits out the hour (DELETE /api/user/emails).
+ *
+ * Returns: 1 if one was, 0 if not, -1 on error
+ */
+int user_email_verification_sent_recently(db_handle_t *db, long long user_account_pin,
+                                          const char *email);
+
+/*
  * Delete email from user account (idempotent), with its verification and
  * invitation links. Deleting one also voids the account's outstanding
  * password-reset and passwordless sign-in links, as deactivating does: neither is

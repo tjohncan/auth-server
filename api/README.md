@@ -2323,6 +2323,9 @@ Remove an email address from the current user's account.
 - No restriction on deleting primary emails (caller's responsibility)
 - Removing one voids the account's outstanding password-reset and passwordless sign-in links,
   so one sent to the address removed stops working; ask for a new one at an address kept
+- An address sent a verification email in the last hour stays until the hour is out (409): its
+  links count toward the account's five an hour, and would go with it. The operator's
+  `DELETE /api/admin/users/emails` removes it regardless
 
 **Error Responses**:
 
@@ -2337,6 +2340,13 @@ Remove an email address from the current user's account.
 ```json
 {
   "error": "Authentication required"
+}
+```
+
+- **409 Conflict** (a verification email went to it within the hour):
+```json
+{
+  "error": "A verification email went to this address within the hour: it can be removed once the hour is out"
 }
 ```
 
@@ -2798,8 +2808,10 @@ Request a verification email for one of the current user's email addresses.
 **Notes**:
 - The email must belong to the current user's account
 - Sends an email containing a verification link to the address
-- Rate limited: maximum 5 verification emails per address per hour
-- Rate limit counts all tokens issued, regardless of whether they were used
+- Rate limited: at most 5 verification emails an hour per account, across all its addresses
+- The limit counts every link issued, used or not. An address sent one in the last hour can't be
+  removed by the user until the hour is out (`DELETE /api/user/emails`), so removing it and adding
+  it again doesn't start the count over
 - Token TTL is configured via `email_verification_token_ttl_seconds`
 
 **Error Responses**:

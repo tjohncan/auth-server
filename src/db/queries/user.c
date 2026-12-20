@@ -1687,9 +1687,13 @@ int user_create_email_verification_token(db_handle_t *db,
         return -1;
     }
 
-    /* INSERT-SELECT with rate limit guard:
-     * Inserts only if the email exists for this user AND fewer than 5
-     * active tokens exist. Uses RETURNING to detect success. */
+    /* INSERT-SELECT with rate limit guard, RETURNING to tell success: only for an
+     * address the account has, and only while the account has had fewer than five in
+     * the hour, across all its addresses. A count per address would start again from
+     * nothing for each address added, and when one was removed and added back, which
+     * would mail anyone without end. DELETE /api/user/emails keeps an address for the
+     * hour after its last one (user_email_verification_sent_recently), so removing it
+     * can't take its links out of the count either. */
     const char *sql =
         "INSERT INTO " TBL_EMAIL_VERIFICATION_TOKEN " "
         "(id, user_email_pin, token, issued_at, expected_expiry, source_ip) "
@@ -1700,7 +1704,8 @@ int user_create_email_verification_token(db_handle_t *db,
         "AND U.is_active = " BOOL_TRUE " "
         "AND NOT EXISTS ("
             "SELECT 1 FROM " TBL_EMAIL_VERIFICATION_TOKEN " T "
-            "WHERE T.user_email_pin = E.pin "
+            "JOIN " TBL_USER_EMAIL " A ON A.pin = T.user_email_pin "
+            "WHERE A.user_account_pin = " P"5 "
             "AND T.issued_at > " SECONDS_AGO("3600") " "
             "LIMIT 1 OFFSET 4"
         ") "
@@ -1747,6 +1752,43 @@ int user_create_email_verification_token(db_handle_t *db,
     }
 
     log_error("Failed to insert verification token");
+    return -1;
+}
+
+int user_email_verification_sent_recently(db_handle_t *db, long long user_account_pin,
+                                          const char *email) {
+    if (!db || !email) {
+        log_error("Invalid arguments to user_email_verification_sent_recently");
+        return -1;
+    }
+
+    char lower_buf[256];
+    str_to_lower(lower_buf, sizeof(lower_buf), email);
+    char email_hash[HMAC_SHA256_HEX_LENGTH];
+    if (hash_field(lower_buf, email_hash, sizeof(email_hash)) != 0) {
+        log_error("Failed to hash email for the verification check");
+        return -1;
+    }
+
+    const char *sql =
+        "SELECT 1 FROM " TBL_EMAIL_VERIFICATION_TOKEN " T "
+        "JOIN " TBL_USER_EMAIL " E ON E.pin = T.user_email_pin "
+        "WHERE E.user_account_pin = " P"1 AND E.email_hash = " P"2 "
+        "AND T.issued_at > " SECONDS_AGO("3600") " "
+        "LIMIT 1";
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the verification check");
+        return -1;
+    }
+    db_bind_int64(stmt, 1, user_account_pin);
+    db_bind_text(stmt, 2, email_hash, -1);
+    int rc = db_step(stmt);
+    db_finalize(stmt);
+    if (rc == DB_ROW) return 1;
+    if (rc == DB_DONE) return 0;
+    log_error("Failed to check for a recent verification email");
     return -1;
 }
 

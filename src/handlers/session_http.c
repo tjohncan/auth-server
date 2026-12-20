@@ -771,6 +771,21 @@ HttpResponse *delete_email_handler(const HttpRequest *req) {
         return response_json_error(400, "email required");
     }
 
+#ifdef EMAIL_SUPPORT
+    /* An address sent a verification email within the hour stays for the rest of it.
+       Removing it removes its links, which the account's cap on those emails counts,
+       so removing it and adding it again would mail any address without end. The
+       operator's DELETE /api/admin/users/emails removes it regardless. */
+    int recent = user_email_verification_sent_recently(db, session.user_account_pin, email);
+    if (recent != 0) {
+        free(email);
+        return recent < 0
+            ? response_json_error(500, "Failed to delete email")
+            : response_json_error(409, "A verification email went to this address within the "
+                                       "hour: it can be removed once the hour is out");
+    }
+#endif
+
     int result = user_delete_email(db, session.user_account_pin, email);
     free(email);
 

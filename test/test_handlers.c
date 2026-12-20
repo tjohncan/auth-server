@@ -4114,7 +4114,8 @@ static int test_password_length(void) {
  * link to it that sets the password. A verification link outstanding when the
  * account is deactivated is void after reactivation, like the other links: an
  * address someone added while they held the account doesn't verify after the
- * operator's recovery, so it can't then take reset links.
+ * operator's recovery, so it can't then take reset links. Verification emails are
+ * five an hour per account, and removing an address doesn't start the count over.
  */
 static int test_email_links(void) {
     printf("\n=== Emailed links ===\n");
@@ -4180,6 +4181,46 @@ static int test_email_links(void) {
     if (r.status != 400) FAIL("a verification link from before deactivation answered %d", r.status);
     reply_free(&r);
     printf("✓ deactivation voids an outstanding verification link\n");
+
+    /* 2b. Verification emails are five an hour per account, across its addresses, the
+           two above included. An address mailed within the hour can't be removed, so
+           removing it and adding it back doesn't start the count over. */
+    if (login("mailer", "the reset password", cookie, sizeof(cookie)) != 0) FAIL("can't sign in");
+    r = post_json("/api/user/emails", cookie, "{\"email\":\"third@example.com\"}");
+    added = r.status;
+    reply_free(&r);
+    if (added != 200) FAIL("adding a third address answered %d", added);
+    int mailed = 0, refused = 0;
+    while (!refused && mailed < 5) {
+        r = post_json("/email-verification-token", cookie, "{\"email\":\"third@example.com\"}");
+        sent = r.status;
+        reply_free(&r);
+        if (sent != 200) {
+            refused = sent;
+        } else if (mail_token("third@example.com", token, sizeof(token)) != 0) {
+            FAIL("a verification answered 200 with no mail");
+        } else {
+            mailed++;
+        }
+    }
+    if (mailed != 3 || refused != 400) {
+        FAIL("with two sent in the hour, a third address got %d more, then %d", mailed, refused);
+    }
+    r = request("DELETE", "/api/user/emails", cookie, NULL, "application/json",
+                "{\"email\":\"third@example.com\"}");
+    int removed = r.status;
+    reply_free(&r);
+    r = post_json("/api/user/emails", cookie, "{\"email\":\"fourth@example.com\"}");
+    added = r.status;
+    reply_free(&r);
+    r = post_json("/email-verification-token", cookie, "{\"email\":\"fourth@example.com\"}");
+    sent = r.status;
+    reply_free(&r);
+    if (removed != 409 || added != 200 || sent != 400) {
+        FAIL("past the cap, removing a mailed address answered %d, and a fourth address's "
+             "verification %d", removed, sent);
+    }
+    printf("✓ five verification emails an hour per account; an address mailed within it stays\n");
 
     /* 3. A request whose query fails isn't "check your inbox", for any address */
     const char *unknown = "{\"email\":\"nobody@example.com\"}";
