@@ -63,6 +63,18 @@ static int validate_pkce(const char *code_verifier,
         return 0;
     }
 
+    /* RFC 7636 4.1: 43 to 128 unreserved characters, which is what makes the challenge
+       hard to invert. The challenge travels in the front channel, so a client sending a
+       short or guessable verifier is refused here, as /authorize refuses a challenge that
+       isn't S256's, rather than left open without knowing it. */
+    size_t verifier_len = strlen(code_verifier);
+    if (verifier_len < 43 || verifier_len > 128 ||
+        strspn(code_verifier, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                              "0123456789-._~") != verifier_len) {
+        log_info("PKCE code_verifier isn't 43 to 128 unreserved characters (RFC 7636)");
+        return 0;
+    }
+
     /* S256: BASE64URL(SHA256(code_verifier)) must match code_challenge */
 
     /* Compute SHA256 hash of code_verifier */

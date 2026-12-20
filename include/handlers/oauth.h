@@ -115,7 +115,8 @@ int oauth_authorize(db_handle_t *db,
  *                    (oauth_client_lookup): active, in an active organization
  *   code           - Authorization code from client
  *   redirect_uri   - Redirect URI (must match code's redirect_uri)
- *   code_verifier  - PKCE code verifier (optional for confidential clients, required for public)
+ *   code_verifier  - PKCE code verifier, required for every client: 43 to 128 unreserved
+ *                    characters (RFC 7636)
  *   resource       - Resource server address (RFC 8707, optional - NULL uses client's single linked resource if unambiguous)
  *   out_response   - Output: Token response (caller must free with oauth_token_response_free)
  *

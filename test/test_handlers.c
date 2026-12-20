@@ -372,9 +372,9 @@ static Reply authorize_with(const char *challenge) {
     return request("GET", target, g_admin_cookie, NULL, NULL, NULL);
 }
 
-/* The same with the verifier's challenge; the code from the redirect */
-static int authorize(char *code, size_t size) {
-    Reply r = authorize_with(PKCE_CHALLENGE);
+/* The code from the redirect, for this challenge */
+static int authorize_for(const char *challenge, char *code, size_t size) {
+    Reply r = authorize_with(challenge);
     const char *q = r.location ? strchr(r.location, '?') : NULL;
     char *c = q ? http_query_get_param(q + 1, "code") : NULL;
     char *state = q ? http_query_get_param(q + 1, "state") : NULL;
@@ -384,6 +384,11 @@ static int authorize(char *code, size_t size) {
     free(state);
     reply_free(&r);
     return ok ? 0 : -1;
+}
+
+/* The same with the verifier's challenge */
+static int authorize(char *code, size_t size) {
+    return authorize_for(PKCE_CHALLENGE, code, size);
 }
 
 static Reply exchange(const char *code, const char *verifier) {
@@ -505,10 +510,18 @@ static int test_authorization_code_flow(void) {
     }
     printf("✓ the one-time link forms take form-encoded bodies alone\n");
 
-    /* 1. The wrong verifier is refused and the right one exchanges, so the
-          refusal was PKCE's (it's checked before the code is spent) */
+    /* 1. A verifier shorter than RFC 7636's 43 characters is refused, though its
+          challenge (S256 of "x") is a proper one and it matches it. The wrong verifier
+          is refused and the right one exchanges, so the refusal was PKCE's (it's checked
+          before the code is spent). */
+    if (authorize_for("LXEWQrcmsEQBYnyp-6wy9chTD7GQPMTbAiWHF5IaSIE", code, sizeof(code)) != 0) {
+        FAIL("/authorize did not redirect with a code");
+    }
+    Reply r = exchange(code, "x");
+    if (r.status != 400) FAIL("a one-character PKCE verifier answered %d", r.status);
+    reply_free(&r);
     if (authorize(code, sizeof(code)) != 0) FAIL("/authorize did not redirect with a code");
-    Reply r = exchange(code, "wrong-verifier-wrong-verifier-wrong-verifier-x");
+    r = exchange(code, "wrong-verifier-wrong-verifier-wrong-verifier-x");
     if (r.status != 400) FAIL("an exchange with the wrong PKCE verifier answered %d", r.status);
     reply_free(&r);
     r = exchange(code, PKCE_VERIFIER);
@@ -518,7 +531,7 @@ static int test_authorization_code_flow(void) {
     }
     reply_free(&r);
     if (userinfo_status(access) != 200) FAIL("a fresh access token is refused at /userinfo");
-    printf("✓ a code exchanges only with its PKCE verifier\n");
+    printf("✓ a code exchanges only with its PKCE verifier, 43 to 128 unreserved characters\n");
 
     /* 2. The same code again: refused, and the tokens it issued are revoked */
     r = exchange(code, PKCE_VERIFIER);

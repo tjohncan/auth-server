@@ -1452,7 +1452,7 @@ code_verifier=<pkce_verifier>
 | code          | Yes         | Authorization code from /authorize                          |
 | redirect_uri  | Yes         | Must match redirect_uri used in /authorize                  |
 | client_id     | Yes         | Client UUID (hex-encoded)                                   |
-| code_verifier | Yes         | PKCE verifier (required for all authorization_code clients) |
+| code_verifier | Yes         | PKCE verifier (required for all authorization_code clients): 43 to 128 of `A-Z a-z 0-9 - . _ ~` (RFC 7636); any other is refused with `invalid_grant` |
 | resource      | No          | Resource server address (RFC 8707)                          |
 | client_key_id | Conditional | Client key UUID (required for confidential clients)         |
 | client_secret | Conditional | Client secret (required for confidential clients)           |
@@ -1530,7 +1530,7 @@ their protection).
 # Exchange authorization code
 curl -X POST http://localhost:8080/token \
   -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "grant_type=authorization_code&code=abc123&redirect_uri=http://localhost:3000/callback&client_id=555e5478e10b41c4a554098765432100&code_verifier=xyz789"
+  -d "grant_type=authorization_code&code=abc123&redirect_uri=http://localhost:3000/callback&client_id=555e5478e10b41c4a554098765432100&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 
 # Refresh access token
 curl -X POST http://localhost:8080/token \
