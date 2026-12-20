@@ -1956,11 +1956,10 @@ resource_server_secret=<resource_server_secret>
   - Invalid tokens
   - Expired tokens
   - Revoked tokens
-  - Tokens whose user, client, resource server or client's organization has been deactivated
+  - Tokens whose user, client or client's organization has been deactivated
   - Tokens whose client has been unlinked from the resource server, or whose user has been unlinked from the client (a universal client's users need no link)
   - Tokens not belonging to the authenticated resource server
-  - Authentication failures
-- This prevents information disclosure per RFC 7662
+- A `401` (`{"error": "invalid_client", ...}`) means the resource server's own credentials didn't authenticate: a wrong secret, a revoked or deleted key, or a resource server or organization that has been deactivated. It says nothing about the token. RFC 7662 (section 2.3) asks for it, so a resource server can tell its broken configuration from its users' tokens
 - A `500` (`{"error": "Internal server error"}`) means the check itself failed, and says nothing about the token: don't take it as inactive, or as active
 - Primarily used by resource servers to validate access tokens before granting access to protected resources
 - The `sub` field is omitted for machine-to-machine (client_credentials) tokens

@@ -2153,6 +2153,9 @@ HttpResponse *revoke_handler(const HttpRequest *req) {
  *
  * Response (inactive token):
  *   {"active": false}
+ *
+ * Response (the resource server's own credentials don't authenticate):
+ *   401 {"error": "invalid_client", ...}
  */
 HttpResponse *introspect_handler(const HttpRequest *req) {
     HttpResponse *ct_err = require_content_type(req, "application/x-www-form-urlencoded");
@@ -2235,8 +2238,12 @@ HttpResponse *introspect_handler(const HttpRequest *req) {
         cleanse_free(token);
         free(token_type_hint);
         log_warn("Resource server authentication failed for introspect request");
-        /* Return inactive per RFC 7662 (don't leak auth failures) */
-        return response_json_ok("{\"active\":false}");
+        /* RFC 7662 section 2.3: a protected resource whose credentials are invalid
+           gets a 401, shaped as RFC 6749 section 5.2's. "active": false would hide
+           nothing, since the same credentials get a 401 at the /api/rs endpoints,
+           and would make a resource server with a broken key turn away every user,
+           with nothing pointing at the key. */
+        return response_oauth_error(401, "invalid_client", "Resource server authentication failed");
     }
 
     log_key_usage(db, KEY_USAGE_RESOURCE_SERVER, rs_key_pin, "introspect",

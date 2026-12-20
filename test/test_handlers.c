@@ -1077,6 +1077,17 @@ static int test_client_credentials(void) {
     if (introspect_active(token, rs_b, kb, sb) != 0) FAIL("RS B can see RS A's token");
     printf("✓ a client_credentials token introspects active for its server only\n");
 
+    /* 1a. Credentials that don't authenticate get a 401 (RFC 7662 section 2.3), not
+           "active": false, which would make a resource server with a broken key turn
+           every user away with nothing pointing at the key */
+    snprintf(form, sizeof(form), "token=%s&resource_server_id=%s&resource_server_key_id=%s"
+             "&resource_server_secret=not-the-secret", token, rs_a, ka);
+    r = post_form("/introspect", form);
+    int refused = r.status == 401 && strstr(r.body, "\"invalid_client\"") != NULL;
+    if (!refused) FAIL("a wrong resource server secret at /introspect answered %d: %s", r.status, r.body);
+    reply_free(&r);
+    printf("✓ a resource server whose credentials don't authenticate gets 401 at /introspect\n");
+
     /* 1b. The standard methods, as off-the-shelf libraries send them. A generated secret
            begins with its key's ID, so client_secret_post needs no client_key_id, and
            client_secret_basic sends only the ID and the secret, each URL-decoded first.
