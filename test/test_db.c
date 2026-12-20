@@ -1146,8 +1146,8 @@ static config_t *config_from(const char *lines) {
  * out takes the password setting's value, so an auth.conf from before they existed
  * hashes every secret as it did. Set, they're the machine secrets' alone, held to
  * the method's iteration limit like the password ones. Then a config file that
- * can't be read, the admin API's listeners, strict, and the settings that can't be
- * empty.
+ * can't be read, the admin API's listeners, strict, a line too long to read whole,
+ * and the settings that can't be empty.
  *
  * Returns 0 on success.
  */
@@ -1313,6 +1313,20 @@ static int test_config(void) {
     log_info("  password_min_length: 43 loads, 44 refuses the start (OK)");
     log_info("  strict: off by default; on, the shipped key or a password minimum under 8 "
              "refuses the start (OK)");
+
+    /* A line too long to read whole refuses the start: read in pieces, its setting
+       would take part of its value (a key sealing the database under part of itself) */
+    char long_line[1200];
+    int n = snprintf(long_line, sizeof(long_line), "encryption_key = ");
+    memset(long_line + n, 'k', 1100);
+    snprintf(long_line + n + 1100, sizeof(long_line) - (size_t)n - 1100, "\n");
+    config_t *cut = config_from(long_line);
+    if (cut) {
+        config_free(cut);
+        log_error("Config: a line longer than the reader's buffer loaded, read in pieces");
+        return 1;
+    }
+    log_info("  a line too long to read whole refuses the start (OK)");
 
     /* A strict value it can't read refuses the start, in the file or in
        AUTH_STRICT, which wins over the file; strict_env renames the variable, and

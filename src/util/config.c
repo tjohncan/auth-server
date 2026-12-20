@@ -1458,7 +1458,25 @@ config_t *config_load(const char *config_file) {
 
             /* Remove newline */
             size_t len = strlen(line);
-            if (len > 0 && line[len - 1] == '\n') line[--len] = '\0';
+            if (len > 0 && line[len - 1] == '\n') {
+                line[--len] = '\0';
+            } else if (len == sizeof(line) - 1) {
+                /* The line goes on past the buffer: refused, rather than read as pieces,
+                   the first a setting whose value is cut short (a key sealing the
+                   database under part of itself), as a value that can't be read is */
+                int next = fgetc(file);
+                if (next != '\n' && next != EOF) {
+                    log_error("Line %d of config file '%s' is longer than %d bytes, so it "
+                              "can't be read whole: shorten it, or set a value that long "
+                              "through its AUTH_ environment variable",
+                              line_num, config_file, MAX_LINE_LENGTH - 1);
+                    fclose(file);
+                    OPENSSL_cleanse(line, sizeof(line));
+                    OPENSSL_cleanse(value, sizeof(value));
+                    config_free(config);
+                    return NULL;
+                }
+            }
             if (len > 0 && line[len - 1] == '\r') line[--len] = '\0';
 
             /* Trim whitespace */
