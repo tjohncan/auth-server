@@ -1348,7 +1348,10 @@ exactly that navigation, so a user holding a perfectly valid session would arriv
 looking logged-out and get bounced to `/login` — silent SSO could never work. `Lax` sends the
 cookie on top-level GET navigations (which `/authorize` is) while still withholding it on
 cross-site POST, so the state-changing endpoints (`/login`, `/logout`, `/api/user/*`) keep their
-CSRF protection.
+CSRF protection against other sites. A sibling subdomain is the same site, though, and its forms'
+POSTs carry the cookie, so those endpoints don't rest on `Lax` alone: `/api/user/*` takes only
+JSON, which a form can't send and another origin can't send without a preflight that's refused,
+and `/logout` refuses a request from another origin.
 
 **Example**:
 ```bash
@@ -2659,6 +2662,14 @@ Set-Cookie: __Host-session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0
 ```json
 {
   "error": "No session to logout"
+}
+```
+
+- **403 Forbidden** (the request comes from another origin, a page on a sibling subdomain
+  included, whose form `SameSite=Lax` doesn't stop; the session stays open):
+```json
+{
+  "error": "Cross-site request refused"
 }
 ```
 

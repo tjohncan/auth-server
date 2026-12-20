@@ -1841,6 +1841,14 @@ HttpResponse *passwordless_login_toggle_handler(const HttpRequest *req) {
 
 HttpResponse *logout_handler(const HttpRequest *req) {
 
+    /* A sign-out from another origin is refused. The session cookie is SameSite=Lax,
+       which a form on a sibling subdomain still carries, and this endpoint takes a
+       request a form can send, so nothing else would stop a page there from signing
+       the user out. The console logs out from this origin. */
+    if (http_request_is_cross_origin(req)) {
+        return response_json_error(403, "Cross-site request refused");
+    }
+
     /* Get session cookie */
     char *session_token = NULL;
     const char *cookie_header = http_request_get_header(req, "Cookie");

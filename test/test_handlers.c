@@ -303,7 +303,8 @@ static int setup(void) {
 /*
  * Logging out closes the session, so its cookie is refused even if the browser
  * kept it. Logging out again with that cookie also answers 200, since nothing
- * is left open, and both answers clear the cookie.
+ * is left open, and both answers clear the cookie. A logout from another origin
+ * is refused: SameSite=Lax lets a form on a sibling subdomain send the cookie.
  */
 static int test_logout(void) {
     printf("\n=== Logout ===\n");
@@ -316,6 +317,20 @@ static int test_logout(void) {
     if (status != 200 || login("leaving", "leaving password", cookie, sizeof(cookie)) != 0) {
         FAIL("could not create and sign in the user");
     }
+
+    r = request("POST", "/logout", cookie,
+                "Sec-Fetch-Site: same-site\r\nOrigin: https://sibling.example\r\n", NULL, "");
+    status = r.status;
+    reply_free(&r);
+    r = request("GET", "/api/user/profile", cookie, NULL, NULL, NULL);
+    int still_open = r.status;
+    reply_free(&r);
+    if (status != 403 || still_open != 200) {
+        FAIL("a logout from a sibling subdomain answered %d, and the session's profile then %d",
+             status, still_open);
+    }
+    printf("✓ a logout from another origin, a sibling subdomain's too, is refused, and the "
+           "session stays\n");
 
     for (int i = 1; i <= 2; i++) {
         r = request("POST", "/logout", cookie, NULL, NULL, "");
