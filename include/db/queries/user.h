@@ -331,6 +331,10 @@ int user_set_primary_email(db_handle_t *db, long long user_account_pin,
  * against the user's daily MFA cap. Someone who had only the old password keeps
  * nothing. A reset and the operator's set-password do the same.
  *
+ * The account's reset links and invitations still outstanding are voided with it,
+ * since any of them could set another password over this one. Every path that
+ * sets a password does that: a reset, an invitation, the operator's set-password.
+ *
  * Revisit if: account-takeover recovery becomes a first-class goal. The shape is
  * then not "close everything" but "close everything except the caller's own
  * session" — the requesting cookie identifies the session to spare, evicting the
@@ -480,7 +484,9 @@ int user_lookup_password_reset_token(db_handle_t *db, const char *token);
  * one transaction marks the token used and sets the password. Both statements
  * re-check (the token, then the account), so a token used, revoked or expired
  * since the first check, or an account deactivated since, is refused and nothing
- * is written. Sessions waiting on MFA close with it, as for user_change_password.
+ * is written. Sessions waiting on MFA close with it, as for user_change_password,
+ * and the account's other reset links and its invitations still outstanding are
+ * voided, since any of them could set another password over this one.
  *
  * Returns: 0 on success, 1 if token invalid/expired/used/revoked or the account
  *          inactive, -1 on error, -2 if password below minimum length
@@ -615,6 +621,8 @@ int user_lookup_invitation_token(db_handle_t *db, const char *token,
  *   1. Mark token used, re-checking it
  *   2. If email present and not yet verified: verify + squatter cleanup
  *   3. Set the password, re-checking that the account is active
+ *   4. Void the account's other invitations and its reset links still
+ *      outstanding, any of which could set another password over this one
  * A re-check that fails rolls all of it back and returns 1.
  *
  * Returns: 0 on success,

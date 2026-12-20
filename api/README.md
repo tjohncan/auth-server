@@ -2458,7 +2458,8 @@ curl -X POST http://localhost:8080/api/user/emails/set-primary \
 
 Change current user's password. Other sessions stay signed in (see the README's Deliberate
 Tradeoffs), except, for a user who requires MFA, sessions that never completed it: opened with the
-old password, they could only submit codes, and they close.
+old password, they could only submit codes, and they close. Any password-reset link or invitation
+still outstanding is voided, since either could set another password over this one.
 
 **Authentication**: Session cookie required
 
@@ -2996,6 +2997,8 @@ with a link to the login page.
 - Hashes the new password and updates the user account
 - For a user who requires MFA, closes their sessions that never completed it (opened with the
   old password, they could only submit codes); other sessions stay
+- Voids the account's other reset links and its invitations still outstanding, since any of them
+  could set another password over this one
 - All in a single transaction
 
 **Error Response** (400 Bad Request):
@@ -3968,3 +3971,5 @@ token=<invitation_token>&password=<new_password>
 - The password can be up to 1024 bytes
 - On success, the user can log in with username + password or email + password
 - Email verification and password set happen atomically in the same transaction
+- The account's other invitations and its reset links still outstanding are voided in that
+  transaction too, since any of them could set another password over this one

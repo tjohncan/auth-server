@@ -1601,7 +1601,9 @@ static int test_mfa_gates(void) {
 
     /* 4. A new password closes the session left waiting on MFA, which could
           still submit codes against the daily cap, and not the signed-in one:
-          changed by the user, by a reset link, or by the operator */
+          changed by the user, by a reset link, or by the operator. It voids the
+          account's other reset links, too: one someone kept could set another
+          password over it. */
     char sql[512], reset_hash[SHA256_HEX_LENGTH], set_json[160], pending_cookie[256];
     if (crypto_sha256_hex("mfa-reset", 9, reset_hash, sizeof(reset_hash)) != 0) FAIL("sha256");
     snprintf(sql, sizeof(sql),
@@ -1619,6 +1621,20 @@ static int test_mfa_gates(void) {
             snprintf(pending_cookie, sizeof(pending_cookie), "%s", third);
         } else if (login("mfa-user", passwords[i], pending_cookie, sizeof(pending_cookie)) != 0) {
             FAIL("could not open a session waiting on MFA");
+        }
+        /* A reset link from before the new password, as someone else could have kept */
+        char spare[16], spare_hash[SHA256_HEX_LENGTH], spare_sql[512];
+        snprintf(spare, sizeof(spare), "mfa-spare-%d", i);
+        if (crypto_sha256_hex(spare, strlen(spare), spare_hash, sizeof(spare_hash)) != 0) {
+            FAIL("sha256");
+        }
+        snprintf(spare_sql, sizeof(spare_sql),
+                 "INSERT INTO " TBL_PASSWORD_RESET_TOKEN " (id, user_account_pin, token, "
+                 "issued_at, expected_expiry) SELECT " NEW_ID ", pin, '%s', " NOW ", "
+                 INTERVAL_SECONDS("3600") " FROM " TBL_USER_ACCOUNT " WHERE id = "
+                 ID_FROM_HEX("%s"), spare_hash, user_id);
+        if (db_execute_direct(db_pool_get_connection(), spare_sql) != 0) {
+            FAIL("could not plant a reset link");
         }
         int changed;
         if (i == 0) {
@@ -1643,13 +1659,16 @@ static int test_mfa_gates(void) {
         r = request("GET", "/api/user/profile", second, NULL, NULL, NULL);
         int signed_in = r.status;
         reply_free(&r);
-        if (pending != 401 || signed_in != 200) {
+        int kept = user_consume_password_reset_token(db_pool_get_connection(), spare,
+                                                     "a kept link's password");
+        if (pending != 401 || signed_in != 200 || kept != 1) {
             FAIL("after %s, the pending session's verify got %d, the signed-in session's "
-                 "profile %d", ways[i], pending, signed_in);
+                 "profile %d, and a reset link from before it %d", ways[i], pending,
+                 signed_in, kept);
         }
     }
-    printf("✓ a new password, however set, closes the session waiting on MFA; the signed-in "
-           "one stays\n");
+    printf("✓ a new password, however set, closes the session waiting on MFA and voids the "
+           "reset links from before it; the signed-in session stays\n");
 
     /* 5. A refused MFA request answers 404 or 409, not 500. Another user's method
           answers as an unknown one does, so method ids can't be told apart. The
@@ -4367,9 +4386,23 @@ static int test_provisioning(void) {
         FAIL("provisioning a new address answered %d", r.status);
     }
     reply_free(&r);
+    /* A reset link outstanding when the invitation is accepted, as someone else could
+       have kept: it can't set another password over the one the invitation sets */
+    char kept_hash[SHA256_HEX_LENGTH], kept_sql[512];
+    if (crypto_sha256_hex("accepted-reset", 14, kept_hash, sizeof(kept_hash)) != 0) FAIL("sha256");
+    snprintf(kept_sql, sizeof(kept_sql),
+             "INSERT INTO " TBL_PASSWORD_RESET_TOKEN " (id, user_account_pin, token, issued_at, "
+             "expected_expiry) SELECT " NEW_ID ", pin, '%s', " NOW ", " INTERVAL_SECONDS("3600") " "
+             "FROM " TBL_USER_ACCOUNT " WHERE id = " ID_FROM_HEX("%s"), kept_hash, accepted);
+    if (db_execute_direct(db_pool_get_connection(), kept_sql) != 0) FAIL("could not plant a reset link");
     if (user_consume_invitation_token(db_pool_get_connection(), token, "an accepted password") != 0) {
         FAIL("a fresh invitation was refused");
     }
+    if (user_consume_password_reset_token(db_pool_get_connection(), "accepted-reset",
+                                          "a kept link's password") != 1) {
+        FAIL("a reset link outstanding when the invitation was accepted can still set a password");
+    }
+    printf("✓ accepting an invitation voids the account's reset links from before it\n");
 #ifdef EMAIL_SUPPORT
     r = provision(NULL, "accepted@example.com");
     if (!provisioned(&r, accepted, 0) || strstr(r.body, "\"invitation\"") ||

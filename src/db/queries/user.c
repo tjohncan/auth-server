@@ -1234,6 +1234,48 @@ static int close_mfa_pending_sessions(db_handle_t *db, long long user_account_pi
     return 0;
 }
 
+/*
+ * A new password, by whichever path (a change, a reset, an invitation, the
+ * operator), voids the account's reset links and invitations still outstanding:
+ * any of them could set another password over this one until it expired, whoever
+ * held it. The link the caller just used is marked used already, so it isn't
+ * touched. Passwordless sign-in links set no password, and stay. Runs inside the
+ * caller's transaction.
+ *
+ * Returns: 0, or -1 on error
+ */
+static int void_password_links(db_handle_t *db, long long user_account_pin) {
+    const char *steps[] = {
+        "UPDATE " TBL_PASSWORD_RESET_TOKEN " "
+        "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
+        "WHERE user_account_pin = " P"1 AND is_used = " BOOL_FALSE
+        " AND is_revoked = " BOOL_FALSE,
+
+        /* No revoked flag; marking it used is what refuses it */
+        "UPDATE " TBL_INVITATION_TOKEN " "
+        "SET is_used = " BOOL_TRUE ", used_at = " NOW ", updated_at = " NOW " "
+        "WHERE user_account_pin = " P"1 AND is_used = " BOOL_FALSE,
+    };
+
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        db_stmt_t *stmt = NULL;
+        if (db_prepare(db, &stmt, steps[i]) != 0) {
+            log_error("Failed to prepare the link voiding statement");
+            return -1;
+        }
+
+        db_bind_int64(stmt, 1, user_account_pin);
+        int rc = db_step(stmt);
+        db_finalize(stmt);
+
+        if (rc != DB_DONE) {
+            log_error("Failed to void the account's reset and invitation links");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 /* DESIGN DECISION: this deliberately does NOT invalidate existing sessions or
  * refresh tokens. Password change is credential hygiene here, not incident
  * response — see the rationale above user_change_password() in
@@ -1361,7 +1403,8 @@ int user_change_password(db_handle_t *db, long long user_account_pin,
         return -1;
     }
 
-    if (close_mfa_pending_sessions(db, user_account_pin) != 0) {
+    if (void_password_links(db, user_account_pin) != 0 ||
+        close_mfa_pending_sessions(db, user_account_pin) != 0) {
         db_execute_trusted(db, "ROLLBACK");
         return -1;
     }
@@ -1449,40 +1492,8 @@ int user_set_password(db_handle_t *db, const unsigned char *user_id,
         return -1;
     }
 
-    /* A reset link or an invitation still outstanding could set another
-     * password over this one, so they are voided with it */
-    const char *void_steps[] = {
-        "UPDATE " TBL_PASSWORD_RESET_TOKEN " "
-        "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
-        "WHERE user_account_pin = " P"1 AND is_used = " BOOL_FALSE
-        " AND is_revoked = " BOOL_FALSE,
-
-        /* No revoked flag; marking it used is what refuses it */
-        "UPDATE " TBL_INVITATION_TOKEN " "
-        "SET is_used = " BOOL_TRUE ", used_at = " NOW ", updated_at = " NOW " "
-        "WHERE user_account_pin = " P"1 AND is_used = " BOOL_FALSE,
-    };
-
-    for (size_t i = 0; i < sizeof(void_steps) / sizeof(void_steps[0]); i++) {
-        if (db_prepare(db, &stmt, void_steps[i]) != 0) {
-            log_error("Failed to prepare the link voiding statement");
-            db_execute_trusted(db, "ROLLBACK");
-            return -1;
-        }
-
-        db_bind_int64(stmt, 1, user_account_pin);
-
-        rc = db_step(stmt);
-        db_finalize(stmt);
-
-        if (rc != DB_DONE) {
-            log_error("Failed to void the account's reset and invitation links");
-            db_execute_trusted(db, "ROLLBACK");
-            return -1;
-        }
-    }
-
-    if (close_mfa_pending_sessions(db, user_account_pin) != 0) {
+    if (void_password_links(db, user_account_pin) != 0 ||
+        close_mfa_pending_sessions(db, user_account_pin) != 0) {
         db_execute_trusted(db, "ROLLBACK");
         return -1;
     }
@@ -2330,7 +2341,8 @@ int user_consume_password_reset_token(db_handle_t *db, const char *token,
         return -1;
     }
 
-    if (close_mfa_pending_sessions(db, user_account_pin) != 0) {
+    if (void_password_links(db, user_account_pin) != 0 ||
+        close_mfa_pending_sessions(db, user_account_pin) != 0) {
         db_execute_trusted(db, "ROLLBACK");
         return -1;
     }
@@ -3205,6 +3217,11 @@ int user_consume_invitation_token(db_handle_t *db, const char *token,
         db_execute_trusted(db, "ROLLBACK");
         if (rc == DB_DONE) return 1;  /* Deactivated since the link was marked used */
         log_error("Failed to set password for invitation");
+        return -1;
+    }
+
+    if (void_password_links(db, user_account_pin) != 0) {
+        db_execute_trusted(db, "ROLLBACK");
         return -1;
     }
 
