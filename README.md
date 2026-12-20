@@ -350,7 +350,7 @@ Generates and verifies JWTs for OAuth2 access tokens.
 
 **Access Token (ES256 JWT):**
 ```
-Header: {"alg": "ES256", "typ": "JWT"}
+Header: {"alg": "ES256", "typ": "JWT", "kid": "1766770400"}  // kid: the signing key's ID, as /.well-known/jwks.json lists it
 Payload:
 {
   "iss": "https://auth.example.com",  // https:// + server_host (http://localhost:PORT in development)
@@ -362,6 +362,9 @@ Payload:
   "exp": 1766774096
 }
 ```
+
+`/.well-known/jwks.json` can list two keys around a rotation, so a resource server that
+verifies tokens itself picks the one the header's `kid` names.
 
 **Authorization Code (Stateless HS256 JWT):**
 ```
