@@ -655,9 +655,10 @@ cleanup:
 /*
  * GET /api/user/connected-apps
  *
- * The MCP agents the user has connected: the document clients they hold a live refresh
- * token for. Each with its client ID, the URL it signed in with, its own name for itself,
- * the resource server, and when it was connected (Unix time).
+ * The MCP agents the user has connected: the document clients they hold a live grant of,
+ * a refresh token, or an access token where the agent keeps no refresh token. Each with
+ * its client ID, the URL it signed in with, its own name for itself, the resource server,
+ * and when it was connected (Unix time).
  */
 HttpResponse *connected_apps_handler(const HttpRequest *req) {
     db_handle_t *db = db_pool_get_connection();
