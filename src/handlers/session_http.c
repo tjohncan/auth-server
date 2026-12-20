@@ -51,6 +51,8 @@ static HttpResponse *response_html_error(int status_code, const char *message) {
         "content=\"default-src 'none'; style-src 'self';\">"
         "</head><body><p>%s</p></body></html>", message);
     http_response_set(resp, CONTENT_TYPE_HTML, body);
+    /* As response_template's pages: it answers the same links */
+    http_response_set_header(resp, "Cache-Control", "no-store");
     return resp;
 }
 
@@ -854,6 +856,9 @@ static HttpResponse *response_template(int status, const char *name, ...) {
         return NULL;
     }
     http_response_set_header(resp, "Content-Type", CONTENT_TYPE_HTML);
+    /* Kept by no browser cache: every page here is a one-time link's or its answer,
+       and a link's page holds its token, unspent until its form is posted */
+    http_response_set_header(resp, "Cache-Control", "no-store");
     http_response_set_body_owned(resp, html, strlen(html));
     return resp;
 }
