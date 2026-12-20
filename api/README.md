@@ -2152,8 +2152,8 @@ Get current user's email addresses with pagination support.
 
 | Parameter  | Type    | Required  | Default  | Description                      |
 |------------|---------|-----------|----------|----------------------------------|
-| limit      | integer | No        | 50       | Maximum emails to return (1-100) |
-| offset     | integer | No        | 0        | Number of emails to skip         |
+| limit      | integer | No        | 20       | Maximum emails to return; clamped to 1-100 |
+| offset     | integer | No        | 0        | Number of emails to skip; clamped to 0-9999 |
 
 **Success Response** (200 OK):
 ```json
@@ -2171,7 +2171,7 @@ Get current user's email addresses with pagination support.
     }
   ],
   "pagination": {
-    "limit": 50,
+    "limit": 20,
     "offset": 0,
     "count": 2,
     "total": 2
@@ -2180,8 +2180,8 @@ Get current user's email addresses with pagination support.
 ```
 
 **Pagination Metadata**:
-- `limit`: Requested page size
-- `offset`: Starting position
+- `limit`: The page size used, after clamping (a value that isn't a number takes the default)
+- `offset`: The starting position used, after clamping
 - `count`: Number of emails in this response
 - `total`: Total emails across all pages
 
@@ -2193,13 +2193,6 @@ Get current user's email addresses with pagination support.
 
 **Error Responses**:
 
-- **400 Bad Request** (invalid pagination):
-```json
-{
-  "error": "Invalid limit: maximum is 100"
-}
-```
-
 - **401 Unauthorized** (not authenticated):
 ```json
 {
@@ -2209,7 +2202,7 @@ Get current user's email addresses with pagination support.
 
 **Examples**:
 ```bash
-# Get first 50 emails (default)
+# Get the first 20 emails (the default)
 curl http://localhost:8080/api/user/emails \
   -H "Cookie: __Host-session=<session_token>"
 
