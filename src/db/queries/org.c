@@ -99,6 +99,43 @@ int org_exists(db_handle_t *db, const char *code_name) {
     }
 }
 
+int org_set_active(db_handle_t *db, const char *code_name, int active) {
+    if (!db || !code_name) {
+        log_error("Invalid arguments to org_set_active");
+        return -1;
+    }
+
+    const char *sql =
+        "UPDATE " TBL_ORGANIZATION " "
+        "SET is_active = " P"1, updated_at = " NOW " "
+        "WHERE code_name = " P"2 AND is_active IS DISTINCT FROM " P"1 "
+        "RETURNING pin";
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare org_set_active statement");
+        return -1;
+    }
+    db_bind_int(stmt, 1, active ? 1 : 0);
+    db_bind_text(stmt, 2, code_name, -1);
+
+    int rc = db_step(stmt);
+    db_finalize(stmt);
+
+    if (rc == DB_ROW) {
+        log_info("Organization %s: code_name='%s'", active ? "activated" : "deactivated",
+                 code_name);
+        return 0;
+    }
+    if (rc != DB_DONE) {
+        log_error("Failed to set organization active: code_name='%s'", code_name);
+        return -1;
+    }
+    /* Nothing written: already so, or not there */
+    int exists = org_exists(db, code_name);
+    return exists < 0 ? -1 : exists ? 0 : 1;
+}
+
 int org_list_all_unscoped(db_handle_t *db,
                           int limit, int offset,
                           const int *filter_is_active,

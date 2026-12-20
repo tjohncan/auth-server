@@ -597,6 +597,113 @@ int user_make_org_admin(db_handle_t *db, const unsigned char *user_id,
     return 0;
 }
 
+int user_remove_org_admin(db_handle_t *db, const unsigned char *user_id,
+                          const char *org_code_name) {
+    if (!db || !user_id || !org_code_name) {
+        log_error("Invalid arguments to user_remove_org_admin");
+        return -1;
+    }
+
+    const char *sql =
+        "DELETE FROM " TBL_ORGANIZATION_ADMIN " "
+        "WHERE organization_pin = (SELECT pin FROM " TBL_ORGANIZATION " "
+        "                          WHERE code_name = " P"1) "
+        "AND user_account_pin = (SELECT pin FROM " TBL_USER_ACCOUNT " WHERE id = " P"2) "
+        "RETURNING pin";
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare user_remove_org_admin statement");
+        return -1;
+    }
+
+    db_bind_text(stmt, 1, org_code_name, -1);
+    db_bind_blob(stmt, 2, user_id, 16);
+
+    int rc = db_step(stmt);
+    db_finalize(stmt);
+
+    if (rc == DB_ROW) {
+        log_info("Removed user org admin: org='%s'", org_code_name);
+        return 0;
+    }
+    if (rc == DB_DONE) return 1;
+    log_error("Failed to delete organization_admin");
+    return -1;
+}
+
+int user_list_org_admins(db_handle_t *db, const char *org_code_name, int max,
+                         org_admin_t **out, int *out_count, int *out_total) {
+    if (!db || !org_code_name || max <= 0 || !out || !out_count) {
+        log_error("Invalid arguments to user_list_org_admins");
+        return -1;
+    }
+    *out = NULL;
+    *out_count = 0;
+    if (out_total) *out_total = 0;
+
+    const char *sql =
+        "SELECT U.id, U.username, U.is_active, COUNT(*) OVER() "
+        "FROM " TBL_ORGANIZATION_ADMIN " OA "
+        "JOIN " TBL_ORGANIZATION " O ON O.pin = OA.organization_pin "
+        "JOIN " TBL_USER_ACCOUNT " U ON U.pin = OA.user_account_pin "
+        "WHERE O.code_name = " P"1 "
+        "ORDER BY OA.pin "
+        "LIMIT " P"2";
+
+    org_admin_t *list = calloc((size_t)max, sizeof(*list));
+    if (!list) {
+        log_error("Failed to allocate the organization's admins");
+        return -1;
+    }
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare user_list_org_admins statement");
+        free(list);
+        return -1;
+    }
+    db_bind_text(stmt, 1, org_code_name, -1);
+    db_bind_int(stmt, 2, max);
+
+    int n = 0, total = 0, failed = 0, rc;
+    while ((rc = db_step(stmt)) == DB_ROW && n < max) {
+        const unsigned char *id_blob = db_column_blob(stmt, 0);
+        if (!id_blob || db_column_bytes(stmt, 0) != 16) {
+            log_error("Invalid user ID in an organization's admins");
+            failed = 1;
+            break;
+        }
+        memcpy(list[n].user_id, id_blob, 16);
+        const char *encrypted = (const char *)db_column_text(stmt, 1);
+        if (encrypted && decrypt_field(encrypted, list[n].username,
+                                       sizeof(list[n].username)) != 0) {
+            log_error("Failed to decrypt an organization admin's username");
+            failed = 1;
+            break;
+        }
+        list[n].is_active = db_column_int(stmt, 2);
+        total = db_column_int(stmt, 3);
+        n++;
+    }
+    db_finalize(stmt);
+
+    if (failed || (rc != DB_DONE && rc != DB_ROW)) {
+        for (int i = 0; i < n; i++) OPENSSL_cleanse(list[i].username, sizeof(list[i].username));
+        free(list);
+        if (!failed) log_error("Failed to list an organization's admins");
+        return -1;
+    }
+    if (n == 0) {
+        free(list);
+        list = NULL;
+    }
+    *out = list;
+    *out_count = n;
+    if (out_total) *out_total = total;
+    return 0;
+}
+
 int user_get_management_ui_setups(db_handle_t *db, long long user_account_pin,
                                    const char *callback_url, const char *api_url,
                                    int limit, int offset,

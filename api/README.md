@@ -392,6 +392,122 @@ EOF
 
 ---
 
+### GET /api/admin/org-admins
+
+An organization's admins: up to 100, oldest grant first, and `total` counts them all. Who
+administers it, and whom to take away (below).
+
+**Query**: `org_code_name` (required)
+
+**Success Response** (200 OK):
+```json
+{
+  "admins": [
+    {"user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", "username": "tiger", "is_active": true}
+  ],
+  "total": 1
+}
+```
+
+`username` is `null` for an account without one.
+
+**Error Responses**:
+- **400** — missing or invalid org_code_name
+- **403** — not on the admin listener, or not from this host
+- **404** — organization not found
+
+**Example**:
+```bash
+./auth-server --admin GET "/api/admin/org-admins?org_code_name=aaacorp"
+```
+
+---
+
+### DELETE /api/admin/org-admins
+
+Take a user's admin of an organization away: someone who left the tenant's company, or a step
+in evicting a tenant (see `POST /api/admin/organizations/deactivate`). It ends with the user's
+next request, session or not, since every org-admin check reads the grant; the account itself is
+untouched. Idempotent, as granting is: a user who wasn't its admin is left as they were.
+
+**Request Body**: as `POST /api/admin/org-admins`, `username` and `org_code_name`.
+
+**Success Response** (200 OK):
+```json
+{
+  "user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+  "message": "User 'tiger' is not an admin of organization 'aaacorp'"
+}
+```
+
+**Error Responses**:
+- **400** — missing username or org_code_name, or either malformed
+- **403** — not on the admin listener, or not from this host
+- **404** — user or organization not found
+
+**Example**:
+```bash
+./auth-server --admin DELETE /api/admin/org-admins - <<'EOF'
+{"username": "tiger", "org_code_name": "aaacorp"}
+EOF
+```
+
+---
+
+### POST /api/admin/organizations/deactivate
+
+Switch an organization off: its resource servers and clients stop working, and their tokens stop
+passing introspection and `/userinfo`, as when its own admins switch it off. It's the same
+`is_active`, so whoever still administers the organization, or holds one of its keys, can switch
+it back on (`PUT /api/admin/organizations`). Tenants manage their own organizations; to evict
+one, leave it nothing to manage with first:
+
+1. List its admins (`GET /api/admin/org-admins`) and take each away
+   (`DELETE /api/admin/org-admins`).
+2. List its keys (`GET /api/admin/organization-keys`) and revoke each
+   (`DELETE /api/admin/organization-keys`).
+3. Deactivate it.
+
+Idempotent: an organization already off is left as it is.
+
+**Request Body**:
+```json
+{
+  "organization_code_name": "aaacorp"
+}
+```
+
+**Success Response** (200 OK):
+```json
+{
+  "message": "Organization deactivated"
+}
+```
+
+**Error Responses**:
+- **400** — missing or invalid organization_code_name
+- **403** — not on the admin listener, or not from this host
+- **404** — organization not found
+
+**Example**:
+```bash
+./auth-server --admin POST /api/admin/organizations/deactivate - <<'EOF'
+{"organization_code_name": "aaacorp"}
+EOF
+```
+
+---
+
+### POST /api/admin/organizations/activate
+
+Switch an organization back on, as its own admins can. The same body and answers as
+`POST /api/admin/organizations/deactivate`, with `"message": "Organization activated"`.
+Idempotent. An organization switched off can't be given a key
+(`POST /api/admin/organization-keys` answers 404), so to hand one back to a tenant, activate it
+first.
+
+---
+
 ### POST /api/admin/client-documents
 
 **Purpose**: Register an MCP agent's client document for a resource server. An agent such as
@@ -601,10 +717,11 @@ reset link can be requested or used, and nobody can sign in. The operator can, w
    - a resource server's `allow_user_provisioning` turned on.
 
    Remove or revert what was added or changed during the compromise, with another admin's
-   session or an organization key (`POST /api/admin/organization-keys`). The listings don't
-   show dates. In the database, each of those tables records when a row was created and last
-   changed (`created_at`, `updated_at`). With history tables on, earlier versions of changed
-   rows are kept there.
+   session or an organization key (`POST /api/admin/organization-keys`). If the user shouldn't
+   administer it any more, take the grant away (`DELETE /api/admin/org-admins`). The listings
+   don't show dates. In the database, each of those tables records when a row was created and
+   last changed (`created_at`, `updated_at`). With history tables on, earlier versions of
+   changed rows are kept there.
 
    A client key removed this way mints nothing more, but the access tokens it already minted
    stay valid until they expire: up to the client's `access_token_ttl_seconds`, which the

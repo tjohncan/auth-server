@@ -250,6 +250,12 @@ HttpResponse *admin_create_user_handler(const HttpRequest *req);
 /* POST /api/admin/org-admins - Grant org admin privileges */
 HttpResponse *admin_make_org_admin_handler(const HttpRequest *req);
 
+/* GET /api/admin/org-admins - List an organization's admins (localhost-only) */
+HttpResponse *admin_list_org_admins_handler(const HttpRequest *req);
+
+/* DELETE /api/admin/org-admins - Take a user's org admin away (localhost-only) */
+HttpResponse *admin_remove_org_admin_handler(const HttpRequest *req);
+
 /* POST /api/admin/client-documents - Register an MCP agent's client document for a resource
    server (admin listener only) */
 HttpResponse *admin_register_client_document_handler(const HttpRequest *req);
@@ -275,6 +281,12 @@ HttpResponse *server_activate_user_handler(const HttpRequest *req);
 
 /* POST /api/admin/users/deactivate - Deactivate user account (localhost-only) */
 HttpResponse *server_deactivate_user_handler(const HttpRequest *req);
+
+/* POST /api/admin/organizations/activate - Activate an organization (localhost-only) */
+HttpResponse *server_activate_organization_handler(const HttpRequest *req);
+
+/* POST /api/admin/organizations/deactivate - Deactivate an organization (localhost-only) */
+HttpResponse *server_deactivate_organization_handler(const HttpRequest *req);
 
 /* POST /api/admin/users/reset-mfa - Remove a user's MFA methods and recovery codes (localhost-only) */
 HttpResponse *server_reset_user_mfa_handler(const HttpRequest *req);

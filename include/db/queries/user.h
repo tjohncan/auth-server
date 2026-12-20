@@ -128,6 +128,34 @@ int user_make_org_admin(db_handle_t *db, const unsigned char *user_id,
                         const char *org_code_name);
 
 /*
+ * Take a user's admin of an organization away: the operator's, on the admin
+ * listener. Every org-admin check reads the grant, so it ends with the user's next
+ * request.
+ *
+ * Returns: 0 removed, 1 the user wasn't its admin, -1 on error
+ */
+int user_remove_org_admin(db_handle_t *db, const unsigned char *user_id,
+                          const char *org_code_name);
+
+/* An organization's admin, as GET /api/admin/org-admins lists one */
+typedef struct {
+    unsigned char user_id[16];
+    char username[256];  /* "" for an account without one */
+    int is_active;
+} org_admin_t;
+
+/*
+ * An organization's admins, oldest grant first, at most max of them.
+ *
+ * out       - Output: the admins (the caller frees it), NULL if none
+ * out_total - Output: how many it has in all
+ *
+ * Returns: 0 on success, -1 on error
+ */
+int user_list_org_admins(db_handle_t *db, const char *org_code_name, int max,
+                         org_admin_t **out, int *out_count, int *out_total);
+
+/*
  * Management UI Setup Info
  *
  * Represents a valid management UI configuration that the user can access.

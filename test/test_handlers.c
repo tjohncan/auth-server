@@ -2026,6 +2026,10 @@ static int test_localhost_only(void) {
         { "POST", "/api/admin/organization-keys" },
         { "GET", "/api/admin/organization-keys" },
         { "DELETE", "/api/admin/organization-keys?id=ffffffffffffffffffffffffffffffff" },
+        { "GET", "/api/admin/org-admins" },
+        { "DELETE", "/api/admin/org-admins" },
+        { "POST", "/api/admin/organizations/activate" },
+        { "POST", "/api/admin/organizations/deactivate" },
     };
     for (size_t i = 0; i < sizeof(operator_routes) / sizeof(operator_routes[0]); i++) {
         const char *method = operator_routes[i].method, *target = operator_routes[i].target;
@@ -2093,6 +2097,96 @@ static int post_status(const char *path, const char *json) {
     int status = r.status;
     reply_free(&r);
     return status;
+}
+
+/* An organization's is_active, read from the database: "on" or "off" */
+static int org_switch(const char *code_name, char *out, size_t size) {
+    char sql[192];
+    snprintf(sql, sizeof(sql), "SELECT CASE WHEN is_active THEN 'on' ELSE 'off' END FROM "
+             TBL_ORGANIZATION " WHERE code_name = '%s'", code_name);
+    return query_text(sql, out, size);
+}
+
+/*
+ * The operator over a tenant, on the admin listener. Its admins are listed and
+ * taken away, the grant ending at the user's next request, and the organization
+ * is switched off and on. A tenant's admin switches its own organization back on,
+ * but once the operator has taken the admins away (and the keys), nothing the
+ * tenant holds can.
+ */
+static int test_operator_org_control(void) {
+    printf("\n=== The operator over an organization ===\n");
+
+    char org_id[33] = "", cookie[256], target[96], state[8];
+    Reply r = admin_port("POST", "/api/admin/organizations", NULL,
+                         "{\"code_name\":\"evictme\",\"display_name\":\"Evict Me\"}");
+    if (r.status == 200) field(&r, "organization_id", org_id, sizeof(org_id));
+    reply_free(&r);
+    if (!org_id[0] ||
+        post_status("/api/admin/users", "{\"username\":\"tenantadm\","
+                                        "\"password\":\"tenant admin password\"}") != 200 ||
+        post_status("/api/admin/org-admins", "{\"username\":\"tenantadm\","
+                                             "\"org_code_name\":\"evictme\"}") != 200 ||
+        login("tenantadm", "tenant admin password", cookie, sizeof(cookie)) != 0) {
+        FAIL("could not make an organization with an admin, signed in");
+    }
+    snprintf(target, sizeof(target), "/api/admin/organizations?id=%s", org_id);
+
+    r = admin_port("GET", "/api/admin/org-admins?org_code_name=evictme", NULL, NULL);
+    int listed = r.status == 200 && strstr(r.body, "\"username\":\"tenantadm\"") &&
+                 strstr(r.body, "\"total\":1");
+    reply_free(&r);
+    if (!listed) FAIL("the organization's admins, listed, didn't hold its admin");
+
+    /* Switched off by the operator, and back on by the tenant's own admin */
+    const char *evictme = "{\"organization_code_name\":\"evictme\"}";
+    int off = post_status("/api/admin/organizations/deactivate", evictme);
+    if (off != 200 || org_switch("evictme", state, sizeof(state)) != 0 || strcmp(state, "off") != 0) {
+        FAIL("deactivating the organization answered %d, and left it %s", off, state);
+    }
+    r = request("PUT", target, cookie, NULL, "application/json", "{\"is_active\":true}");
+    int back = r.status;
+    reply_free(&r);
+    if (back != 200 || org_switch("evictme", state, sizeof(state)) != 0 || strcmp(state, "on") != 0) {
+        FAIL("the organization's admin switching it back on answered %d", back);
+    }
+    printf("✓ the operator switches an organization off; its own admin can switch it back\n");
+
+    /* Its admin taken away: the same session is refused, and the switch stays off */
+    r = admin_port("DELETE", "/api/admin/org-admins", NULL,
+                   "{\"username\":\"tenantadm\",\"org_code_name\":\"evictme\"}");
+    int removed = r.status;
+    reply_free(&r);
+    off = post_status("/api/admin/organizations/deactivate", evictme);
+    r = request("PUT", target, cookie, NULL, "application/json", "{\"is_active\":true}");
+    back = r.status;
+    reply_free(&r);
+    r = admin_port("GET", "/api/admin/org-admins?org_code_name=evictme", NULL, NULL);
+    int none = r.status == 200 && strstr(r.body, "\"admins\":[]") && strstr(r.body, "\"total\":0");
+    reply_free(&r);
+    if (removed != 200 || off != 200 || back != 404 || !none ||
+        org_switch("evictme", state, sizeof(state)) != 0 || strcmp(state, "off") != 0) {
+        FAIL("taking the admin away answered %d, deactivating %d, and the old admin's "
+             "switch back %d, leaving the organization %s", removed, off, back, state);
+    }
+    printf("✓ an admin the operator takes away can't switch the organization back on\n");
+
+    /* On again, from the admin listener; unknown organizations are 404s */
+    int on = post_status("/api/admin/organizations/activate", evictme);
+    int unknown = post_status("/api/admin/organizations/activate",
+                              "{\"organization_code_name\":\"nosuchorg\"}");
+    r = admin_port("DELETE", "/api/admin/org-admins", NULL,
+                   "{\"username\":\"tenantadm\",\"org_code_name\":\"nosuchorg\"}");
+    int unknown_grant = r.status;
+    reply_free(&r);
+    if (on != 200 || org_switch("evictme", state, sizeof(state)) != 0 || strcmp(state, "on") != 0 ||
+        unknown != 404 || unknown_grant != 404) {
+        FAIL("activating answered %d, leaving it %s; for an unknown organization %d and %d",
+             on, state, unknown, unknown_grant);
+    }
+    printf("✓ the operator switches it back on; an unknown organization is a 404\n");
+
+    return 0;
 }
 
 /*
@@ -4761,7 +4855,8 @@ int main(void) {
                  test_active_clashes() ||
                  test_mfa_gates() || test_mfa_daily_cap() ||
                  test_localhost_only() || test_admin_socket_caller() ||
-                 test_account_recovery() || test_usernames() || test_failed_bootstrap() ||
+                 test_account_recovery() || test_operator_org_control() ||
+                 test_usernames() || test_failed_bootstrap() ||
                  test_database_failures() || test_failed_first_confirm() ||
                  test_failed_mfa_completion() ||
                  test_operator_addresses() ||

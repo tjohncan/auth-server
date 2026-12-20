@@ -38,6 +38,16 @@ int org_create(db_handle_t *db, const char *code_name,
 int org_exists(db_handle_t *db, const char *code_name);
 
 /*
+ * Set an organization active or not by its code name: the operator's switch (the
+ * admin listener), the same is_active its own admins and keys set. Nothing is
+ * written when it's already so.
+ *
+ * Returns: 0 on success (set, or already so), 1 if there's no such
+ *          organization, -1 on error
+ */
+int org_set_active(db_handle_t *db, const char *code_name, int active);
+
+/*
  * Organization data structure for queries
  *
  * Note: Does NOT include created_at/updated_at (database artifacts only)

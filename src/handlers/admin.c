@@ -993,6 +993,25 @@ int admin_make_org_admin(db_handle_t *db,
     return 0;
 }
 
+int admin_remove_org_admin(db_handle_t *db,
+                          const unsigned char *user_id,
+                          const char *org_code_name) {
+    if (!db || !user_id || !org_code_name) {
+        log_error("Invalid arguments to admin_remove_org_admin");
+        return -1;
+    }
+
+    int user_ex = user_id_exists(db, user_id);
+    if (user_ex < 0) return -1;
+    if (user_ex == 0) return 1;
+
+    int org_ex = org_exists(db, org_code_name);
+    if (org_ex < 0) return -1;
+    if (org_ex == 0) return 2;
+
+    return user_remove_org_admin(db, user_id, org_code_name) < 0 ? -1 : 0;
+}
+
 /* ============================================================================
  * ORGANIZATION KEY OPERATIONS
  * ========================================================================== */

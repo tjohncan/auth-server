@@ -486,6 +486,141 @@ cleanup:
 }
 
 /* ============================================================================
+ * GET /api/admin/org-admins
+ * DELETE /api/admin/org-admins
+ * ========================================================================== */
+
+static int query_value(const HttpRequest *req, const char *name, char *out, size_t size);
+
+/*
+ * An organization's admins, for the operator: up to 100, oldest grant first, and
+ * how many in all. Who to take away (below) to evict a tenant.
+ */
+HttpResponse *admin_list_org_admins_handler(const HttpRequest *req) {
+    if (!is_localhost(req)) {
+        return response_json_error(403, "Admin endpoints are served only on the admin listener, from this host");
+    }
+
+    db_handle_t *db = db_pool_get_connection();
+    if (!db) {
+        return response_json_error(500, "Database connection unavailable");
+    }
+
+    char org_code_name[256];
+    int q = query_value(req, "org_code_name", org_code_name, sizeof(org_code_name));
+    if (q != 0) {
+        return response_json_error(400, q > 0 ? "org_code_name is required" : "Invalid org_code_name");
+    }
+    char validation_error[256];
+    if (validate_code_name(org_code_name, validation_error, sizeof(validation_error)) != 0) {
+        return response_json_error(400, validation_error);
+    }
+
+    int exists = org_exists(db, org_code_name);
+    if (exists < 0) return response_json_error(500, "Internal server error");  /* logged */
+    if (exists == 0) return response_json_error(404, "Organization not found");
+
+    org_admin_t *admins = NULL;
+    int count = 0, total = 0;
+    if (user_list_org_admins(db, org_code_name, 100, &admins, &count, &total) != 0) {
+        return response_json_error(500, "Internal server error");  /* logged */
+    }
+
+    JsonBuf *jb = jsonbuf_new(4096);
+    jsonbuf_appendf(jb, "{\"admins\":[");
+    for (int i = 0; i < count; i++) {
+        char id_hex[33];
+        bytes_to_hex(admins[i].user_id, 16, id_hex, sizeof(id_hex));
+        jsonbuf_appendf(jb, "%s{\"user_id\":\"%s\",\"username\":", i ? "," : "", id_hex);
+        if (admins[i].username[0]) {
+            jsonbuf_appendf(jb, "\"");
+            jsonbuf_append_escaped(jb, admins[i].username);
+            jsonbuf_appendf(jb, "\"");
+        } else {
+            jsonbuf_appendf(jb, "null");
+        }
+        jsonbuf_appendf(jb, ",\"is_active\":%s}", admins[i].is_active ? "true" : "false");
+    }
+    jsonbuf_appendf(jb, "],\"total\":%d}", total);
+    free(admins);
+    return jsonbuf_to_response(jb, 200);
+}
+
+/*
+ * Takes a user's admin of an organization away, at once: every org-admin check
+ * reads the grant. Idempotent, as granting is.
+ */
+HttpResponse *admin_remove_org_admin_handler(const HttpRequest *req) {
+    if (!is_localhost(req)) {
+        return response_json_error(403, "Admin endpoints are served only on the admin listener, from this host");
+    }
+
+    HttpResponse *ct_err = require_content_type(req, "application/json");
+    if (ct_err) return ct_err;
+
+    db_handle_t *db = db_pool_get_connection();
+    if (!db) {
+        return response_json_error(500, "Database connection unavailable");
+    }
+
+    if (!req->body || req->body_length == 0) {
+        return response_json_error(400, "Request body required");
+    }
+
+    HttpResponse *resp = NULL, *bad = NULL;
+    char *username = read_text_field(req->body, "username", &bad);
+    char *org_code_name = read_text_field(req->body, "org_code_name", &bad);
+    if (bad) {
+        resp = bad;
+        goto cleanup;
+    }
+    if (!username || !org_code_name) {
+        resp = response_json_error(400, "username and org_code_name are required");
+        goto cleanup;
+    }
+
+    char validation_error[256];
+    if (validate_username(username, validation_error, sizeof(validation_error)) != 0 ||
+        validate_code_name(org_code_name, validation_error, sizeof(validation_error)) != 0) {
+        resp = response_json_error(400, validation_error);
+        goto cleanup;
+    }
+
+    unsigned char user_id[16];
+    int found = user_lookup_id_by_username(db, username, user_id);
+    if (found != 0) {
+        resp = found > 0 ? response_json_error(404, "User not found")
+                         : response_json_error(500, "Internal server error");  /* logged */
+        goto cleanup;
+    }
+
+    int result = admin_remove_org_admin(db, user_id, org_code_name);
+    if (result == 0) {
+        char user_id_hex[33];
+        bytes_to_hex(user_id, 16, user_id_hex, sizeof(user_id_hex));
+
+        JsonBuf *jb = jsonbuf_new(2048);
+        jsonbuf_appendf(jb, "{\"user_id\":\"%s\",\"message\":\"User '", user_id_hex);
+        jsonbuf_append_escaped(jb, username);
+        jsonbuf_appendf(jb, "' is not an admin of organization '");
+        jsonbuf_append_escaped(jb, org_code_name);
+        jsonbuf_appendf(jb, "'\"}");
+        resp = jsonbuf_to_response(jb, 200);
+    } else if (result == 1) {
+        resp = response_json_error(404, "User not found");
+    } else if (result == 2) {
+        resp = response_json_error(404, "Organization not found");
+    } else {
+        resp = response_json_error(500, "Internal server error");  /* logged */
+    }
+
+cleanup:
+    free(username);
+    free(org_code_name);
+    return resp;
+}
+
+/* ============================================================================
  * POST /api/admin/client-documents
  * ========================================================================== */
 
@@ -1130,6 +1265,58 @@ HttpResponse *server_activate_user_handler(const HttpRequest *req) {
 
 HttpResponse *server_deactivate_user_handler(const HttpRequest *req) {
     return set_user_active(req, 0);
+}
+
+/* ============================================================================
+ * POST /api/admin/organizations/activate
+ * POST /api/admin/organizations/deactivate
+ * ========================================================================== */
+
+/*
+ * The operator's switch on an organization: the is_active its own admins and keys
+ * set too, so one that still has an admin or a key can switch it back. To evict a
+ * tenant, take its admins away and revoke its keys first.
+ */
+static HttpResponse *set_organization_active(const HttpRequest *req, int active) {
+    if (!is_localhost(req))
+        return response_json_error(403, "Admin endpoints are served only on the admin listener, from this host");
+
+    HttpResponse *ct_err = require_content_type(req, "application/json");
+    if (ct_err) return ct_err;
+
+    db_handle_t *db = db_pool_get_connection();
+    if (!db) {
+        log_error("Failed to get database connection");
+        return response_json_error(500, "Internal server error");
+    }
+
+    HttpResponse *bad = NULL;
+    char *code_name = read_text_field(req->body ? req->body : "", "organization_code_name", &bad);
+    if (bad) return bad;
+    if (!code_name) return response_json_error(400, "organization_code_name required");
+
+    char validation_error[256];
+    if (validate_code_name(code_name, validation_error, sizeof(validation_error)) != 0) {
+        free(code_name);
+        return response_json_error(400, validation_error);
+    }
+
+    int rc = org_set_active(db, code_name, active);
+    free(code_name);
+    if (rc == 1) return response_json_error(404, "Organization not found");
+    if (rc != 0) return response_json_error(500, "Internal error");
+
+    return response_json_ok(active
+        ? "{\"message\":\"Organization activated\"}"
+        : "{\"message\":\"Organization deactivated\"}");
+}
+
+HttpResponse *server_activate_organization_handler(const HttpRequest *req) {
+    return set_organization_active(req, 1);
+}
+
+HttpResponse *server_deactivate_organization_handler(const HttpRequest *req) {
+    return set_organization_active(req, 0);
 }
 
 /*
