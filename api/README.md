@@ -601,6 +601,13 @@ reset link can be requested or used, and nobody can sign in. The operator can, w
    show dates. In the database, each of those tables records when a row was created and last
    changed (`created_at`, `updated_at`). With history tables on, earlier versions of changed
    rows are kept there.
+
+   A client key removed this way mints nothing more, but the access tokens it already minted
+   stay valid until they expire: up to the client's `access_token_ttl_seconds`, which the
+   session could have raised first, and reverting it doesn't shorten them. To end them, unlink
+   that client from each of its resource servers and link it again, which revokes its access
+   tokens for each (`DELETE /api/admin/client-keys` says more). Deactivating the client only
+   suspends them.
 6. Reactivate.
 
 The old password works at no point in between.
@@ -1159,6 +1166,14 @@ Revoke (soft delete) client API key.
 Query: `id` (required) - Key UUID
 
 Same `404` semantics as resource server key revocation.
+
+The key authenticates nothing more: no `client_credentials` token, code exchange or refresh.
+Access tokens already issued stay valid until they expire, as access tokens do: up to the
+client's `access_token_ttl_seconds`. To end them sooner, after a leak say, unlink the client from
+each of its resource servers and link it again (`DELETE`, then `POST`,
+`/api/admin/client-resource-servers`): unlinking revokes the client's access tokens for that
+server, its users' included, and they ask for new ones. Deactivating the client only suspends its
+tokens, and reactivating it brings them back.
 
 ---
 
