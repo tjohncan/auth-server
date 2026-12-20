@@ -13,7 +13,9 @@ typedef struct {
     long long pin;                  /* Internal PK */
     long long user_account_pin;
     char mfa_method[16];            /* "TOTP", "SMS" */
-    char display_name[128];         /* User-chosen name: "My Phone", "Work Laptop", etc. */
+    char display_name[201];         /* User-chosen name: "My Phone", "Work Laptop", etc.
+                                       Whole: validate_display_name allows 200 bytes, and a
+                                       name cut short could end inside a character */
     char secret[256];               /* Base32-encoded for TOTP, phone number for SMS */
     int is_confirmed;
     char confirmed_at[32];
