@@ -102,8 +102,9 @@ int user_verify_password(db_handle_t *db, const char *username,
  * Verify user password by verified email
  *
  * Looks up user by verified email address and verifies password hash.
- * Same semantics as user_verify_password. In every build: without email
- * support, accepting an invitation is what verifies an address.
+ * Same semantics as user_verify_password. In every build, though only a link
+ * that reached the mailbox verifies an address: a server that can't email
+ * verifies none.
  *
  * Returns: 1 if password valid, 0 if invalid, -1 on error
  */
@@ -613,7 +614,8 @@ int user_lookup_invitation_token(db_handle_t *db, const char *token,
                                   invitation_token_lookup_t *out_result);
 
 /*
- * Consume invitation token (verify email + set password)
+ * Consume invitation token: set the password, and verify the address an emailed
+ * invitation names (one handed back to the resource server names none)
  *
  * Checks the token (exists, not expired, not used, user active) and the email for
  * a conflict, and hashes the new password outside any transaction. Then, in one

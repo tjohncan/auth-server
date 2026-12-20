@@ -31,9 +31,10 @@ int session_authenticate_and_create(db_handle_t *db,
     unsigned char user_id[16];
     int valid;
 
-    /* No username has an '@', so one means an address, in every build: without
-       email support an invitation verifies it, and an account provisioned with
-       only an address has nothing else to sign in with */
+    /* No username has an '@', so one means an address, in every build. Only a
+       verified address signs in, and only a link that reached the mailbox verifies
+       one, so on a server that can't email, an address finds an account only if it
+       was verified while the server could; its accounts sign in by username */
     if (strchr(username, '@'))
         valid = user_verify_password_by_email(db, username, password, &user_pin, user_id);
     else

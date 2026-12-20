@@ -3963,7 +3963,7 @@ Renders a password-set form. Validates the invitation token and displays the use
 
 ### POST /accept-invitation
 
-Consumes the invitation token and sets the user's password. Also verifies the associated email address (if any) and performs squatter cleanup.
+Consumes the invitation token and sets the user's password. An invitation that was emailed also verifies the address it went to, and performs squatter cleanup. One handed back to the resource server, on a server that can't email, names no address and verifies nothing: it proved nothing about the mailbox.
 
 **Request Body** (form-encoded):
 ```
@@ -3979,7 +3979,7 @@ token=<invitation_token>&password=<new_password>
 **Notes**:
 - Each invitation token can only be used once
 - The password can be up to 1024 bytes
-- On success, the user can log in with username + password or email + password
+- On success, the user can log in with username + password, and with email + password once the address is verified, which an emailed invitation does
 - Email verification and password set happen atomically in the same transaction
 - The account's other invitations and its reset links still outstanding are voided in that
   transaction too, since any of them could set another password over this one

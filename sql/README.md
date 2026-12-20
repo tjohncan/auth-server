@@ -86,7 +86,7 @@ Authentication sessions, OAuth flows, and verification tokens.
 - `passwordless_login_token` - One-time codes for email-based login
 - `email_verification_token` - Confirm email ownership
 - `password_reset_token` - Self-service password reset
-- `invitation_token` - RS-provisioned user invitation (email verify + password set)
+- `invitation_token` - RS-provisioned user invitation (password set, and the address verified when the invitation was emailed)
 
 ### Reference/Lookup Domain
 Lookup tables for valid values.
