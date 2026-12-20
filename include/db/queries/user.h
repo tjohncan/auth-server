@@ -205,7 +205,7 @@ typedef struct {
 /*
  * Get UserInfo by user UUID (for OIDC /userinfo endpoint)
  *
- * Looks up user by UUID, returns username and primary email.
+ * Looks up user by UUID, returns username and primary email, if it's verified.
  * Used when authenticating via Bearer token (JWT sub claim).
  *
  * Parameters:

@@ -1594,12 +1594,16 @@ int user_get_userinfo_by_id(db_handle_t *db, const unsigned char *user_id,
     memset(out, 0, sizeof(*out));
     memcpy(out->user_id, user_id, 16);
 
-    /* Look up user account + primary email in one query */
+    /* The account, and its primary address once it's verified. An unverified one is
+       whatever the account holder typed, someone else's included, and an app reading
+       the email claim without email_verified would take it for theirs. A verified
+       address is a fact the server vouches for, so that's all it releases. */
     const char *sql =
         "SELECT A.username, E.email_address, E.is_verified "
         "FROM " TBL_USER_ACCOUNT " A "
         "LEFT JOIN " TBL_USER_EMAIL " E "
         "ON E.user_account_pin = A.pin AND E.is_primary = " BOOL_TRUE " "
+        "AND E.is_verified = " BOOL_TRUE " "
         "WHERE A.id = " P"1 AND A.is_active = " BOOL_TRUE " "
         "LIMIT 1";
 

@@ -2026,9 +2026,13 @@ Authorization: Bearer eyJhbGciOiJFUzI1NiIs...
 |--------------------|---------|------------------------------------------------------------------------|
 | sub                | string  | User UUID (32-character hex, always present)                           |
 | preferred_username | string  | Username (omitted if not set)                                          |
-| email              | string  | Primary email address (omitted if no email on account)                 |
-| email_verified     | boolean | Whether primary email is verified (present only when email is present) |
+| email              | string  | Primary email address, once verified (omitted otherwise)               |
+| email_verified     | boolean | Always `true`, beside `email` (present only when email is present)     |
 | server_time        | integer | Server Unix timestamp (custom extension)                               |
+
+`email` is released only once the address is verified. An unverified one is whatever the
+account holder typed, someone else's address included, so an app can take `email` as the
+user's own. A build without email support sends neither field.
 
 **Error Responses**:
 - `401 Unauthorized` — Missing, invalid, expired, or **revoked** Bearer token; or user not found

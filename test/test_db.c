@@ -3840,6 +3840,53 @@ done:
 }
 
 /*
+ * /userinfo's address: the account's primary one, released only once it's
+ * verified. An unverified address is whatever the account holder typed, someone
+ * else's included, and an app reading the email claim takes it for theirs.
+ *
+ * Returns 0 on success.
+ */
+static int test_userinfo_email(const config_t *config) {
+    log_info("=== UserInfo email tests");
+
+    db_handle_t *sdb = open_test_db(config);
+    if (!sdb) {
+        log_error("UserInfo email: could not open a test database");
+        return 1;
+    }
+
+    int failed = 1;
+    unsigned char user_id[16];
+    user_userinfo_t info;
+    if (user_create(sdb, "carol", "carol@example.com", "a password", user_id) != 0 ||
+        user_get_userinfo_by_id(sdb, user_id, &info) != 0) {
+        log_error("UserInfo email: could not set up");
+        goto done;
+    }
+    if (info.email[0] != '\0') {
+        log_error("UserInfo email: an unverified primary address was released");
+        goto done;
+    }
+    if (db_execute_direct(sdb, "UPDATE " TBL_USER_EMAIL " SET is_verified = " BOOL_TRUE ", "
+                               "verified_at = " NOW) != 0 ||
+        user_get_userinfo_by_id(sdb, user_id, &info) != 0 ||
+        strcmp(info.email, "carol@example.com") != 0 || !info.email_verified) {
+        log_error("UserInfo email: the primary address, verified, wasn't released");
+        goto done;
+    }
+    log_info("  the primary address is released once it's verified, not before (OK)");
+
+    failed = 0;
+
+done:
+    db_disconnect(sdb);
+    if (!failed) {
+        log_info("UserInfo email tests passed!");
+    }
+    return failed;
+}
+
+/*
  * Authorization-scoped writes must report when they matched nothing.
  *
  * These statements carry their authorization in the WHERE clause, so "not
@@ -4136,6 +4183,7 @@ static const struct {
     { test_rehash, 0 },
     { test_single_use, 0 },
     { test_email_removal_voids_links, 0 },
+    { test_userinfo_email, 1 },
     { test_short_id_blobs, 0 },
     { test_zero_row_writes, 0 },
     { test_blob_columns, 1 },
