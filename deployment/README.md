@@ -141,10 +141,12 @@ docker compose up -d --build
 
 # An update that changes nginx/: render the template again (step 2), check the result, and
 # restart nginx. A reload isn't enough, the 12-hourly one included: nginx.conf is mounted
-# as a single file, and git replaces a file it updates, so nginx goes on reading the one
-# it started with until it restarts.
+# as a single file, and git replaces a file it updates, so the running container goes on
+# reading the one it started with until it restarts. For the same reason the check runs
+# in a container of its own, which mounts the files the pull left: `exec` into the
+# running one would check the nginx.conf it started with.
 envsubst '${DOMAIN}' < nginx/conf.d/default.conf.template > nginx/conf.d/default.conf
-docker compose exec nginx nginx -t
+docker compose run --rm --no-deps nginx nginx -t
 docker compose restart nginx
 
 # Certificate renewal is automatic (certbot checks every 12h, nginx reloads to pick up new certs).
