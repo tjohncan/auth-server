@@ -510,6 +510,8 @@ done:
  * Running the init again on a database that already has them must not stack a
  * second set of triggers, which would write every change twice. A history table
  * found without its triggers gets them: the table alone doesn't mean history is on.
+ * It gets any column its table gained since it was made, too, or triggers built from
+ * the table's columns would fail every update of the table.
  *
  * Returns 0 on success.
  */
@@ -530,15 +532,17 @@ static int test_history_tables(const config_t *config) {
         log_error("History: could not create the history tables");
         goto done;
     }
-    if (db_execute_direct(sdb, DROP_ORG_UPDATE_TRIGGER) != 0 ||
+    if (db_execute_direct(sdb, "ALTER TABLE " TBL_ORGANIZATION " ADD COLUMN gained text") != 0 ||
+        db_execute_direct(sdb, DROP_ORG_UPDATE_TRIGGER) != 0 ||
         db_init_history_tables(sdb, SCRATCH_DB_TYPE, 0) != 0) {
-        log_error("History: could not drop a trigger and start again");
+        log_error("History: could not add a column, drop a trigger and start again");
         goto done;
     }
 
     if (db_execute_direct(sdb,
-            "INSERT INTO " TBL_ORGANIZATION " (id, code_name, display_name) "
-            "  VALUES (" ID_FROM_HEX("00000000000000000000000000000001") ", 'org', 'Before');"
+            "INSERT INTO " TBL_ORGANIZATION " (id, code_name, display_name, gained) "
+            "  VALUES (" ID_FROM_HEX("00000000000000000000000000000001") ", 'org', 'Before', "
+            "          'kept');"
             "UPDATE " TBL_ORGANIZATION " SET display_name = 'After' WHERE pin = 1;"
             "DELETE FROM " TBL_ORGANIZATION " WHERE pin = 1;") != 0) {
         log_error("History: could not change the row");
@@ -553,8 +557,16 @@ static int test_history_tables(const config_t *config) {
         log_error("History: expected 'U:Before D:After', got '%s'", value);
         goto done;
     }
+    if (read_column_list(sdb,
+            "SELECT gained FROM " HISTORY_OF("security", "organization") " "
+            "WHERE history_triggering_action_code = 'U'",
+            value, sizeof(value)) != 0 ||
+        strcmp(value, "kept") != 0) {
+        log_error("History: the update's row has '%s' for the column its table gained", value);
+        goto done;
+    }
     log_info("  an update and a delete each keep the row as it was, once, a trigger a "
-             "failed start left out made again (OK)");
+             "failed start left out made again, with a column its table gained (OK)");
 
     failed = 0;
 
