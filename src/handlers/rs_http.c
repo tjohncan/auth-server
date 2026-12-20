@@ -134,6 +134,8 @@ static HttpResponse *rs_error_response(int rc, const char *context) {
     case 3: return response_json_error(403, "User provisioning not enabled");
     case 4: return response_json_error(400, "username required: this server can't email an "
                                             "invitation, so an account needs a username");
+    case 6: return response_json_error(429, "This address has had five invitations in the "
+                                            "last hour: try again later");
     default:
         log_error("RS handler error: %s", context);
         return response_json_error(500, "Internal error");

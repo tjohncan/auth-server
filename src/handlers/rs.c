@@ -107,6 +107,15 @@ int rs_handler_provision_user(db_handle_t *db, long long rs_pin,
        patterns for new ones */
     if (!creatable) return 5;
 
+    /* Nor for an address mailed five invitations in the hour, whichever accounts they
+       were for: each new username with it would be an account of its own, with its
+       own five, mailing the address without end, and leaving an account each time */
+    if (by_email) {
+        int capped = user_address_invitations_capped(db, email);
+        if (capped < 0) return -1;
+        if (capped) return 6;
+    }
+
     long long user_pin = 0;
     unsigned char user_id[16];
     long long email_pin = 0;

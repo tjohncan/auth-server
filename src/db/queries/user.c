@@ -2754,6 +2754,41 @@ int user_update_allow_passwordless_login(db_handle_t *db,
  * Invitation Token Functions
  * ========================================================================== */
 
+int user_address_invitations_capped(db_handle_t *db, const char *email) {
+    if (!db || !email) {
+        log_error("Invalid arguments to user_address_invitations_capped");
+        return -1;
+    }
+
+    char lower_buf[256];
+    str_to_lower(lower_buf, sizeof(lower_buf), email);
+    char email_hash[HMAC_SHA256_HEX_LENGTH];
+    if (hash_field(lower_buf, email_hash, sizeof(email_hash)) != 0) {
+        log_error("Failed to hash email for the invitation count");
+        return -1;
+    }
+
+    const char *sql =
+        "SELECT 1 FROM " TBL_INVITATION_TOKEN " T "
+        "JOIN " TBL_USER_EMAIL " A ON A.pin = T.user_email_pin "
+        "WHERE A.email_hash = " P"1 "
+        "AND T.issued_at > " SECONDS_AGO("3600") " "
+        "LIMIT 1 OFFSET 4";
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the invitation count");
+        return -1;
+    }
+    db_bind_text(stmt, 1, email_hash, -1);
+    int rc = db_step(stmt);
+    db_finalize(stmt);
+    if (rc == DB_ROW) return 1;
+    if (rc == DB_DONE) return 0;
+    log_error("Failed to count an address's invitations");
+    return -1;
+}
+
 int user_create_invitation_token(db_handle_t *db,
                                   long long user_account_pin,
                                   long long user_email_pin,
@@ -2786,7 +2821,9 @@ int user_create_invitation_token(db_handle_t *db,
 
     /* At most five in an hour per account, as for reset links: provisioning an
        account that is still pending invites it again, and that mustn't become a
-       way to flood a mailbox */
+       way to flood a mailbox. One that goes to the mailbox (it names the address's
+       row) is held to five an hour per address too, whichever accounts they were
+       for: each new username with the address makes an account of its own. */
     const char *sql =
         "INSERT INTO " TBL_INVITATION_TOKEN " "
         "(id, user_account_pin, user_email_pin, token, issued_at, "
@@ -2796,6 +2833,14 @@ int user_create_invitation_token(db_handle_t *db,
         "WHERE NOT EXISTS ("
             "SELECT 1 FROM " TBL_INVITATION_TOKEN " T "
             "WHERE T.user_account_pin = " P"2 "
+            "AND T.issued_at > " SECONDS_AGO("3600") " "
+            "LIMIT 1 OFFSET 4"
+        ") "
+        "AND NOT EXISTS ("
+            "SELECT 1 FROM " TBL_INVITATION_TOKEN " T "
+            "JOIN " TBL_USER_EMAIL " A ON A.pin = T.user_email_pin "
+            "JOIN " TBL_USER_EMAIL " M ON M.email_hash = A.email_hash "
+            "WHERE M.pin = " P"3 "
             "AND T.issued_at > " SECONDS_AGO("3600") " "
             "LIMIT 1 OFFSET 4"
         ") "

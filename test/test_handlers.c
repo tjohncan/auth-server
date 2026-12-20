@@ -4372,7 +4372,8 @@ static int invited(const Reply *r, const char *email, char *token, size_t size) 
 /*
  * Provisioning an address twice makes one account, not two. With email support
  * one still pending is invited again, to the mailbox, up to five times an hour,
- * and only the newest invitation works once it's handed off. Without, it isn't:
+ * and only the newest invitation works once it's handed off; an address is mailed
+ * five an hour across accounts, and past that a new username with it makes none. Without, it isn't:
  * the link would come back to whichever resource server asked. Accepted, the
  * address is verified and finds the account without inviting it. A deactivated
  * pending account is found, and not invited. In a build without email support
@@ -4479,6 +4480,30 @@ static int test_provisioning(void) {
     reply_free(&r);
     if (!mail_none()) FAIL("a sixth invitation in the hour was emailed");
     printf("✓ five invitations an hour, then none\n");
+
+    /* 2a. Five an hour to an address, too, whichever accounts they're for: a new
+           username with it makes an account of its own, which is mailed while the
+           address has had fewer, and past that the request answers 429 and makes none */
+    for (int i = 1; i <= 6; i++) {
+        char name[16], token[64];
+        snprintf(name, sizeof(name), "flood%d", i);
+        r = provision(name, "flood@example.com");
+        int status = r.status;
+        int mailed = status == 200 && strstr(r.body, "\"created\":true") &&
+                     invited(&r, "flood@example.com", token, sizeof(token)) == 0;
+        reply_free(&r);
+        if (i <= 5 ? !mailed : status != 429) {
+            FAIL("a new username with an address mailed %d times in the hour answered %d",
+                 i - 1, status);
+        }
+    }
+    char lookup[sizeof(g_rs_auth) + 32];
+    snprintf(lookup, sizeof(lookup), "{%s,\"username\":\"flood6\"}", g_rs_auth);
+    r = post_json("/api/rs/users/lookup", NULL, lookup);
+    int found = r.status;
+    reply_free(&r);
+    if (found != 404 || !mail_none()) FAIL("a refused provisioning made an account, or mailed");
+    printf("✓ five invitations an hour to an address, across accounts; then 429, and no account\n");
 
     /* A hand-off that fails (here, mail that can't be rendered) sends nothing,
        says so, and leaves the link the user already has working */

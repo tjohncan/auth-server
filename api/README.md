@@ -3652,7 +3652,10 @@ that can email, by the address alone or with its username; on one that can't, by
 (there, an address alone answers 400, as below). A server that can email (see **Invitations** below)
 invites it again: a fresh invitation to the mailbox, which voids the earlier ones once it's
 handed to the email command. One account gets at most five invitations in an hour; past that
-it's returned without one. A server that can't email returns it without an invitation, since
+it's returned without one. An address gets at most five mailed to it in an hour too, whichever
+accounts they were for, since a new username with an address makes an account of its own: past
+that, an account found is returned without one, and a request that would make one answers 429
+and makes nothing. A server that can't email returns it without an invitation, since
 the link would come back to whichever resource server asked, and the account may be another
 tenant's. A deactivated account is found like any other and never invited (see `is_active`
 above).
@@ -3720,6 +3723,8 @@ the account as it is, with `"created": false`, and `"invitation": {"emailed": tr
 - `401` — authentication failed
 - `403` — user provisioning not enabled
 - `409` — ambiguous match (username and email resolve to different users)
+- `429` — no account found, and the address has had five invitations mailed to it in the last
+  hour; nothing is made
 
 **Invitations**:
 - The `invitation` object is present whenever this call issued one, for a new account or a

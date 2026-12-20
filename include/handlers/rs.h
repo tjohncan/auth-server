@@ -66,6 +66,8 @@ void rs_user_info_free(rs_user_info_t *info);
  *          4 an address alone, on a server that can't email, that no verified
  *          account holds (a username is needed to create the account),
  *          5 no account found, and the values fail the patterns for a new one,
+ *          6 no account found, and the address has had five invitations mailed
+ *            to it in the hour (no account made),
  *          -1 error
  */
 int rs_handler_provision_user(db_handle_t *db, long long rs_pin,

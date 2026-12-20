@@ -582,18 +582,30 @@ typedef struct {
 } invitation_token_lookup_t;
 
 /*
+ * Whether an address has had five invitations mailed to it in the last hour,
+ * whichever accounts they were for: provisioning makes no account for it then
+ * (user_create_invitation_token would refuse the account its invitation).
+ *
+ * Returns: 1 if it has, 0 if not, -1 on error
+ */
+int user_address_invitations_capped(db_handle_t *db, const char *email);
+
+/*
  * Create invitation token
  *
  * For a new account, or one still pending invited again. At most five per
- * account in an hour, like reset links. The account's earlier invitations
- * stay valid: user_void_earlier_invitations voids them once this one has been
- * handed on, so one that never arrives costs the user nothing.
+ * account in an hour, like reset links, and one that names its address
+ * (mailed to it) at most five per address in an hour, whichever accounts they
+ * were for. The account's earlier invitations stay valid:
+ * user_void_earlier_invitations voids them once this one has been handed on, so
+ * one that never arrives costs the user nothing.
  *
  * Parameters:
  *   user_email_pin - Email PIN (0 for no email)
  *   out_token      - Output: token string (caller buffer, >= 44 bytes)
  *
- * Returns: 0 on success, 1 if five were issued in the last hour, -1 on error
+ * Returns: 0 on success, 1 if five were issued in the last hour, to the
+ *          account or the address, -1 on error
  */
 int user_create_invitation_token(db_handle_t *db,
                                   long long user_account_pin,
