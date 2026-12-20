@@ -341,7 +341,8 @@ typedef struct {
  *   out_new_id   - Output: New refresh token UUID
  *
  * Returns: 0 on success (rotated),
- *          1 if already exchanged (replay attack detected),
+ *          1 if already exchanged (a replay; out_data holds only its chain's
+ *            origin_id and its client_pin, for the caller to check the client),
  *          2 if not found, expired or revoked,
  *          -1 on error
  */

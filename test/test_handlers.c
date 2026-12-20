@@ -410,10 +410,14 @@ static int userinfo_status(const char *access_token) {
     return status;
 }
 
+static int admin_create(const char *path, const char *json, const char *key,
+                        char *out, size_t size);
+
 /*
  * A code exchanges once, and only with its PKCE verifier. Presenting it again
  * is treated as theft: the tokens the first exchange issued are revoked. A
- * refresh token rotates, and replaying a rotated one revokes its whole chain.
+ * refresh token rotates, and replaying a rotated one revokes its whole chain;
+ * another client presenting it is refused and revokes nothing.
  */
 static int test_authorization_code_flow(void) {
     printf("\n=== Authorization code, PKCE and refresh rotation ===\n");
@@ -547,6 +551,38 @@ static int test_authorization_code_flow(void) {
     reply_free(&r);
     if (userinfo_status(access) != 401) FAIL("replay left the chain's access token live");
     printf("✓ a refresh token rotates once; replaying it revokes the chain\n");
+
+    /* 3b. A rotated token sent under another client's ID, a public one that needs no
+           secret: refused, and the grant it came from goes on */
+    char other[33], json[512];
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"bystander\","
+             "\"display_name\":\"Bystander\",\"client_type\":\"public\","
+             "\"grant_type\":\"authorization_code\",\"access_token_ttl_seconds\":600,"
+             "\"issue_refresh_tokens\":true}", g_org_id);
+    if (admin_create("/api/admin/clients", json, "id", other, sizeof(other)) != 0) {
+        FAIL("could not make a second public client");
+    }
+    if (authorize(code, sizeof(code)) != 0) FAIL("/authorize did not redirect with a code");
+    r = exchange(code, PKCE_VERIFIER);
+    if (r.status != 200 || field(&r, "refresh_token", rt, sizeof(rt)) != 0) {
+        FAIL("the code exchange answered %d", r.status);
+    }
+    reply_free(&r);
+    r = refresh(rt);
+    if (r.status != 200 || field(&r, "refresh_token", rt2, sizeof(rt2)) != 0) {
+        FAIL("rotating a refresh token answered %d", r.status);
+    }
+    reply_free(&r);
+    char stolen[512];
+    snprintf(stolen, sizeof(stolen), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt, other);
+    r = post_form("/token", stolen);
+    if (r.status != 400) FAIL("another client's rotated token answered %d", r.status);
+    reply_free(&r);
+    r = refresh(rt2);
+    if (r.status != 200) FAIL("another client's replay of a rotated token ended its grant");
+    reply_free(&r);
+    printf("✓ another client's replay of a rotated token is refused and ends nothing\n");
 
     /* 4. Logging out after two rotations: revoking the newest refresh token
           revokes every access token of the grant, the exchange's included */

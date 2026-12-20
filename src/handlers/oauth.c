@@ -840,12 +840,20 @@ int oauth_refresh_access_token(db_handle_t *db,
                                                 &token_data, new_refresh_token_id);
 
     if (rotate_rc == 1) {
-        /* Replay attack detected */
         cleanse_free(new_refresh_token);
         signing_key_free(signing_key);
         db_execute_trusted(db, "ROLLBACK");
 
-        /* Revoke all tokens in the rotation chain */
+        /* Another client's exchanged token is refused as at Step 6, and its grant
+           left alone: only the client it was issued to can replay it. Otherwise a
+           rotated token from a confidential client's logs or backups, sent under any
+           public client's ID with no secret, would end that client's grant. */
+        if (token_data.client_pin != client.pin) {
+            log_warn("Client PIN mismatch in an exchanged refresh token");
+            return -1;
+        }
+
+        /* Replay attack detected: revoke all tokens in the rotation chain */
         int refresh_revoked = 0, access_revoked = 0;
         if (oauth_revoke_token_chain(db, token_data.origin_id, 0,
                                       &refresh_revoked, &access_revoked) == 0) {
