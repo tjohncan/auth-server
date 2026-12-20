@@ -176,6 +176,17 @@ static int string_array(const char *body, const char *key, char out[][32], int m
     return *p == ']' ? n : -1;
 }
 
+/* Whether s starts with a timestamp as the API sends one, YYYY-MM-DD HH:MM:SS, then
+   the string's closing quote */
+static int api_timestamp(const char *s) {
+    static const char shape[] = "0000-00-00 00:00:00\"";
+    for (size_t i = 0; shape[i]; i++) {
+        int digit = s[i] >= '0' && s[i] <= '9';
+        if (shape[i] == '0' ? !digit : s[i] != shape[i]) return 0;
+    }
+    return 1;
+}
+
 /* First column of a one-row query, as text */
 static int query_text(const char *sql, char *out, size_t out_size) {
     db_stmt_t *stmt = NULL;
@@ -1115,6 +1126,14 @@ static int test_client_credentials(void) {
         FAIL("client key create answered %d", r.status);
     }
     reply_free(&r);
+    /* Listed, it says when it was made in the API's one form, on either database */
+    char keys[128];
+    snprintf(keys, sizeof(keys), "/api/admin/client-keys?client_id=%s", svc);
+    r = request("GET", keys, g_admin_cookie, NULL, NULL, NULL);
+    const char *made = strstr(r.body, "\"generated_at\":\"");
+    int formed = r.status == 200 && made && api_timestamp(made + strlen("\"generated_at\":\""));
+    reply_free(&r);
+    if (!formed) FAIL("a listed client key's generated_at isn't YYYY-MM-DD HH:MM:SS");
     snprintf(json, sizeof(json), "{\"resource_server_id\":\"%s\"}", rs_a);
     r = post_json("/api/admin/resource-server-keys", g_admin_cookie, json);
     if (field(&r, "key_id", ka, sizeof(ka)) != 0 || field(&r, "secret", sa, sizeof(sa)) != 0) {

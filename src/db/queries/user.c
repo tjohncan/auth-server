@@ -790,7 +790,8 @@ int user_get_emails(db_handle_t *db, long long user_account_pin,
     }
 
     const char *sql =
-        "SELECT email_address, is_primary, is_verified, created_at, verified_at, "
+        "SELECT email_address, is_primary, is_verified, " TIMESTAMP_TEXT("created_at") ", "
+        TIMESTAMP_TEXT("verified_at") ", "
         "COUNT(*) OVER() as total_count "
         "FROM " TBL_USER_EMAIL " "
         "WHERE user_account_pin = " P"1 "

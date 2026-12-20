@@ -1957,7 +1957,7 @@ int client_key_list(db_handle_t *db,
     if (is_org_key_auth) {
         /* Org key authentication - verify key is active */
         build_rc |= str_appendf(sql, sizeof(sql), &pos,
-            "SELECT ck.id, ck.is_active, ck.generated_at, ck.note, "
+            "SELECT ck.id, ck.is_active, " TIMESTAMP_TEXT("ck.generated_at") ", ck.note, "
             "COUNT(*) OVER() as total_count "
             "FROM " TBL_CLIENT_KEY " ck "
             "JOIN " TBL_CLIENT " c ON c.pin = ck.client_pin "
@@ -1968,7 +1968,7 @@ int client_key_list(db_handle_t *db,
     } else {
         /* Session authentication - verify user is org admin */
         build_rc |= str_appendf(sql, sizeof(sql), &pos,
-            "SELECT ck.id, ck.is_active, ck.generated_at, ck.note, "
+            "SELECT ck.id, ck.is_active, " TIMESTAMP_TEXT("ck.generated_at") ", ck.note, "
             "COUNT(*) OVER() as total_count "
             "FROM " TBL_CLIENT_KEY " ck "
             "JOIN " TBL_CLIENT " c ON c.pin = ck.client_pin "

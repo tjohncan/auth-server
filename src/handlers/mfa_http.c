@@ -376,7 +376,7 @@ HttpResponse *mfa_recover_handler(const HttpRequest *req) {
  * Response:
  *   200 OK
  *   {"methods":[{"id":"<32hex>","type":"TOTP","display_name":"My Phone",
- *                "is_confirmed":true,"confirmed_at":"2024-01-01T00:00:00Z"},...]}
+ *                "is_confirmed":true,"confirmed_at":"2024-01-01 00:00:00"},...]}
  */
 HttpResponse *mfa_list_methods_handler(const HttpRequest *req) {
 

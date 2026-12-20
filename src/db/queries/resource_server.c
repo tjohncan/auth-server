@@ -838,7 +838,7 @@ int resource_server_key_list(db_handle_t *db,
     if (is_org_key_auth) {
         /* Org key authentication - verify key is active */
         build_rc |= str_appendf(sql, sizeof(sql), &pos,
-            "SELECT rsk.id, rsk.is_active, rsk.generated_at, rsk.note, "
+            "SELECT rsk.id, rsk.is_active, " TIMESTAMP_TEXT("rsk.generated_at") ", rsk.note, "
             "COUNT(*) OVER() as total_count "
             "FROM " TBL_RESOURCE_SERVER_KEY " rsk "
             "JOIN " TBL_RESOURCE_SERVER " rs ON rs.pin = rsk.resource_server_pin "
@@ -849,7 +849,7 @@ int resource_server_key_list(db_handle_t *db,
     } else {
         /* Session authentication - verify user is org admin */
         build_rc |= str_appendf(sql, sizeof(sql), &pos,
-            "SELECT rsk.id, rsk.is_active, rsk.generated_at, rsk.note, "
+            "SELECT rsk.id, rsk.is_active, " TIMESTAMP_TEXT("rsk.generated_at") ", rsk.note, "
             "COUNT(*) OVER() as total_count "
             "FROM " TBL_RESOURCE_SERVER_KEY " rsk "
             "JOIN " TBL_RESOURCE_SERVER " rs ON rs.pin = rsk.resource_server_pin "

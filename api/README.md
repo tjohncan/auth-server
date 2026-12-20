@@ -38,6 +38,10 @@ pattern was set or changed still signs in, is still found by provisioning, and s
 and passwordless links. Every value is also checked for length, control characters and
 well-formed UTF-8.
 
+A timestamp in a response (`added_at`, `verified_at`, `confirmed_at`, `generated_at`) is UTC,
+written `YYYY-MM-DD HH:MM:SS`, to the second, on SQLite and PostgreSQL alike; one that hasn't
+happened is `null`. `connected_at`, and the `exp` and `iat` of tokens, are Unix seconds.
+
 ## Table of Contents
 
 1. [Admin API (Localhost-Only)](#admin-api-localhost-only)
@@ -3438,7 +3442,7 @@ List all MFA methods (confirmed and pending) for the authenticated user.
       "type": "TOTP",
       "display_name": "My Phone",
       "is_confirmed": true,
-      "confirmed_at": "2026-02-07T10:30:00"
+      "confirmed_at": "2026-02-07 10:30:00"
     }
   ]
 }
@@ -3446,7 +3450,7 @@ List all MFA methods (confirmed and pending) for the authenticated user.
 
 **Notes**:
 - `secret` and internal PINs are never returned.
-- `confirmed_at` is empty string for unconfirmed (pending) methods.
+- `confirmed_at` is `null` for a method not yet confirmed.
 
 **Example**:
 ```bash

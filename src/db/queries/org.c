@@ -840,7 +840,8 @@ int organization_key_list(db_handle_t *db,
     size_t sql_len = 0;
     int build_rc = 0;
     build_rc |= str_appendf(sql, sizeof(sql), &sql_len,
-        "SELECT ok.id, ok.is_active, ok.generated_at, ok.note, COUNT(*) OVER() as total_count "
+        "SELECT ok.id, ok.is_active, " TIMESTAMP_TEXT("ok.generated_at") ", ok.note, "
+        "COUNT(*) OVER() as total_count "
         "FROM " TBL_ORGANIZATION_KEY " ok "
         "WHERE ok.organization_pin = " P"1");
 

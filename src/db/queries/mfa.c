@@ -323,7 +323,7 @@ int mfa_method_get_by_id(db_handle_t *db,
      * methods, new pins) clears it. */
     const char *sql =
         "SELECT M.id, M.pin, M.user_account_pin, M.mfa_method, M.display_name, M.secret, "
-        "       M.is_confirmed, M.confirmed_at, "
+        "       M.is_confirmed, " TIMESTAMP_TEXT("M.confirmed_at") ", "
         "       EXISTS ("
         "           SELECT 1 FROM " TBL_USER_MFA_USAGE " "
         "           WHERE user_mfa_pin = M.pin "
@@ -411,14 +411,14 @@ int mfa_method_list(db_handle_t *db,
 
     static const char *sql_confirmed =
         "SELECT id, pin, user_account_pin, mfa_method, display_name, secret, "
-        "       is_confirmed, confirmed_at "
+        "       is_confirmed, " TIMESTAMP_TEXT("confirmed_at") " "
         "FROM " TBL_USER_MFA " "
         "WHERE user_account_pin = " P"1 AND is_confirmed = " BOOL_TRUE " "
         "ORDER BY confirmed_at ASC";
 
     static const char *sql_all =
         "SELECT id, pin, user_account_pin, mfa_method, display_name, secret, "
-        "       is_confirmed, confirmed_at "
+        "       is_confirmed, " TIMESTAMP_TEXT("confirmed_at") " "
         "FROM " TBL_USER_MFA " "
         "WHERE user_account_pin = " P"1 "
         "ORDER BY pin ASC";

@@ -81,6 +81,9 @@
  * SECONDS_AGO(n) creates a timestamp N seconds in the past (for rate limiting, etc.).
  *   Note: n must be a string literal (compile-time concatenation).
  *   Example: DAYS_AGO("90")
+ * TIMESTAMP_TEXT(expr) is a stored timestamp as the API sends one: YYYY-MM-DD HH:MM:SS,
+ *   UTC, to the second, NULL for NULL. SQLite's are written in that form already
+ *   (NOW); PostgreSQL's would come out with a fraction of up to six digits.
  */
 
 #ifdef DB_BACKEND_SQLITE
@@ -89,6 +92,7 @@
     #define INTERVAL_SECONDS(expr) "datetime('now', '+' || " expr " || ' seconds')"
     #define DAYS_AGO(n) "datetime('now', '-" n " days')"
     #define SECONDS_AGO(n) "datetime('now', '-" n " seconds')"
+    #define TIMESTAMP_TEXT(expr) expr
 #endif
 
 #ifdef DB_BACKEND_POSTGRESQL
@@ -97,6 +101,7 @@
     #define INTERVAL_SECONDS(expr) "(NOW() + (" expr " || ' seconds')::interval)"
     #define DAYS_AGO(n) "(NOW() - INTERVAL '" n " days')"
     #define SECONDS_AGO(n) "(NOW() - INTERVAL '" n " seconds')"
+    #define TIMESTAMP_TEXT(expr) "to_char(" expr ", 'YYYY-MM-DD HH24:MI:SS')"
 #endif
 
 /* ============================================================================
