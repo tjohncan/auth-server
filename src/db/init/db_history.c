@@ -415,9 +415,6 @@ static int create_history_table_sqlite(db_handle_t *db, const char *base_table_n
 }
 
 /*
- * Create triggers for SQLite history table
- */
-/*
  * Whether a table's two history triggers are missing, either of them (SQLite).
  * Returns 1 missing, 0 both there, -1 if the check failed (logged).
  */
@@ -467,6 +464,12 @@ static int add_missing_history_columns_sqlite(db_handle_t *db, const char *base_
     return rc;
 }
 
+/*
+ * Create a table's two history triggers (SQLite) from its columns as they are. Each is
+ * dropped first if it's there: a trigger keeps the column list it was made with, and
+ * one made before its table gained a column would leave that column out of the history
+ * rows it writes. So a repair that finds one trigger missing makes both.
+ */
 static int create_history_triggers_sqlite(db_handle_t *db, const char *base_table_name) {
     column_def_t *columns = NULL;
     int column_count = 0;
@@ -502,7 +505,9 @@ static int create_history_triggers_sqlite(db_handle_t *db, const char *base_tabl
      * ======================================================================== */
     int offset = 0;
     offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
-                      "CREATE TRIGGER IF NOT EXISTS \"tg_%s_before_update\"\n", base_table_name);
+                      "DROP TRIGGER IF EXISTS \"tg_%s_before_update\";\n", base_table_name);
+    offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
+                      "CREATE TRIGGER \"tg_%s_before_update\"\n", base_table_name);
     offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
                       "BEFORE UPDATE ON %s\n", quoted_table);
     offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
@@ -549,7 +554,9 @@ static int create_history_triggers_sqlite(db_handle_t *db, const char *base_tabl
      * BEFORE DELETE Trigger
      * ======================================================================== */
     offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
-                      "CREATE TRIGGER IF NOT EXISTS \"tg_%s_before_delete\"\n", base_table_name);
+                      "DROP TRIGGER IF EXISTS \"tg_%s_before_delete\";\n", base_table_name);
+    offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
+                      "CREATE TRIGGER \"tg_%s_before_delete\"\n", base_table_name);
     offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
                       "BEFORE DELETE ON %s\n", quoted_table);
     offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,

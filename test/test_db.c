@@ -511,7 +511,9 @@ done:
  * second set of triggers, which would write every change twice. A history table
  * found without its triggers gets them: the table alone doesn't mean history is on.
  * It gets any column its table gained since it was made, too, or triggers built from
- * the table's columns would fail every update of the table.
+ * the table's columns would fail every update of the table. Both triggers are made
+ * again, the one still there included, so the update's and the delete's rows each
+ * keep that column.
  *
  * Returns 0 on success.
  */
@@ -558,11 +560,12 @@ static int test_history_tables(const config_t *config) {
         goto done;
     }
     if (read_column_list(sdb,
-            "SELECT gained FROM " HISTORY_OF("security", "organization") " "
-            "WHERE history_triggering_action_code = 'U'",
+            "SELECT history_triggering_action_code || ':' || COALESCE(gained, '') "
+            "FROM " HISTORY_OF("security", "organization") " ORDER BY history_pin",
             value, sizeof(value)) != 0 ||
-        strcmp(value, "kept") != 0) {
-        log_error("History: the update's row has '%s' for the column its table gained", value);
+        strcmp(value, "U:kept D:kept") != 0) {
+        log_error("History: expected 'U:kept D:kept' for the column the table gained, got '%s'",
+                  value);
         goto done;
     }
     log_info("  an update and a delete each keep the row as it was, once, a trigger a "
