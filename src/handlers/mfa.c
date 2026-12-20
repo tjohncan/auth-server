@@ -69,11 +69,22 @@ int mfa_totp_setup(db_handle_t *db,
         return -1;
     }
 
-    /* Encrypt secret for database storage */
+    /* The QR URL before anything is stored, so one that can't be made leaves no
+       method behind */
+    if (crypto_totp_generate_qr_url(secret, username, issuer,
+                                     out_qr_url, qr_url_size) != 0) {
+        OPENSSL_cleanse(secret, sizeof(secret));
+        log_error("Failed to generate TOTP QR URL");
+        return -1;
+    }
+
+    /* Encrypt secret for database storage. On a failure from here, the URL goes
+       too: it carries the secret. */
     char encrypted_secret[256];
     if (encrypt_field(secret, encrypted_secret, sizeof(encrypted_secret)) != 0) {
         OPENSSL_cleanse(encrypted_secret, sizeof(encrypted_secret));
         OPENSSL_cleanse(secret, sizeof(secret));
+        OPENSSL_cleanse(out_qr_url, qr_url_size);
         log_error("Failed to encrypt MFA secret");
         return -1;
     }
@@ -84,18 +95,11 @@ int mfa_totp_setup(db_handle_t *db,
                           encrypted_secret, method_id) != 0) {
         OPENSSL_cleanse(encrypted_secret, sizeof(encrypted_secret));
         OPENSSL_cleanse(secret, sizeof(secret));
+        OPENSSL_cleanse(out_qr_url, qr_url_size);
         log_error("Failed to create MFA method");
         return -1;
     }
     OPENSSL_cleanse(encrypted_secret, sizeof(encrypted_secret));
-
-    /* Generate QR URL */
-    if (crypto_totp_generate_qr_url(secret, username, issuer,
-                                     out_qr_url, qr_url_size) != 0) {
-        OPENSSL_cleanse(secret, sizeof(secret));
-        log_error("Failed to generate TOTP QR URL");
-        return -1;
-    }
 
     memcpy(out_method_id, method_id, 16);
     str_copy(out_secret, secret_size, secret);

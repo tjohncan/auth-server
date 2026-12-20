@@ -278,8 +278,10 @@ int crypto_totp_generate_qr_url(const char *secret, const char *username,
         return -1;
     }
 
-    /* URL-encode username and issuer for safe otpauth:// URI construction */
-    char encoded_username[256];
+    /* URL-encode username and issuer for safe otpauth:// URI construction. A
+       username is at most 100 bytes (validate_username), and each can encode to
+       three; the issuer is the server's host name. */
+    char encoded_username[3 * 100 + 1];
     char encoded_issuer[256];
     if (str_url_encode(encoded_username, sizeof(encoded_username), username) < 0) {
         log_error("Failed to URL-encode username for TOTP QR URL");
