@@ -494,11 +494,12 @@ function switchTab(tab) {
 
 async function logout() {
     /* POST /logout ends the sign-in session the console's API calls run on. Each
-     * stored client's OAuthClient.logout() clears its tokens and revokes its refresh
-     * token, not just forgets it: one copied out of storage beforehand would keep
-     * working until it expired. All of it starts before the first await, and the
-     * requests are kept alive, so none is lost if the page goes before they're
-     * answered: a slow revocation, or a redirect from elsewhere on the page. */
+     * stored client's OAuthClient.logout() clears its tokens and revokes them at the
+     * server (the refresh token, or the access token where there's none), not just
+     * forgets them: one copied out of storage beforehand would keep working until it
+     * expired. All of it starts before the first await, and the requests are kept
+     * alive, so none is lost if the page goes before they're answered: a slow
+     * revocation, or a redirect from elsewhere on the page. */
     const pending = [
         fetch(`${HOST}/logout`, { method: 'POST', credentials: 'include', keepalive: true })
             .catch(error => console.error('Logout error:', error))

@@ -378,7 +378,8 @@ class OAuthClient {
     }
 
     /**
-     * Log out: clear local state, then revoke the refresh token at the server.
+     * Log out: clear local state, then revoke at the server the refresh token, or the
+     * access token for a client that issues no refresh token.
      *
      * The revoking is what clearTokens() alone cannot do. Forgetting a token locally
      * leaves it alive server-side for the remainder of its TTL — so "log out" would not
@@ -399,7 +400,12 @@ class OAuthClient {
         this._loggedOut = true;
         this.clearTokens();
 
-        if (tokens && tokens.refresh_token) {
+        /* The refresh token, where there is one: revoking it revokes its whole grant,
+         * access tokens included. A client that issues none has only the access token,
+         * which would otherwise stay valid at the server until it expired. */
+        const hint = tokens && tokens.refresh_token ? 'refresh_token' : 'access_token';
+        const token = tokens && tokens[hint];
+        if (token) {
             try {
                 /* keepalive: sent even if the page goes before it's answered, as an app
                  * that moves on once logout() is called may make it */
@@ -408,8 +414,8 @@ class OAuthClient {
                     keepalive: true,
                     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                     body: new URLSearchParams({
-                        token: tokens.refresh_token,
-                        token_type_hint: 'refresh_token',
+                        token,
+                        token_type_hint: hint,
                         client_id: this.clientId
                     })
                 });
