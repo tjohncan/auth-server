@@ -4246,7 +4246,8 @@ static int test_password_length(void) {
  * account is deactivated is void after reactivation, like the other links: an
  * address someone added while they held the account doesn't verify after the
  * operator's recovery, so it can't then take reset links. Verification emails are
- * five an hour per account, and removing an address doesn't start the count over.
+ * five an hour per account and five per address, and removing an address doesn't
+ * start either count over.
  */
 static int test_email_links(void) {
     printf("\n=== Emailed links ===\n");
@@ -4352,6 +4353,45 @@ static int test_email_links(void) {
              "verification %d", removed, sent);
     }
     printf("✓ five verification emails an hour per account; an address mailed within it stays\n");
+
+    /* 2c. Five an hour per address too, whichever accounts ask: two accounts that hold
+           one address share its five, each well under its own */
+    char sharer[2][256];
+    for (int i = 0; i < 2; i++) {
+        char json_user[96], name[16];
+        snprintf(name, sizeof(name), "sharer%d", i + 1);
+        snprintf(json_user, sizeof(json_user), "{\"username\":\"%s\",\"password\":\"%s password\"}",
+                 name, name);
+        r = admin_port("POST", "/api/admin/users", NULL, json_user);
+        int made = r.status;
+        reply_free(&r);
+        char password[32];
+        snprintf(password, sizeof(password), "%s password", name);
+        if (made != 200 || login(name, password, sharer[i], sizeof(sharer[i])) != 0) {
+            FAIL("could not make and sign in %s", name);
+        }
+        r = post_json("/api/user/emails", sharer[i], "{\"email\":\"shared@example.com\"}");
+        added = r.status;
+        reply_free(&r);
+        if (added != 200) FAIL("%s adding the shared address answered %d", name, added);
+    }
+    for (int i = 0; i < 5; i++) {
+        r = post_json("/email-verification-token", sharer[i < 3 ? 0 : 1],
+                      "{\"email\":\"shared@example.com\"}");
+        sent = r.status;
+        reply_free(&r);
+        if (sent != 200 || mail_token("shared@example.com", token, sizeof(token)) != 0) {
+            FAIL("verification %d of five to the shared address answered %d", i + 1, sent);
+        }
+    }
+    r = post_json("/email-verification-token", sharer[1], "{\"email\":\"shared@example.com\"}");
+    sent = r.status;
+    reply_free(&r);
+    if (sent != 400 || !mail_none()) {
+        FAIL("a sixth verification email to one address in the hour, from an account that "
+             "had sent two, answered %d", sent);
+    }
+    printf("✓ five verification emails an hour per address, whichever accounts ask\n");
 
     /* 3. A request whose query fails isn't "check your inbox", for any address */
     const char *unknown = "{\"email\":\"nobody@example.com\"}";

@@ -1797,12 +1797,15 @@ int user_create_email_verification_token(db_handle_t *db,
     }
 
     /* INSERT-SELECT with rate limit guard, RETURNING to tell success: only for an
-     * address the account has, and only while the account has had fewer than five in
-     * the hour, across all its addresses. A count per address would start again from
-     * nothing for each address added, and when one was removed and added back, which
-     * would mail anyone without end. DELETE /api/user/emails keeps an address for the
-     * hour after its last one (user_email_verification_sent_recently), so removing it
-     * can't take its links out of the count either. */
+     * address the account has, only while the account has had fewer than five in the
+     * hour, across all its addresses, and only while the address has, whichever
+     * accounts asked. A count per address row would start again from nothing for each
+     * address added, and when one was removed and added back, which would mail anyone
+     * without end; and a resource server provisioning by username alone takes the
+     * invitations back itself, so it can make accounts enough to send five each. DELETE
+     * /api/user/emails keeps an address for the hour after its last one
+     * (user_email_verification_sent_recently), so removing it can't take its links out
+     * of either count. */
     const char *sql =
         "INSERT INTO " TBL_EMAIL_VERIFICATION_TOKEN " "
         "(id, user_email_pin, token, issued_at, expected_expiry, source_ip) "
@@ -1815,6 +1818,13 @@ int user_create_email_verification_token(db_handle_t *db,
             "SELECT 1 FROM " TBL_EMAIL_VERIFICATION_TOKEN " T "
             "JOIN " TBL_USER_EMAIL " A ON A.pin = T.user_email_pin "
             "WHERE A.user_account_pin = " P"5 "
+            "AND T.issued_at > " SECONDS_AGO("3600") " "
+            "LIMIT 1 OFFSET 4"
+        ") "
+        "AND NOT EXISTS ("
+            "SELECT 1 FROM " TBL_EMAIL_VERIFICATION_TOKEN " T "
+            "JOIN " TBL_USER_EMAIL " A ON A.pin = T.user_email_pin "
+            "WHERE A.email_hash = " P"6 "
             "AND T.issued_at > " SECONDS_AGO("3600") " "
             "LIMIT 1 OFFSET 4"
         ") "

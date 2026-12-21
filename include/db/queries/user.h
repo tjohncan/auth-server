@@ -293,9 +293,10 @@ int user_add_email(db_handle_t *db, long long user_account_pin,
 
 /*
  * Whether this account's address was sent a verification email in the last hour.
- * The account's cap on those (five an hour, across its addresses) counts the links
- * its addresses hold, which go with an address removed, so the user's own removal
- * waits out the hour (DELETE /api/user/emails).
+ * The caps on those (five an hour per account, across its addresses, and per
+ * address, across accounts) count the links the addresses hold, which go with an
+ * address removed, so the user's own removal waits out the hour
+ * (DELETE /api/user/emails).
  *
  * Returns: 1 if one was, 0 if not, -1 on error
  */
