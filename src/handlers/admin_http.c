@@ -449,7 +449,7 @@ HttpResponse *admin_make_org_admin_handler(const HttpRequest *req) {
 
     /* Look up user by username to get user_id */
     unsigned char user_id[16];
-    int found = user_lookup_id_by_username(db, username, user_id);
+    int found = user_lookup_id_by_username(db, username, 1, user_id);
     if (found != 0) {
         resp = found > 0 ? response_json_error(404, "User not found")
                          : response_json_error(500, "Internal server error");  /* logged */
@@ -548,7 +548,10 @@ HttpResponse *admin_list_org_admins_handler(const HttpRequest *req) {
 
 /*
  * Takes a user's admin of an organization away, at once: every org-admin check
- * reads the grant. Idempotent, as granting is.
+ * reads the grant. The user is named by user_id, as the listing gives it, or by
+ * username, and found whatever their account's state: a deactivated account keeps
+ * its grants and has them again on reactivation, and the operator deactivates
+ * first (the compromise steps, an eviction). Idempotent, as granting is.
  */
 HttpResponse *admin_remove_org_admin_handler(const HttpRequest *req) {
     if (!is_localhost(req)) {
@@ -569,29 +572,39 @@ HttpResponse *admin_remove_org_admin_handler(const HttpRequest *req) {
 
     HttpResponse *resp = NULL, *bad = NULL;
     char *username = read_text_field(req->body, "username", &bad);
+    char *user_id_str = read_text_field(req->body, "user_id", &bad);
     char *org_code_name = read_text_field(req->body, "org_code_name", &bad);
     if (bad) {
         resp = bad;
         goto cleanup;
     }
-    if (!username || !org_code_name) {
-        resp = response_json_error(400, "username and org_code_name are required");
+    if (!org_code_name || (username != NULL) == (user_id_str != NULL)) {
+        resp = response_json_error(400, "org_code_name, and username or user_id (one of them), "
+                                        "are required");
         goto cleanup;
     }
 
     char validation_error[256];
-    if (validate_username(username, validation_error, sizeof(validation_error)) != 0 ||
-        validate_code_name(org_code_name, validation_error, sizeof(validation_error)) != 0) {
+    if (validate_code_name(org_code_name, validation_error, sizeof(validation_error)) != 0 ||
+        (username &&
+         validate_username(username, validation_error, sizeof(validation_error)) != 0)) {
         resp = response_json_error(400, validation_error);
         goto cleanup;
     }
 
     unsigned char user_id[16];
-    int found = user_lookup_id_by_username(db, username, user_id);
-    if (found != 0) {
-        resp = found > 0 ? response_json_error(404, "User not found")
-                         : response_json_error(500, "Internal server error");  /* logged */
-        goto cleanup;
+    if (user_id_str) {
+        if (hex_to_bytes(user_id_str, user_id, 16) != 0) {
+            resp = response_json_error(400, "Invalid user_id format");
+            goto cleanup;
+        }
+    } else {
+        int found = user_lookup_id_by_username(db, username, 0, user_id);
+        if (found != 0) {
+            resp = found > 0 ? response_json_error(404, "User not found")
+                             : response_json_error(500, "Internal server error");  /* logged */
+            goto cleanup;
+        }
     }
 
     int result = admin_remove_org_admin(db, user_id, org_code_name);
@@ -600,9 +613,8 @@ HttpResponse *admin_remove_org_admin_handler(const HttpRequest *req) {
         bytes_to_hex(user_id, 16, user_id_hex, sizeof(user_id_hex));
 
         JsonBuf *jb = jsonbuf_new(2048);
-        jsonbuf_appendf(jb, "{\"user_id\":\"%s\",\"message\":\"User '", user_id_hex);
-        jsonbuf_append_escaped(jb, username);
-        jsonbuf_appendf(jb, "' is not an admin of organization '");
+        jsonbuf_appendf(jb, "{\"user_id\":\"%s\",\"message\":\"The user is not an admin of "
+                        "organization '", user_id_hex);
         jsonbuf_append_escaped(jb, org_code_name);
         jsonbuf_appendf(jb, "'\"}");
         resp = jsonbuf_to_response(jb, 200);
@@ -616,6 +628,7 @@ HttpResponse *admin_remove_org_admin_handler(const HttpRequest *req) {
 
 cleanup:
     free(username);
+    free(user_id_str);
     free(org_code_name);
     return resp;
 }

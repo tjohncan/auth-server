@@ -2109,10 +2109,10 @@ static int org_switch(const char *code_name, char *out, size_t size) {
 
 /*
  * The operator over a tenant, on the admin listener. Its admins are listed and
- * taken away, the grant ending at the user's next request, and the organization
- * is switched off and on. A tenant's admin switches its own organization back on,
- * but once the operator has taken the admins away (and the keys), nothing the
- * tenant holds can.
+ * taken away, the grant ending at the user's next request, a deactivated account's
+ * included, and the organization is switched off and on. A tenant's admin switches
+ * its own organization back on, but once the operator has taken the admins away (and
+ * the keys), nothing the tenant holds can, a reactivated account included.
  */
 static int test_operator_org_control(void) {
     printf("\n=== The operator over an organization ===\n");
@@ -2170,6 +2170,43 @@ static int test_operator_org_control(void) {
              "switch back %d, leaving the organization %s", removed, off, back, state);
     }
     printf("✓ an admin the operator takes away can't switch the organization back on\n");
+
+    /* An admin whose account the operator deactivated first, as the compromise steps
+       and an eviction do: the grant is taken away all the same, here by the user_id the
+       listing gives, and the account, reactivated, administers nothing */
+    char leaver[33] = "", json[160];
+    r = admin_port("POST", "/api/admin/users", NULL,
+                   "{\"username\":\"leaver\",\"password\":\"leaver password\"}");
+    if (r.status == 200) field(&r, "user_id", leaver, sizeof(leaver));
+    reply_free(&r);
+    snprintf(json, sizeof(json), "{\"user_id\":\"%s\"}", leaver);
+    if (!leaver[0] ||
+        post_status("/api/admin/org-admins", "{\"username\":\"leaver\","
+                                             "\"org_code_name\":\"evictme\"}") != 200 ||
+        post_status("/api/admin/users/deactivate", json) != 200) {
+        FAIL("could not make a second admin and deactivate its account");
+    }
+    snprintf(json, sizeof(json), "{\"user_id\":\"%s\",\"org_code_name\":\"evictme\"}", leaver);
+    r = admin_port("DELETE", "/api/admin/org-admins", NULL, json);
+    removed = r.status;
+    reply_free(&r);
+    r = admin_port("GET", "/api/admin/org-admins?org_code_name=evictme", NULL, NULL);
+    none = r.status == 200 && strstr(r.body, "\"total\":0");
+    reply_free(&r);
+    snprintf(json, sizeof(json), "{\"user_id\":\"%s\"}", leaver);
+    if (post_status("/api/admin/users/activate", json) != 200 ||
+        login("leaver", "leaver password", cookie, sizeof(cookie)) != 0) {
+        FAIL("could not reactivate the second admin's account and sign in");
+    }
+    r = request("PUT", target, cookie, NULL, "application/json", "{\"is_active\":true}");
+    back = r.status;
+    reply_free(&r);
+    if (removed != 200 || !none || back != 404 ||
+        org_switch("evictme", state, sizeof(state)) != 0 || strcmp(state, "off") != 0) {
+        FAIL("taking a deactivated account's grant answered %d; reactivated, its switch back "
+             "answered %d, leaving the organization %s", removed, back, state);
+    }
+    printf("✓ a deactivated admin's grant is taken away too, and reactivation doesn't bring it back\n");
 
     /* On again, from the admin listener; unknown organizations are 404s */
     int on = post_status("/api/admin/organizations/activate", evictme);

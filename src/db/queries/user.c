@@ -109,16 +109,17 @@ int user_email_exists(db_handle_t *db, const char *email, long long user_account
     }
 }
 
-int user_id_exists(db_handle_t *db, const unsigned char *user_id) {
+int user_id_exists(db_handle_t *db, const unsigned char *user_id, int active_only) {
     if (!db || !user_id) {
         log_error("Invalid arguments to user_id_exists");
         return -1;
     }
 
-    const char *sql =
-        "SELECT 1 FROM " TBL_USER_ACCOUNT " "
-        "WHERE id = " P"1 AND is_active = " BOOL_TRUE " "
-        "LIMIT 1";
+    const char *sql = active_only
+        ? "SELECT 1 FROM " TBL_USER_ACCOUNT " "
+          "WHERE id = " P"1 AND is_active = " BOOL_TRUE " "
+          "LIMIT 1"
+        : "SELECT 1 FROM " TBL_USER_ACCOUNT " WHERE id = " P"1 LIMIT 1";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -141,7 +142,7 @@ int user_id_exists(db_handle_t *db, const unsigned char *user_id) {
     }
 }
 
-int user_lookup_id_by_username(db_handle_t *db, const char *username,
+int user_lookup_id_by_username(db_handle_t *db, const char *username, int active_only,
                                 unsigned char *out_user_id) {
     if (!db || !username || !out_user_id) {
         log_error("Invalid arguments to user_lookup_id_by_username");
@@ -157,10 +158,11 @@ int user_lookup_id_by_username(db_handle_t *db, const char *username,
         return -1;
     }
 
-    const char *sql =
-        "SELECT id FROM " TBL_USER_ACCOUNT " "
-        "WHERE username_hash = " P"1 AND is_active = " BOOL_TRUE " "
-        "LIMIT 1";
+    const char *sql = active_only
+        ? "SELECT id FROM " TBL_USER_ACCOUNT " "
+          "WHERE username_hash = " P"1 AND is_active = " BOOL_TRUE " "
+          "LIMIT 1"
+        : "SELECT id FROM " TBL_USER_ACCOUNT " WHERE username_hash = " P"1 LIMIT 1";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {

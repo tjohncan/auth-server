@@ -492,8 +492,10 @@ int admin_make_org_admin(db_handle_t *db,
                         const char *org_code_name);
 
 /*
- * Take a user's organization admin away (the operator's). Idempotent, as granting
- * is: a user who wasn't its admin is left as they were.
+ * Take a user's organization admin away (the operator's), whether or not the account
+ * is active: a deactivated one keeps its grants, and has them again if it's
+ * reactivated. Idempotent, as granting is: a user who wasn't its admin is left as
+ * they were.
  *
  * Returns: 0 on success, 1 if the user isn't found, 2 if the organization isn't,
  * -1 on error

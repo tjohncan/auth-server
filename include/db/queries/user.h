@@ -35,11 +35,11 @@ int user_username_exists(db_handle_t *db, const char *username);
 int user_email_exists(db_handle_t *db, const char *email, long long user_account_pin);
 
 /*
- * Check if user exists by ID
+ * Check if user exists by ID: an active one, or with active_only 0 one in any state
  *
  * Returns: 1 if exists, 0 if not exists, -1 on error
  */
-int user_id_exists(db_handle_t *db, const unsigned char *user_id);
+int user_id_exists(db_handle_t *db, const unsigned char *user_id, int active_only);
 
 /*
  * Look up user ID by username
@@ -47,11 +47,13 @@ int user_id_exists(db_handle_t *db, const unsigned char *user_id);
  * Parameters:
  *   db         - Database handle
  *   username   - Username to look up
+ *   active_only - 1 for an active account only; 0 for one in any state, as taking an
+ *                 org admin away needs (a deactivated account keeps its grants)
  *   out_user_id - Output: 16-byte UUID of user
  *
- * Returns: 0 on success, 1 if no active user has the name, -1 on error
+ * Returns: 0 on success, 1 if no such user has the name, -1 on error
  */
-int user_lookup_id_by_username(db_handle_t *db, const char *username,
+int user_lookup_id_by_username(db_handle_t *db, const char *username, int active_only,
                                 unsigned char *out_user_id);
 
 /*

@@ -966,8 +966,9 @@ int admin_make_org_admin(db_handle_t *db,
         return -1;
     }
 
-    /* Validate user exists */
-    int user_ex = user_id_exists(db, user_id);
+    /* Validate the user exists and is active (taking a grant away, below, finds an
+       account in any state) */
+    int user_ex = user_id_exists(db, user_id, 1);
     if (user_ex < 0) {
         return -1;
     } else if (user_ex == 0) {
@@ -1001,7 +1002,7 @@ int admin_remove_org_admin(db_handle_t *db,
         return -1;
     }
 
-    int user_ex = user_id_exists(db, user_id);
+    int user_ex = user_id_exists(db, user_id, 0);
     if (user_ex < 0) return -1;
     if (user_ex == 0) return 1;
 

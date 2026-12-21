@@ -430,18 +430,30 @@ in evicting a tenant (see `POST /api/admin/organizations/deactivate`). It ends w
 next request, session or not, since every org-admin check reads the grant; the account itself is
 untouched. Idempotent, as granting is: a user who wasn't its admin is left as they were.
 
-**Request Body**: as `POST /api/admin/org-admins`, `username` and `org_code_name`.
+It works whatever the account's state. A deactivated account keeps its grants, and has them again
+if it's reactivated, so take them away while it's off, as the compromise steps do: the account is
+deactivated first.
+
+**Request Body**: `org_code_name`, and the user as `user_id` (as the listing above gives it) or
+`username`, one of the two.
+
+```json
+{
+  "user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+  "org_code_name": "aaacorp"
+}
+```
 
 **Success Response** (200 OK):
 ```json
 {
   "user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
-  "message": "User 'tiger' is not an admin of organization 'aaacorp'"
+  "message": "The user is not an admin of organization 'aaacorp'"
 }
 ```
 
 **Error Responses**:
-- **400** — missing username or org_code_name, or either malformed
+- **400** — missing org_code_name; neither username nor user_id, or both; any of them malformed
 - **403** — not on the admin listener, or not from this host
 - **404** — user or organization not found
 
@@ -463,7 +475,8 @@ it back on (`PUT /api/admin/organizations`). Tenants manage their own organizati
 one, leave it nothing to manage with first:
 
 1. List its admins (`GET /api/admin/org-admins`) and take each away
-   (`DELETE /api/admin/org-admins`).
+   (`DELETE /api/admin/org-admins`), those with a deactivated account included: reactivated,
+   it would have its grant again.
 2. List its keys (`GET /api/admin/organization-keys`) and revoke each
    (`DELETE /api/admin/organization-keys`).
 3. Deactivate it.
