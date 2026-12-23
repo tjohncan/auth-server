@@ -754,8 +754,8 @@ static void handle_accept(EventLoop *loop, Listener *listener) {
         /* Add to connection list for timeout tracking */
         list_add_connection(loop, conn);
 
-        log_info("Accepted connection %lu from %s (fd=%d)%s", conn->connection_id, remote_ip,
-                 client_fd, listener->admin ? " on the admin listener" : "");
+        log_debug("Accepted connection %lu from %s (fd=%d)%s", conn->connection_id, remote_ip,
+                  client_fd, listener->admin ? " on the admin listener" : "");
     }  /* End of while(1) loop */
 }
 

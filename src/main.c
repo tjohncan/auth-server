@@ -539,35 +539,32 @@ static int router_request_handler(Connection *conn,
         return *out_response ? 0 : -1;
     }
 
-    log_info("[Connection %lu] %s %s", conn->connection_id, req.method_str, req.path);
+    /* At info a request has one line, once it's answered: each is a system call. This one
+       names a request whose answer never comes, one that crashes or hangs its worker. */
+    log_debug("[Connection %lu] %s %s", conn->connection_id, req.method_str, req.path);
 
     /* Dispatch to router */
     HttpResponse *resp = router_dispatch(router, &req);
+    if (resp) {
+        int status_code = resp->status_code;
+        *out_response = http_response_serialize(resp, out_len);
+        http_response_free(resp);
+        if (*out_response) {
+            log_info("[Connection %lu] %s %s: %d (%zu bytes)%s", conn->connection_id,
+                     req.method_str, req.path, status_code, *out_len,
+                     conn->admin_listener ? " on the admin listener" : "");
+        } else {
+            log_error("[Connection %lu] Failed to serialize response", conn->connection_id);
+        }
+    } else {
+        log_error("[Connection %lu] Router returned NULL", conn->connection_id);
+    }
 
     http_request_cleanup(&req);
     OPENSSL_cleanse(request_copy, request_len);
     free(request_copy);
 
-    if (!resp) {
-        log_error("[Connection %lu] Router returned NULL", conn->connection_id);
-        return -1;
-    }
-
-    int status_code = resp->status_code;
-
-    /* Serialize response */
-    *out_response = http_response_serialize(resp, out_len);
-    http_response_free(resp);
-
-    if (!*out_response) {
-        log_error("[Connection %lu] Failed to serialize response", conn->connection_id);
-        return -1;
-    }
-
-    log_info("[Connection %lu] Sending %d response (%zu bytes)",
-             conn->connection_id, status_code, *out_len);
-
-    return 0;
+    return *out_response ? 0 : -1;
 }
 
 /*
