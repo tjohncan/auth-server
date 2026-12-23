@@ -2249,12 +2249,26 @@ void log_key_usage(db_handle_t *db, key_usage_type_t type, long long key_pin,
         return;
     }
 
+    /* On PostgreSQL this row's commit doesn't wait for the disk. It's all that /introspect
+     * writes, once a call, and waiting took most of the call's time. set_config's last
+     * argument makes it this one statement's: whatever commits next on the connection
+     * waits. So never run this inside a caller's transaction, whose commit wouldn't.
+     *
+     * If the database's host crashes, the rows of the last 0.6 s can be lost (three times
+     * wal_writer_delay), except those another commit has come after, which took them to disk
+     * with it. SQLite commits everything on such terms (synchronous = NORMAL, db_connect). */
+#ifdef DB_BACKEND_POSTGRESQL
+    static const char *const no_wait = " RETURNING set_config('synchronous_commit', 'off', true)";
+#else
+    static const char *const no_wait = "";
+#endif
+
     /* Build SQL dynamically since table/column differ per type */
-    char sql[256];
+    char sql[384];
     int n = snprintf(sql, sizeof(sql),
         "INSERT INTO %s (%s, authenticated_at, source_ip, user_agent, operation) "
-        "VALUES (" P"1, " NOW ", " P"2, " P"3, " P"4)",
-        table, pin_col);
+        "VALUES (" P"1, " NOW ", " P"2, " P"3, " P"4)%s",
+        table, pin_col, no_wait);
 
     if (n < 0 || (size_t)n >= sizeof(sql)) {
         log_warn("log_key_usage: SQL buffer too small");
@@ -2281,7 +2295,8 @@ void log_key_usage(db_handle_t *db, key_usage_type_t type, long long key_pin,
 
     db_bind_text_or_null(stmt, 4, operation);
 
-    if (db_step(stmt) != DB_DONE)
+    int rc = db_step(stmt);
+    if (rc != DB_ROW && rc != DB_DONE)
         log_warn("log_key_usage: INSERT failed for %s", table);
 
     db_finalize(stmt);

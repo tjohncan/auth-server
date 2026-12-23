@@ -645,7 +645,8 @@ typedef enum {
 
 /*
  * Log a key authentication event to the appropriate usage table.
- * Fire-and-forget: logs warning on failure, never propagates errors.
+ * Fire-and-forget: logs warning on failure, never propagates errors. Not inside a
+ * transaction: on PostgreSQL its commit doesn't wait for the disk (see there).
  * User-agent is truncated to 512 chars.
  */
 void log_key_usage(db_handle_t *db, key_usage_type_t type, long long key_pin,
