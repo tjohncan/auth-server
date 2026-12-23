@@ -385,10 +385,14 @@ document.addEventListener('change', function(e) {
 
 // ===== Picker =====
 
-async function showPicker() {
-    const pickerContent = document.getElementById('pickerContent');
-    pickerContent.innerHTML = '<p>Loading...</p>';
+/* The picker's card, hidden until there's something to say: the way in for most is a
+   redirect, with nothing to choose */
+function showPickerCard(html) {
+    document.getElementById('pickerContent').innerHTML = html;
+    document.getElementById('pickerOverlay').style.display = 'block';
+}
 
+async function showPicker() {
     try {
         const response = await fetch(
             `/api/user/management-setups?callback_url=${encodeURIComponent(CALLBACK_URL)}&api_url=${encodeURIComponent(API_URL)}`,
@@ -408,16 +412,14 @@ async function showPicker() {
         }
 
         if (!response.ok) {
-            document.getElementById('pickerOverlay').style.display = 'block';
-            pickerContent.innerHTML = `<p>Error: HTTP ${response.status}</p>`;
+            showPickerCard(`<p>Error: HTTP ${response.status}</p>`);
             return;
         }
 
         const data = await response.json();
 
         if (!data.setups || data.setups.length === 0) {
-            document.getElementById('pickerOverlay').style.display = 'block';
-            pickerContent.innerHTML = '<p>No management setups found. Contact your administrator.</p>';
+            showPickerCard('<p>No management setups found. Contact your administrator.</p>');
             return;
         }
 
@@ -426,8 +428,6 @@ async function showPicker() {
             return;
         }
 
-        document.getElementById('pickerOverlay').style.display = 'block';
-        document.getElementById('dashboard').style.display = 'none';
         let html = '<h2>Select Management Client</h2>';
         html += '<p>Choose which management UI client to use for API access:</p>';
         html += '<ul class="plain-list">';
@@ -444,10 +444,11 @@ async function showPicker() {
 
         html += '</ul>';
         html += '<p class="section-heading text-center"><a href="/">← Home</a></p>';
-        pickerContent.innerHTML = html;
+        showPickerCard(html);
 
     } catch (err) {
-        pickerContent.innerHTML = '<p>Error: ' + escapeHtml(err.message) + '</p>';
+        showPickerCard('<p>Error: ' + escapeHtml(err.message) + '</p>' +
+            '<p><a href="/admin">Try again</a></p>');
     }
 }
 
