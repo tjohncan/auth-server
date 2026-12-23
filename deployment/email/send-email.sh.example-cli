@@ -1,29 +1,19 @@
 #!/bin/bash
 # Send email via AWS SES CLI.
-# Requires: aws cli configured with appropriate credentials and region.
+# Requires: jq, and the aws cli configured with appropriate credentials and region.
+#
+# The message reaches aws on standard input, not as an argument: any user on the machine
+# can read a command's arguments in ps, and this one holds a live reset or sign-in link.
+set -o pipefail
 
-read -r payload
-
-# Extract fields using jq (handles JSON escapes correctly)
-field() { echo "$payload" | jq -r ".$1 // empty"; }
-
-TO=$(field to)
-FROM=$(field from)
-FROM_NAME=$(field from_name)
-SUBJECT=$(field subject)
-BODY_HTML=$(field body_html)
-BODY_TEXT=$(field body_text)
-
-SENDER="$FROM"
-[ -n "$FROM_NAME" ] && SENDER="$FROM_NAME <$FROM>"
-
-MSG=$(jq -n \
-  --arg subj "$SUBJECT" \
-  --arg html "$BODY_HTML" \
-  --arg text "$BODY_TEXT" \
-  '{Subject:{Data:$subj,Charset:"UTF-8"},Body:{Html:{Data:$html,Charset:"UTF-8"},Text:{Data:$text,Charset:"UTF-8"}}}')
-
-aws ses send-email \
-  --from "$SENDER" \
-  --destination "ToAddresses=$TO" \
-  --message "$MSG"
+jq '{
+  Source: (if (.from_name // "") == "" then .from else "\(.from_name) <\(.from)>" end),
+  Destination: {ToAddresses: [.to]},
+  Message: {
+    Subject: {Data: .subject, Charset: "UTF-8"},
+    Body: {
+      Html: {Data: .body_html, Charset: "UTF-8"},
+      Text: {Data: .body_text, Charset: "UTF-8"}
+    }
+  }
+}' | aws ses send-email --cli-input-json file:///dev/stdin
