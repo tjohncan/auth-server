@@ -127,11 +127,24 @@ $(TARGET): $(OBJS)
 # leaves every object whose .c file was not also touched linked as-is. A changed struct
 # then has two different layouts in one binary: silent memory corruption at runtime
 # rather than a build error. Depend all project objects on all project headers instead.
-# Coarse, but no coarser than the `make clean` the docs already prescribe, and cheaper:
-# filter-out keeps the SQLite amalgamation, which includes no project header and is the
-# slow part of a full rebuild, out of it. := for the same reason as PG_INCLUDEDIR above.
+# Coarse, but cheaper than a `make clean`: filter-out keeps the SQLite amalgamation, which
+# includes no project header and is the slow part of a full rebuild, out of it. := for the
+# same reason as PG_INCLUDEDIR above.
 HEADERS := $(shell find include -name '*.h')
 $(filter-out vendor/%,$(OBJS)): $(HEADERS)
+
+# Nor does it say foo.o depends on the flags: `make EMAIL_SUPPORT=1` after a plain `make`
+# would link the objects already there into a server without email, and say it's complete.
+# Each of these files holds the flags its objects were compiled with, and is written only
+# when they differ, so an unchanged build compiles nothing. The amalgamation has its own,
+# without EMAIL_SUPPORT, which nothing in it reads.
+.build-flags: BUILD_FLAGS = $(CC) $(CFLAGS) $(SECURITY_FLAGS)
+.build-flags-vendor: BUILD_FLAGS = $(CC) $(filter-out -DEMAIL_SUPPORT,$(CFLAGS)) $(SECURITY_FLAGS)
+.build-flags .build-flags-vendor: ALWAYS
+	@echo '$(BUILD_FLAGS)' | cmp -s - $@ || echo '$(BUILD_FLAGS)' > $@
+$(filter-out vendor/%,$(OBJS)): .build-flags
+$(DB_VENDOR_OBJS): .build-flags-vendor
+.PHONY: ALWAYS
 
 # Nothing compiles the SQLite amalgamation until vendor/verify-sqlite.sh has checked
 # it against approved hashes, however it arrived. Only the object rule compiles it,
@@ -142,10 +155,9 @@ $(filter-out vendor/%,$(OBJS)): $(HEADERS)
 # compiles outside make, runs it too.
 #
 # Nothing built with sanitizer flags depends on the object. test-sanitized appends
-# them as a target-specific variable, which make passes down to prerequisites, so an
-# object built under it would carry ASan into the next plain build's link; make
-# doesn't track flags, so nothing would ever rebuild it. The suites test-sanitized
-# runs don't link SQLite.
+# them as a target-specific variable, which make passes down to prerequisites, so it
+# would be compiled again under them, and again by the next plain build. The suites
+# test-sanitized runs don't link SQLite.
 ifeq ($(DB_BACKEND),sqlite)
 .PHONY: verify-sqlite
 verify-sqlite:
@@ -157,16 +169,17 @@ endif
 # Debug build (security flags applied except _FORTIFY_SOURCE which requires -O1+)
 debug: CFLAGS += $(DEBUG_FLAGS)
 debug: SECURITY_FLAGS = -fstack-protector-strong -fPIE -Wformat -Wformat-security
-debug: clean $(TARGET)
+debug: $(TARGET)
 
 # Release build (full security hardening)
 release: CFLAGS += $(RELEASE_FLAGS)
-release: clean $(TARGET)
+release: $(TARGET)
 
 # Clean build artifacts
 clean:
 	rm -f src/*.o src/**/*.o src/**/**/*.o vendor/**/*.o $(TARGET) test-str test-http test-router test-db test-crypto test-handlers test-handlers-email test-email
 	rm -rf fuzz-replay fuzz-replay-http fuzz-replay-jwt fuzz-replay-json fuzz_http fuzz_jwt fuzz_json fuzz_http_replay auth-server-asan .fuzz-work
+	rm -f .build-flags .build-flags-vendor
 	@echo "Cleaned build artifacts (crash seeds in test/fuzz/crashes/ are kept — they are tests)"
 
 # Test programs
