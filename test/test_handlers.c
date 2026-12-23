@@ -1161,9 +1161,10 @@ static int admin_create(const char *path, const char *json, const char *key,
 }
 
 /* A table the server can't find, and its return: a failed read, where a test
-   needs one. One at a time. On one connection, SQLite fails at the query's prepare
-   and PostgreSQL at its step. legacy_alter_table: SQLite otherwise checks the rename
-   against every view and trigger, and renaming a table some of them name fails. */
+   needs one. One at a time. The query fails at its step, or on SQLite at its prepare
+   if the connection hasn't run it before. legacy_alter_table: SQLite otherwise checks
+   the rename against every view and trigger, and renaming a table some of them name
+   fails. */
 #ifdef DB_BACKEND_POSTGRESQL
 #define HIDE_TABLE(schema, table) "ALTER TABLE " schema table " RENAME TO zz_hidden"
 #define SHOW_TABLE(schema, table) "ALTER TABLE " schema "zz_hidden RENAME TO " table

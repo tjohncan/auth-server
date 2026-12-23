@@ -24,19 +24,28 @@
 /* Maximum SQL statement length after formatting */
 #define MAX_SQL_LENGTH 8192
 
-#ifdef DB_BACKEND_POSTGRESQL
-/* The most statements a PostgreSQL connection keeps prepared (pg_prepared_entry). SQL
- * built at run time, an update naming only the columns it was sent, could otherwise add
- * to them for as long as the server runs; past this, a statement is sent as text. */
-#define PG_PREPARED_MAX 512
+/*
+ * Statements a connection keeps prepared, by their text. Planning a lookup by key, which
+ * nearly every statement here is, takes longer than running it, on either database.
+ *
+ * The most one connection keeps: SQL built at run time, an update naming only the columns
+ * it was sent, could otherwise add to them for as long as the server runs. Past this, a
+ * statement is planned each time.
+ */
+#define KEPT_MAX 512
 
 typedef struct {
     char *sql;            /* NULL: a free slot */
     unsigned int hash;
+#ifdef DB_BACKEND_SQLITE
+    sqlite3_stmt *stmt;
+    int in_use;           /* between db_prepare and db_finalize */
+#endif
+#ifdef DB_BACKEND_POSTGRESQL
     unsigned int serial;  /* its name on the server: s<serial> */
     int ready;            /* 0: to be prepared again, under a name of its own */
-} pg_prepared_t;
 #endif
+} kept_stmt_t;
 
 /*
  * Database handle structure
@@ -51,8 +60,8 @@ struct db_handle_t {
     int session_ready;    /* the hook has held since the last (re)connect */
     int in_session_hook;  /* the hook's own statements run ungated */
 
+    kept_stmt_t kept[KEPT_MAX];
 #ifdef DB_BACKEND_POSTGRESQL
-    pg_prepared_t pg_prepared[PG_PREPARED_MAX];
     unsigned int pg_prepared_serial;  /* the last name given */
 #endif
 };
@@ -77,6 +86,7 @@ struct db_stmt_t {
     int param_count;  /* Total parameters in query */
     int bound_count;  /* Number of bind calls (assumes sequential, no re-binding) */
 #ifdef DB_BACKEND_SQLITE
+    kept_stmt_t *kept;  /* the slot it goes back to; NULL if it's this use's alone */
     /* A write's rows, once it has run to its end (sqlite_run_write): its columns read from
        these copies, row after row */
     int ran;
@@ -121,6 +131,24 @@ static int format_sql(char *buffer, size_t size, const char *format, va_list arg
     return 0;
 }
 
+/*
+ * The slot of a statement among those its connection keeps: the one that holds this text,
+ * or a free one for it (sql NULL), or NULL if there's neither. *hash is the text's.
+ */
+static kept_stmt_t *kept_slot(db_handle_t *db, const char *sql, unsigned int *hash) {
+    unsigned int h = 2166136261u;  /* FNV-1a */
+    for (const unsigned char *c = (const unsigned char *)sql; *c; c++) {
+        h = (h ^ *c) * 16777619u;
+    }
+    *hash = h;
+
+    for (unsigned int i = 0; i < KEPT_MAX; i++) {
+        kept_stmt_t *at = &db->kept[(h + i) % KEPT_MAX];
+        if (!at->sql || (at->hash == h && strcmp(at->sql, sql) == 0)) return at;
+    }
+    return NULL;
+}
+
 /* ============================================================================
  * SQLite Backend (conditionally compiled)
  * ============================================================================ */
@@ -147,6 +175,11 @@ static int sqlite_connect(db_handle_t *db, const char *path) {
     /* Wait up to 2.2 seconds if another thread holds the write lock */
     sqlite3_busy_timeout(conn, 2200);
 
+    /* A plan never looks at the values bound: SQLite otherwise plans a kept statement again
+       whenever those it looked at change, which with this schema's partial indexes is every
+       use of every join */
+    sqlite3_db_config(conn, SQLITE_DBCONFIG_ENABLE_QPSG, 1, NULL);
+
     db->connection = conn;
     log_info("Connected to SQLite database: %s", path);
     return 0;
@@ -159,6 +192,12 @@ static int sqlite_disconnect(db_handle_t *db) {
     if (!db->connection) {
         return 0;
     }
+
+    for (int i = 0; i < KEPT_MAX; i++) {
+        sqlite3_finalize(db->kept[i].stmt);
+        free(db->kept[i].sql);
+    }
+    memset(db->kept, 0, sizeof(db->kept));
 
     sqlite3 *conn = (sqlite3 *)db->connection;
     int rc = sqlite3_close_v2(conn);
@@ -332,32 +371,52 @@ static int sqlite_query(db_handle_t *db, db_result_t **result, const char *sql) 
 }
 
 /*
- * SQLite: Prepare statement
+ * SQLite: Prepare statement: the one kept for this text, or a new one, kept if there's
+ * room. The same text prepared again while the kept one is in use gets one of its own.
+ * Not for a PRAGMA that sets something: some act as they're prepared, and a kept one
+ * wouldn't act again (db_execute_trusted keeps nothing).
  */
 static int sqlite_prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql) {
     sqlite3 *conn = (sqlite3 *)db->connection;
-    sqlite3_stmt *sqlite_stmt = NULL;
-
-    /* Prepare statement */
-    int rc = sqlite3_prepare_v2(conn, sql, -1, &sqlite_stmt, NULL);
-    if (rc != SQLITE_OK) {
-        snprintf(db->error_msg, sizeof(db->error_msg),
-                "SQLite prepare failed: %s", sqlite3_errmsg(conn));
-        log_error("%s", db->error_msg);
-        log_debug("Failed SQL: %s", sql);
-        return -1;
-    }
 
     /* Allocate statement handle */
     db_stmt_t *s = calloc(1, sizeof(db_stmt_t));
     if (!s) {
         log_error("Failed to allocate statement handle");
-        sqlite3_finalize(sqlite_stmt);
         return -1;
     }
 
+    unsigned int hash;
+    kept_stmt_t *slot = kept_slot(db, sql, &hash);
+    sqlite3_stmt *sqlite_stmt = NULL;
+    if (slot && slot->sql && !slot->in_use) {
+        sqlite_stmt = slot->stmt;
+    } else {
+        char *copy = slot && !slot->sql ? str_dup(sql) : NULL;
+        int rc = sqlite3_prepare_v3(conn, sql, -1, copy ? SQLITE_PREPARE_PERSISTENT : 0,
+                                    &sqlite_stmt, NULL);
+        if (rc != SQLITE_OK) {
+            snprintf(db->error_msg, sizeof(db->error_msg),
+                    "SQLite prepare failed: %s", sqlite3_errmsg(conn));
+            log_error("%s", db->error_msg);
+            log_debug("Failed SQL: %s", sql);
+            free(copy);
+            free(s);
+            return -1;
+        }
+        if (copy) {
+            slot->sql = copy;
+            slot->hash = hash;
+            slot->stmt = sqlite_stmt;
+        } else {
+            slot = NULL;
+        }
+    }
+    if (slot) slot->in_use = 1;
+
     s->type = db->type;
     s->stmt = sqlite_stmt;
+    s->kept = slot;
     s->db = db;
     s->error_msg[0] = '\0';
     s->param_count = sqlite3_bind_parameter_count(sqlite_stmt);
@@ -663,7 +722,8 @@ static int sqlite_column_type(db_stmt_t *stmt, int col) {
 }
 
 /*
- * SQLite: Finalize statement
+ * SQLite: Finalize statement: a kept one goes back to its slot, run and unbound, since
+ * token hashes and sealed values are among what's bound
  */
 static int sqlite_finalize(db_stmt_t *stmt) {
     if (!stmt || !stmt->stmt) {
@@ -672,7 +732,14 @@ static int sqlite_finalize(db_stmt_t *stmt) {
 
     sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
     sqlite_free_rows(stmt);
-    int rc = sqlite3_finalize(sqlite_stmt);
+    int rc;
+    if (stmt->kept) {
+        rc = sqlite3_reset(sqlite_stmt);
+        sqlite3_clear_bindings(sqlite_stmt);
+        stmt->kept->in_use = 0;
+    } else {
+        rc = sqlite3_finalize(sqlite_stmt);
+    }
 
     if (rc != SQLITE_OK) {
         sqlite3 *conn = (sqlite3 *)stmt->db->connection;
@@ -768,8 +835,8 @@ static int pg_connect(db_handle_t *db, const char *connection_string) {
 
 /* A new session has none of the statements this one prepared */
 static void pg_prepared_clear(db_handle_t *db) {
-    for (int i = 0; i < PG_PREPARED_MAX; i++) free(db->pg_prepared[i].sql);
-    memset(db->pg_prepared, 0, sizeof(db->pg_prepared));
+    for (int i = 0; i < KEPT_MAX; i++) free(db->kept[i].sql);
+    memset(db->kept, 0, sizeof(db->kept));
 }
 
 /*
@@ -1232,28 +1299,18 @@ static int pg_bind_null(db_stmt_t *stmt, int index) {
 }
 
 /*
- * PostgreSQL plans a statement each time its text is sent, and for the lookups by key
- * the server makes, planning takes longer than running. So each connection prepares a
- * statement on the server the first time it runs, and sends its parameters alone from
- * then on. Its name is a serial, never reused, so a statement forgotten (pg_step) can't
- * meet its old one again.
+ * A connection prepares a statement on the server the first time it runs, and sends its
+ * parameters alone from then on. Its name is a serial, never reused, so a statement
+ * forgotten (pg_step) can't meet its old one again.
  *
- * Returns the statement's entry, prepared; or NULL, with *failure the result saying why
- * it couldn't be prepared, or NULL when the table has no room for it (sent as text).
+ * Returns the statement's slot, prepared; or NULL, with *failure the result saying why
+ * it couldn't be prepared, or NULL when there's no room for it (sent as text).
  */
-static pg_prepared_t *pg_prepared_entry(db_handle_t *db, const char *sql, PGresult **failure) {
+static kept_stmt_t *pg_prepared_entry(db_handle_t *db, const char *sql, PGresult **failure) {
     *failure = NULL;
 
-    unsigned int hash = 2166136261u;  /* FNV-1a */
-    for (const unsigned char *c = (const unsigned char *)sql; *c; c++) {
-        hash = (hash ^ *c) * 16777619u;
-    }
-
-    pg_prepared_t *entry = NULL;
-    for (unsigned int i = 0; i < PG_PREPARED_MAX && !entry; i++) {
-        pg_prepared_t *at = &db->pg_prepared[(hash + i) % PG_PREPARED_MAX];
-        if (!at->sql || (at->hash == hash && strcmp(at->sql, sql) == 0)) entry = at;
-    }
+    unsigned int hash;
+    kept_stmt_t *entry = kept_slot(db, sql, &hash);
     if (!entry) return NULL;
     if (entry->ready) return entry;
 
@@ -1295,7 +1352,7 @@ static int pg_step(db_stmt_t *stmt) {
         PGconn *conn = (PGconn *)stmt->db->connection;
 
         PGresult *failure;
-        pg_prepared_t *prepared = pg_prepared_entry(stmt->db, stmt->pg_query, &failure);
+        kept_stmt_t *prepared = pg_prepared_entry(stmt->db, stmt->pg_query, &failure);
         if (prepared) {
             char name[16];
             snprintf(name, sizeof(name), "s%u", prepared->serial);
