@@ -39,7 +39,8 @@ client by its /64:
 - a strict one, 10 a minute in all, on `POST` to whatever checks a password or recovery code
   (`/login`, `/api/user/mfa/recover`, `/api/user/password`), or mails a link
   (`/request-password-reset`, `/request-passwordless-login`), and another on `/revoke`;
-- a wider one for the pages' own files.
+- wider ones for the pages' own files, and for `/introspect`, which a resource server calls for
+  all its users from one address.
 
 A WAF in nginx's place needs the same. A backend that calls `/token` or the provisioning API for
 all its users, more than 10 times a second from one address, needs a wider limit there too.

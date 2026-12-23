@@ -141,6 +141,13 @@ server {
         proxy_pass http://auth_backend;
     }
 
+    # Token checks by resource servers, each one address asking for all its users: a wide
+    # limit of its own in place of the general one (see nginx.conf).
+    location = /introspect {
+        limit_req zone=introspect_limit burst=400 nodelay;
+        proxy_pass http://auth_backend;
+    }
+
     # Token revocation — public clients may revoke with client_id alone, so this is an
     # unauthenticated write path. Harmless (you need the token itself to revoke it), but
     # rate-limited so it cannot be hammered. See nginx.conf.
