@@ -38,6 +38,9 @@ pattern was set or changed still signs in, is still found by provisioning, and s
 and passwordless links. Every value is also checked for length, control characters and
 well-formed UTF-8.
 
+A paged list's `total` counts all its rows, whatever the page. The count comes with the rows, so
+a page past the last one says 0.
+
 A timestamp in a response (`added_at`, `verified_at`, `confirmed_at`, `generated_at`) is UTC,
 written `YYYY-MM-DD HH:MM:SS`, to the second, on SQLite and PostgreSQL alike; one that hasn't
 happened is `null`. `connected_at`, and the `exp` and `iat` of tokens, are Unix seconds.
@@ -1567,7 +1570,9 @@ the caller chose has no such prefix, and needs `client_key_id`. Basic credential
 `invalid_client` (401). Here and at `/revoke`, a `401` for Basic credentials carries
 `WWW-Authenticate: Basic realm="auth"`. One for a secret in the form doesn't: on a page of this
 server's own origin, a browser would ask its user to sign in. A client the server doesn't know is
-`invalid_client` too: `401` when it's named by Basic credentials, `400` when by the form.
+`invalid_client` too: `401` when it's named by Basic credentials, `400` when by the form, except
+with `client_credentials`, which checks the client and its secret together and answers `401`
+either way.
 
 **Token Format**:
 - **Access tokens**: ES256-signed JWTs (JSON Web Tokens) with cryptographic signatures
@@ -2184,7 +2189,7 @@ account holder typed, someone else's address included, so an app can take `email
 user's own. A build without email support sends neither field.
 
 **Error Responses**:
-- `401 Unauthorized` — Missing, invalid, expired, or **revoked** Bearer token; or user not found
+- `401 Unauthorized` — Missing, invalid, expired, or **revoked** Bearer token, or one with no user (a `client_credentials` token)
 
 **Example**:
 ```bash
@@ -2249,6 +2254,8 @@ User profile and settings endpoints. Require valid browser session cookie from P
 - **Transport**: HTTPS required in production
 - **Audience**: End users via browser
 - **Privacy**: Never exposes internal database PINs (user_account_pin, etc.) - only UUIDs
+- **MFA**: A session that still owes it, for a user who requires it, gets
+  `403 {"error": "MFA verification required"}` here
 
 ---
 
@@ -2256,7 +2263,7 @@ User profile and settings endpoints. Require valid browser session cookie from P
 
 Get current user's profile information.
 
-**Authentication**: Session cookie required
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
 **Success Response** (200 OK):
 ```json
@@ -2303,7 +2310,7 @@ curl http://localhost:8080/api/user/profile \
 
 Get current user's email addresses with pagination support.
 
-**Authentication**: Session cookie required
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
 **Query Parameters**:
 
@@ -2340,7 +2347,7 @@ Get current user's email addresses with pagination support.
 - `limit`: The page size used, after clamping (a value that isn't a number takes the default)
 - `offset`: The starting position used, after clamping
 - `count`: Number of emails in this response
-- `total`: Total emails across all pages
+- `total`: Total emails across all pages (0 when `offset` is past the last)
 
 **Notes**:
 - Returns empty array for username-only accounts (users who signed up without email)
@@ -2426,10 +2433,15 @@ Add an email address to the current user's account.
 }
 ```
 
-- **409 Conflict** (email already taken):
+- **409 Conflict** (email already taken, or the account holds 20 addresses):
 ```json
 {
   "error": "Email already taken"
+}
+```
+```json
+{
+  "error": "An account has 20 addresses at most: delete one first"
 }
 ```
 
@@ -2638,7 +2650,7 @@ Tradeoffs), except, for a user who requires MFA, sessions that never completed i
 old password, they could only submit codes, and they close. Any password-reset link or invitation
 still outstanding is voided, since either could set another password over this one.
 
-**Authentication**: Session cookie required
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
 **Request Body**:
 ```json
@@ -2700,7 +2712,7 @@ curl -X POST http://localhost:8080/api/user/password \
 
 Change current user's username.
 
-**Authentication**: Session cookie required
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
 **Request Body**:
 ```json
@@ -2760,7 +2772,7 @@ curl -X POST http://localhost:8080/api/user/username \
 
 Toggle passwordless login (login via emailed link) for current user. Requires `EMAIL_SUPPORT`.
 
-**Authentication**: Session cookie required
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
 **Request Body**:
 ```json
@@ -2876,7 +2888,7 @@ curl -X POST http://localhost:8080/logout \
 
 Get management UI client setups available to current user.
 
-**Authentication**: Session cookie required
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
 **Query Parameters**:
 
@@ -2983,6 +2995,16 @@ Request a verification email for one of the current user's email addresses.
 ```json
 {
   "error": "Authentication required"
+}
+```
+
+- **500 Internal Server Error** (the email couldn't be handed to `email_command`, among other
+  faults; the link made for it counts against the limits above)
+
+- **503 Service Unavailable** (no `email_command` is set, so the server sends no email):
+```json
+{
+  "error": "This server isn't set up to send email"
 }
 ```
 
@@ -3119,6 +3141,7 @@ Request a password reset email.
 **Notes**:
 - Returns 200 regardless of whether the email exists
 - **500** when the server's own query fails, which says nothing about the address
+- **503** when no `email_command` is set, so the server sends no email, whatever the address
 - Only verified email addresses can trigger a reset
 - Rate limited: maximum 5 reset tokens per user per hour
 - Token TTL is configured via `password_reset_token_ttl_seconds`
@@ -3276,6 +3299,7 @@ Request a passwordless login email.
 **Notes**:
 - Returns 200 regardless of whether the email exists or passwordless is enabled
 - **500** when the server's own query fails, which says nothing about the address
+- **503** when no `email_command` is set, so the server sends no email, whatever the address
 - Only verified email addresses on accounts with `allow_passwordless_login` can trigger a token
 - Rate limited: maximum 5 tokens per user per hour
 - Token TTL is configured via `passwordless_login_token_ttl_seconds` (default 600s / 10 min)
@@ -3348,7 +3372,8 @@ Consume a passwordless login token and create a session.
 - Validates the token (must be valid, unexpired, unused, user active, passwordless still allowed)
 - Marks the token as used (single transaction)
 - Creates a browser session with `authentication_method = "passwordless"`
-- MFA is still enforced after login if the user has MFA configured
+- MFA is asked for next where it would be after a password: if the user requires it, or the client
+  they're signing in to does. Having a factor doesn't by itself
 
 **Error Response** (400 Bad Request):
 
@@ -3381,9 +3406,11 @@ A drop-in OAuth2 client library is available at `/library/oauth-client.js` for e
 
 ### Quick Start
 
+A page of your app:
+
 ```html
 <script src="https://auth.example.com/library/oauth-client.js"></script>
-<script>
+<script type="module">
   const client = new OAuthClient({
     authUrl: 'https://auth.example.com',
     clientId: 'your-client-id',
@@ -3391,16 +3418,23 @@ A drop-in OAuth2 client library is available at `/library/oauth-client.js` for e
     scope: 'openid'
   });
 
-  // Check authentication
   if (client.tokensExpired()) {
-    await client.authorize();  // Redirect to auth server
+    await client.authorize();  // Leave for the auth server, which sends the user to /callback
+  } else {
+    // A request to your own API, with the access token
+    const response = await client.fetchWithToken('https://api.example.com/orders');
   }
+</script>
+```
 
-  // In callback page
-  await client.handleCallback();  // Exchange code for tokens
+And the page at `/callback`:
 
-  // Make authenticated requests
-  const response = await client.fetchWithToken('/api/user/profile');
+```html
+<script src="https://auth.example.com/library/oauth-client.js"></script>
+<script type="module">
+  const client = new OAuthClient({ /* as above */ });
+  await client.handleCallback();  // Exchange the code for tokens
+  location.replace('/');
 </script>
 ```
 

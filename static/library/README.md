@@ -74,8 +74,8 @@ try {
 
 ```javascript
 // fetchWithToken auto-refreshes expired tokens and retries on 401
-const response = await client.fetchWithToken('/api/user/profile');
-const profile = await response.json();
+const response = await client.fetchWithToken('https://api.example.com/orders');
+const orders = await response.json();
 
 // Manual token usage (no auto-refresh)
 const tokens = client.getTokens();

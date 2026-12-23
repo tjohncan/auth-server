@@ -119,10 +119,12 @@ Cryptographic signing keys for JWTs with automatic rotation.
 Append-only security event tracking.
 
 **Tables:**
-- `client_key_usage` - Confidential client authentication attempts
-- `resource_server_key_usage` - Resource server authentication attempts
-- `organization_key_usage` - Admin operations tracking
+- `client_key_usage` - Each use of a confidential client's key
+- `resource_server_key_usage` - Each use of a resource server's key
+- `organization_key_usage` - Each use of an organization's key
 - `user_mfa_usage` - MFA submission attempts (success/failure)
+
+A key's use is recorded once it's accepted. One that was refused is only in the server's log.
 
 ## Entity Relationships
 
@@ -643,11 +645,11 @@ turns it on for an existing database. Enables gradual space reclamation:
 PRAGMA incremental_vacuum(100);  -- Frees 100 pages
 ```
 
-The cleaner runs incremental vacuum after each batch delete, gradually shrinking the database file without blocking operations.
+The cleaner runs incremental vacuum once after each visit to a table it deleted from, gradually shrinking the database file without blocking operations.
 
 ### PostgreSQL-Specific: Manual VACUUM
 
-After each batch delete, the cleaner optionally runs:
+Once after each visit to a table it deleted from, the cleaner optionally runs:
 ```sql
 VACUUM table_name;
 ```

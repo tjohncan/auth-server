@@ -170,10 +170,8 @@ typedef struct {
 /*
  * Load configuration from file and environment variables
  *
- * Load order: config file → environment variables
- * Environment variables that override config:
- *   - AUTH_DB_TYPE: Database type ("sqlite" or "postgresql")
- *   - AUTH_DB_PASSWORD: PostgreSQL password
+ * Load order: config file → environment variables, which win (deployment/README.md lists
+ * them under "Configuration")
  *
  * Returns: Allocated config_t on success, NULL on failure
  */
