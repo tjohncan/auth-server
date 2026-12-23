@@ -604,6 +604,20 @@ static void pg_reason(const PGresult *result, const PGconn *conn, char *out, siz
 }
 
 /*
+ * What every session is set to, at connect and after a reconnect.
+ *
+ * timezone: the schema's timestamps have no time zone, and C's time(NULL) is UTC epoch,
+ * so PostgreSQL must read naive timestamps as UTC for EXTRACT(EPOCH FROM ...) to agree.
+ *
+ * enable_mergejoin: every statement here looks rows up by key, which a merge join never
+ * suits. With statistics taken while only the earliest accounts had signed in, the
+ * planner takes one to join a later account's session or token to its account, expecting
+ * to stop at the first pins it knows, and walks the account index from its start to that
+ * account.
+ */
+#define PG_SESSION_SETTINGS "SET timezone = 'UTC'; SET enable_mergejoin = off"
+
+/*
  * Connect to PostgreSQL database
  */
 static int pg_connect(db_handle_t *db, const char *connection_string) {
@@ -620,21 +634,17 @@ static int pg_connect(db_handle_t *db, const char *connection_string) {
 
     db->connection = conn;
 
-    /* Force UTC for all timestamp operations on this connection.
-     * The schema uses 'timestamp' (without time zone) columns, and C's
-     * time(NULL) returns UTC epoch — so PG must interpret naive timestamps
-     * as UTC to keep EXTRACT(EPOCH FROM ...) consistent. */
-    PGresult *tz_result = PQexec(conn, "SET timezone = 'UTC'");
-    if (PQresultStatus(tz_result) != PGRES_COMMAND_OK) {
+    PGresult *settings = PQexec(conn, PG_SESSION_SETTINGS);
+    if (PQresultStatus(settings) != PGRES_COMMAND_OK) {
         str_copy(db->error_msg, sizeof(db->error_msg),
-                 "Failed to set timezone on new connection");
+                 "Failed to set the session's settings on a new connection");
         log_error("%s", db->error_msg);
-        PQclear(tz_result);
+        PQclear(settings);
         PQfinish(conn);
         db->connection = NULL;
         return -1;
     }
-    PQclear(tz_result);
+    PQclear(settings);
 
     log_debug("PostgreSQL connected successfully");
     return 0;
@@ -707,13 +717,13 @@ static int pg_reconnect(db_handle_t *db) {
         return -1;
     }
 
-    PGresult *tz_result = PQexec(conn, "SET timezone = 'UTC'");
-    if (PQresultStatus(tz_result) != PGRES_COMMAND_OK) {
-        log_error("Failed to set timezone after reconnect");
-        PQclear(tz_result);
+    PGresult *settings = PQexec(conn, PG_SESSION_SETTINGS);
+    if (PQresultStatus(settings) != PGRES_COMMAND_OK) {
+        log_error("Failed to set the session's settings after a reconnect");
+        PQclear(settings);
         return -1;
     }
-    PQclear(tz_result);
+    PQclear(settings);
 
     log_info("PostgreSQL reconnected successfully");
     return 0;
