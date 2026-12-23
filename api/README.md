@@ -1759,8 +1759,8 @@ OAuth2 authorization endpoint (RFC 6749 Section 3.1). Initiates authorization co
 | response_type         | string        | Yes         | Must be "code"                                               |
 | client_id             | string (UUID) | Yes         | Client identifier                                            |
 | redirect_uri          | string        | Yes         | Registered callback URL                                      |
-| scope                 | string        | No          | Space-separated scope list; any scope is accepted (see the README's Deliberate Tradeoffs) |
-| state                 | string        | No          | CSRF protection token                                        |
+| scope                 | string        | No          | Space-separated scope list, at most 250 characters; any scope is accepted (see the README's Deliberate Tradeoffs) |
+| state                 | string        | No          | CSRF protection token, given back as it came: at most 1023 bytes, before URL-encoding |
 | code_challenge        | string        | Yes         | PKCE challenge (required for all authorization_code clients) |
 | code_challenge_method | string        | Yes         | Must be "S256"                                               |
 
@@ -1799,9 +1799,9 @@ Location: /login?mfa_step=1&return=%2Fauthorize%3Fresponse_type%3Dcode%26client_
 Location: https://app.example.com/callback?error=access_denied&error_description=MFA%20required%20but%20no%20methods%20enrolled&iss=https%3A%2F%2Fauth.example.com
 ```
 
-- **400 Bad Request** (missing response_type, client_id or redirect_uri — pre-trust, no redirect):
+- **400 Bad Request** (missing client_id or redirect_uri — pre-trust, no redirect):
 ```json
-{"error": "response_type, client_id, and redirect_uri required"}
+{"error": "client_id and redirect_uri required"}
 ```
 
 - **400 Bad Request** (invalid client_id, or a redirect_uri the client hasn't registered — pre-trust, no redirect):
@@ -1809,9 +1809,11 @@ Location: https://app.example.com/callback?error=access_denied&error_description
 {"error": "Invalid client_id or redirect_uri"}
 ```
 
-- **302 Found** (post-trust validation error — redirects with OAuth2 error):
+- **302 Found** (post-trust validation error — redirects with OAuth2 error, once the user has
+  signed in): `unsupported_response_type`, `invalid_scope`, or `invalid_request` for anything
+  else, a missing PKCE challenge included. A state over its limit is refused, and left out.
 ```http
-Location: https://app.example.com/callback?error=invalid_request&error_description=Invalid%20authorization%20request&state=abc123&iss=https%3A%2F%2Fauth.example.com
+Location: https://app.example.com/callback?error=invalid_scope&error_description=Scope%20cannot%20exceed%20250%20characters&state=abc123&iss=https%3A%2F%2Fauth.example.com
 ```
 
 - **302 Found** (the server failed, after the redirect_uri was trusted — redirects with OAuth2 error, and a retry may work):

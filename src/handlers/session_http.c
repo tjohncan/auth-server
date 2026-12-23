@@ -329,7 +329,7 @@ HttpResponse *management_setups_handler(const HttpRequest *req) {
         str_url_decode(api_url, sizeof(api_url), api_url_encoded) < 0) {
         free(callback_url_encoded);
         free(api_url_encoded);
-        return response_json_error(400, "Invalid URL encoding in parameters");
+        return response_json_error(400, "callback_url or api_url is too long");
     }
 
     free(callback_url_encoded);

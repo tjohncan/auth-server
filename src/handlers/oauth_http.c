@@ -913,6 +913,16 @@ static const char *issuer_param(void) {
  * Authorization Endpoint
  * ========================================================================== */
 
+/* A state comes back whole up to 1023 bytes. RFC 6749 sets no limit, and web frameworks seal
+ * data of their own into it, the address to return to included. Percent-encoding takes at
+ * most three bytes for one. */
+#define STATE_SIZE 1024
+#define ENCODED_STATE_SIZE (3 * (STATE_SIZE - 1) + 1)
+
+/* The longest redirect: redirect_uri (511 bytes), a code (JWT_MAX_TOKEN_LENGTH), the state
+ * and the issuer, encoded. nginx's proxy_buffer_size must hold it with the other headers. */
+#define REDIRECT_SIZE 6144
+
 /*
  * Build OAuth2 error redirect URI (RFC 6749 Section 4.1.2.1)
  *
@@ -940,16 +950,14 @@ static int build_error_redirect(const char *redirect_uri,
 
     /* URL-encode all query parameters per RFC 3986.
      *
-     * encoded_state is sized so the ENCODING can never silently truncate: percent-
-     * encoding expands up to 3x, and state reaches us from a 512-byte decode buffer
-     * (see the /authorize handler), so 3 * 512 + 1 is the smallest size that always
-     * holds it. Any less, and a long state of mostly-reserved characters loses its tail
-     * here, and the client reports a CSRF state mismatch for what is really a length
-     * problem. Whether the ASSEMBLED location fits is a separate question, and one
-     * str_appendf answers explicitly below rather than by truncating. */
+     * encoded_state always holds the encoding of a state the handler took. Any less, and
+     * a long state of mostly-reserved characters loses its tail here, and the client
+     * reports a CSRF state mismatch for what is really a length problem. Whether the
+     * ASSEMBLED location fits is a separate question, and one str_appendf answers
+     * explicitly below rather than by truncating. */
     char encoded_error[128];
     char encoded_desc[768];
-    char encoded_state[1537];
+    char encoded_state[ENCODED_STATE_SIZE];
 
     if (str_url_encode(encoded_error, sizeof(encoded_error), error) < 0) {
         return -1;
@@ -1004,8 +1012,7 @@ static int build_error_redirect(const char *redirect_uri,
 /* An error redirect to a redirect_uri already trusted (RFC 6749 Section 4.1.2.1) */
 static HttpResponse *authorize_error_redirect(const char *redirect_uri, const char *error,
                                               const char *description, const char *state) {
-    char location[4096];  /* matches the success path in authorize_handler; a maximal state
-                           * encodes to 1533 bytes and would not fit 2048 */
+    char location[REDIRECT_SIZE];
     if (build_error_redirect(redirect_uri, error, description, state,
                              location, sizeof(location)) != 0) {
         return response_json_error(500, "Internal server error");
@@ -1329,6 +1336,21 @@ done:
  * ========================================================================== */
 
 /*
+ * A query parameter, decoded into out. Returns 1, or 0 if it isn't there, or -1 if it's
+ * longer than out holds: the only way a decode fails here, since the router refuses a
+ * query that doesn't decode to text. out is "" unless it returns 1.
+ */
+static int query_param(const char *query, const char *name, char *out, size_t size) {
+    char *encoded = http_query_get_param(query, name);
+    out[0] = '\0';
+    if (!encoded) return 0;
+    int fits = str_url_decode(out, size, encoded) >= 0;
+    free(encoded);
+    if (!fits) out[0] = '\0';
+    return fits ? 1 : -1;
+}
+
+/*
  * GET /authorize
  *
  * OAuth2 authorization endpoint (RFC 6749 Section 3.1)
@@ -1346,7 +1368,7 @@ done:
  *   302 Found
  *   Location: /login?return=<current_url>
  *
- * Response (error, once redirect_uri is trusted):
+ * Response (error, once redirect_uri is trusted and the user signed in):
  *   302 Found
  *   Location: <redirect_uri>?error=<code>&error_description=<text>&state=<state>&iss=<issuer>
  *
@@ -1367,59 +1389,55 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
         return response_json_error(400, "Query parameters required");
     }
 
-    /* Parse required parameters (encoded) */
-    char *response_type_enc = http_query_get_param(query_string, "response_type");
-    char *client_id_enc = http_query_get_param(query_string, "client_id");
-    char *redirect_uri_enc = http_query_get_param(query_string, "redirect_uri");
-    char *state_enc = http_query_get_param(query_string, "state");
-
-    /* Per RFC 6749: If redirect_uri is missing or invalid, return error directly (don't redirect) */
-    if (!response_type_enc || !client_id_enc || !redirect_uri_enc) {
-        free(response_type_enc);
-        free(client_id_enc);
-        free(redirect_uri_enc);
-        free(state_enc);
-        return response_json_error(400, "response_type, client_id, and redirect_uri required");
-    }
-
-    /* URL decode required parameters. client_id is hex, or an https URL of at most 255
-       bytes (CIMD), which the decode refuses past its buffer rather than cutting */
-    char response_type[64];
+    /* client_id is hex, or an https URL of at most 255 bytes (CIMD). Without it and a
+       redirect_uri registered for it there's nowhere to send the user back to, so what's
+       wrong with either is answered here, never by a redirect (RFC 6749 Section 4.1.2.1) */
     char client_id_str[256];
     char redirect_uri[512];
-    char state[512];
-
-    if (str_url_decode(response_type, sizeof(response_type), response_type_enc) < 0 ||
-        str_url_decode(client_id_str, sizeof(client_id_str), client_id_enc) < 0 ||
-        str_url_decode(redirect_uri, sizeof(redirect_uri), redirect_uri_enc) < 0) {
-        free(response_type_enc);
-        free(client_id_enc);
-        free(redirect_uri_enc);
-        free(state_enc);
-        return response_json_error(400, "Invalid URL encoding in parameters");
+    int client_given = query_param(query_string, "client_id", client_id_str, sizeof(client_id_str));
+    int uri_given = query_param(query_string, "redirect_uri", redirect_uri, sizeof(redirect_uri));
+    if (client_given == 0 || uri_given == 0) {
+        return response_json_error(400, "client_id and redirect_uri required");
+    }
+    if (client_given < 0 || uri_given < 0) {
+        return response_json_error(400, "Invalid client_id or redirect_uri");
     }
 
-    if (state_enc) {
-        if (str_url_decode(state, sizeof(state), state_enc) < 0) {
-            free(response_type_enc);
-            free(client_id_enc);
-            free(redirect_uri_enc);
-            free(state_enc);
-            return response_json_error(400, "Invalid URL encoding in state parameter");
-        }
-    } else {
-        state[0] = '\0';
-    }
+    /* What's wrong with the rest is the app's to hear, which may be a program waiting on a
+       port, so it's kept until oauth_authorize says the user may be sent there. A
+       code_challenge or method too long is left out: neither is S256's, whose refusal is
+       oauth_authorize's own. */
+    const char *error = NULL, *wrong = NULL;
+    char response_type[64];
+    char state[STATE_SIZE];
+    char scope[256];
+    char scope_err[256];
+    char code_challenge[128];
+    char code_challenge_method[16];
 
-    free(response_type_enc);
-    free(client_id_enc);
-    free(redirect_uri_enc);
-    free(state_enc);
-
-    /* Validate response_type early (before we trust redirect_uri) */
-    if (strcmp(response_type, "code") != 0) {
-        return response_json_error(400, "Only response_type=code is supported");
+    int scope_given = query_param(query_string, "scope", scope, sizeof(scope));
+    if (scope_given < 0) {
+        error = "invalid_scope";
+        wrong = "Scope cannot exceed 250 characters";
+    } else if (scope_given && validate_scope(scope, scope_err, sizeof(scope_err)) != 0) {
+        error = "invalid_scope";
+        wrong = scope_err;
     }
+    if (query_param(query_string, "state", state, sizeof(state)) < 0) {
+        error = "invalid_request";
+        wrong = "state cannot exceed 1023 bytes";
+    }
+    int type_given = query_param(query_string, "response_type", response_type, sizeof(response_type));
+    if (type_given == 0) {
+        error = "invalid_request";
+        wrong = "response_type is required";
+    } else if (strcmp(response_type, "code") != 0) {
+        error = "unsupported_response_type";
+        wrong = "Only response_type=code is supported";
+    }
+    query_param(query_string, "code_challenge", code_challenge, sizeof(code_challenge));
+    query_param(query_string, "code_challenge_method", code_challenge_method,
+                sizeof(code_challenge_method));
 
     /* Parse client_id (before we trust redirect_uri): a UUID, or, with client_id_documents
        on, the URL of an MCP agent's document, which names a client the operator registered
@@ -1452,56 +1470,6 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
         document_pin = signin.document_pin;
     } else if (hex_to_bytes(client_id_str, client_id, 16) != 0) {
         return response_json_error(400, "Invalid client_id format");
-    }
-
-    /* Parse optional parameters (encoded) */
-    char *scope_enc = http_query_get_param(query_string, "scope");
-    char *code_challenge_enc = http_query_get_param(query_string, "code_challenge");
-    char *code_challenge_method_enc = http_query_get_param(query_string, "code_challenge_method");
-
-    /* URL decode optional parameters */
-    char scope[256];
-    char code_challenge[128];
-    char code_challenge_method[16];
-
-    if (scope_enc) {
-        if (str_url_decode(scope, sizeof(scope), scope_enc) < 0) {
-            free(scope_enc);
-            free(code_challenge_enc);
-            free(code_challenge_method_enc);
-            return response_json_error(400, "Invalid URL encoding in scope parameter");
-        }
-        free(scope_enc);
-
-        char scope_err[256];
-        if (validate_scope(scope, scope_err, sizeof(scope_err)) != 0) {
-            free(code_challenge_enc);
-            free(code_challenge_method_enc);
-            return response_json_error(400, scope_err);
-        }
-    } else {
-        scope[0] = '\0';
-    }
-
-    if (code_challenge_enc) {
-        if (str_url_decode(code_challenge, sizeof(code_challenge), code_challenge_enc) < 0) {
-            free(code_challenge_enc);
-            free(code_challenge_method_enc);
-            return response_json_error(400, "Invalid URL encoding in code_challenge parameter");
-        }
-        free(code_challenge_enc);
-    } else {
-        code_challenge[0] = '\0';
-    }
-
-    if (code_challenge_method_enc) {
-        if (str_url_decode(code_challenge_method, sizeof(code_challenge_method), code_challenge_method_enc) < 0) {
-            free(code_challenge_method_enc);
-            return response_json_error(400, "Invalid URL encoding in code_challenge_method parameter");
-        }
-        free(code_challenge_method_enc);
-    } else {
-        code_challenge_method[0] = '\0';
     }
 
     /* Parse session cookie */
@@ -1555,6 +1523,7 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
                              code_challenge[0] ? code_challenge : NULL,
                              code_challenge_method[0] ? code_challenge_method : NULL,
                              state[0] ? state : NULL,
+                             wrong,
                              session_token,
                              document_pin, consent, auth_key,
                              &auth_response);
@@ -1590,8 +1559,9 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
                          (int)query_len, query_string);
         if (n < 0 || (size_t)n >= sizeof(current_url) ||
             str_url_encode(encoded_url, sizeof(encoded_url), current_url) < 0) {
-            return authorize_error_redirect(redirect_uri, "invalid_request",
-                                            "The request is too long to sign in with",
+            return authorize_error_redirect(redirect_uri, error ? error : "invalid_request",
+                                            wrong ? wrong
+                                                  : "The request is too long to sign in with",
                                             state[0] ? state : NULL);
         }
     }
@@ -1676,9 +1646,9 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
     }
 
     if (rc != 0) {
-        /* Validation error - redirect with invalid_request */
-        return authorize_error_redirect(redirect_uri, "invalid_request",
-                                        "Invalid authorization request",
+        /* The request's fault: what was found here, or its PKCE parameters */
+        return authorize_error_redirect(redirect_uri, error ? error : "invalid_request",
+                                        wrong ? wrong : "Invalid authorization request",
                                         state[0] ? state : NULL);
     }
 
@@ -1688,7 +1658,7 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
      * return does not read garbage — it hands the client a *truncated* authorization
      * code, which /token can never redeem. Fail loudly here instead. */
     char encoded_code[2048];
-    char encoded_state[1537];  /* 3 * the 512-byte state buffer; see build_error_redirect */
+    char encoded_state[ENCODED_STATE_SIZE];
     encoded_state[0] = '\0';
 
     if (str_url_encode(encoded_code, sizeof(encoded_code), auth_response.code) < 0 ||
@@ -1703,7 +1673,7 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
     /* Appends are ORed and checked once rather than after each call: str_appendf
      * leaves offset untouched on failure, so a later append cannot compound an
      * earlier one, and the buffer holds only whole fragments either way. */
-    char location[4096];
+    char location[REDIRECT_SIZE];
     location[0] = '\0';
     size_t offset = 0;
     int build_rc = 0;

@@ -604,6 +604,49 @@ static int test_authorization_code_flow(void) {
     }
     printf("✓ a request too long to sign in with, as it is or encoded, is refused at its redirect URI\n");
 
+    /* Anything else wrong with a request is the app's to hear, at its redirect URI, once the
+       user has signed in: before that, a request broken on purpose would send anyone from
+       this server's address to any client's (RFC 9700 Section 4.11.2). A state comes back
+       whole up to 1023 bytes, whatever is in it, and one it can't return is left out. */
+    char state[1025], state_enc[3 * sizeof(state)], target[8192];
+    memset(state, '=', sizeof(state));
+    static const struct {
+        const char *type, *scope;
+        int state_len;
+        const char *cookie, *redirect;  /* NULL: the admin's, and the client's own */
+        int status;
+        const char *says;
+    } asks[] = {
+        { "code", "openid", 1023, NULL, NULL, 302, "code=" },
+        { "code", "openid", 1024, NULL, NULL, 302, "error=invalid_request&error_description=state%20cannot" },
+        { "code", "a%5Cb", 1023, NULL, NULL, 302, "error=invalid_scope" },
+        { "token", "openid", 1023, NULL, NULL, 302, "error=unsupported_response_type" },
+        { "token", "openid", 9, "", NULL, 302, "/login?return=" },
+        { "token", "openid", 9, NULL, "https%3A%2F%2Fphish.example%2F", 400, NULL },
+    };
+    for (size_t i = 0; i < sizeof(asks) / sizeof(asks[0]); i++) {
+        state[asks[i].state_len] = '\0';
+        str_url_encode(state_enc, sizeof(state_enc), state);
+        state[asks[i].state_len] = '=';
+        snprintf(target, sizeof(target), "/authorize?response_type=%s&client_id=%s&redirect_uri=%s"
+                 "&scope=%s&code_challenge=" PKCE_CHALLENGE "&code_challenge_method=S256&state=%s",
+                 asks[i].type, g_ui_client, asks[i].redirect ? asks[i].redirect : g_redirect_enc,
+                 asks[i].scope, state_enc);
+        Reply r = request("GET", target, asks[i].cookie ? asks[i].cookie : g_admin_cookie,
+                          NULL, NULL, NULL);
+        char *back = r.location ? http_query_get_param(r.location, "state") : NULL;
+        int whole = asks[i].state_len == 1023 ? back && strcmp(back, state_enc) == 0 : !back;
+        int right = r.status == asks[i].status && whole &&
+                    (asks[i].says ? r.location && strstr(r.location, asks[i].says) : !r.location);
+        free(back);
+        if (!right) {
+            FAIL("/authorize, request %zu: answered %d, to '%.200s', its state whole or left out: %d",
+                 i, r.status, r.location ? r.location : "", whole);
+        }
+        reply_free(&r);
+    }
+    printf("✓ what's wrong with a request is told to the app, after the sign-in; a 1023-byte state comes back whole\n");
+
     /* The one-time link forms read a body as a form, so another type would pass it by that
        check, and an invitation would take a password no sign-in can send */
     static const char *const link_forms[] = {

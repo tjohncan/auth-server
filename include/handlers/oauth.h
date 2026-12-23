@@ -66,6 +66,8 @@ void oauth_authorize_response_free(oauth_authorize_response_t *resp);
  *   code_challenge  - PKCE code challenge (optional for confidential, required for public)
  *   code_challenge_method - PKCE method: "S256" (NULL if no PKCE)
  *   state           - State parameter from client (CSRF protection, optional)
+ *   refused         - What the caller found wrong with the request, NULL if nothing: the
+ *                     answer is then -1, where it would otherwise go on to PKCE
  *   session_token   - Browser session token from cookie
  *   document_pin    - For a client named by its document's URL, the document (its
  *                     redirect URIs are the document's); 0 for a client named by its ID
@@ -78,7 +80,7 @@ void oauth_authorize_response_free(oauth_authorize_response_t *resp);
  *   out_response    - Output: Authorization response (caller must free)
  *
  * Returns: 0 on success,
- *          -1 if the request is invalid (its PKCE parameters),
+ *          -1 if the request is invalid (refused, or its PKCE parameters),
  *          -2 if session not authenticated (need login),
  *          -3 if MFA required but not completed,
  *          -4 if client not found or redirect_uri not registered (do NOT redirect),
@@ -96,6 +98,7 @@ int oauth_authorize(db_handle_t *db,
                     const char *code_challenge,
                     const char *code_challenge_method,
                     const char *state,
+                    const char *refused,
                     const char *session_token,
                     long long document_pin,
                     int consent,

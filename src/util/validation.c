@@ -371,7 +371,7 @@ int validate_scope(const char *scope, char *error_msg, size_t error_len) {
             if (error_msg && error_len > 0) {
                 snprintf(error_msg, error_len,
                          "Scope contains invalid character (0x%02X); "
-                         "only printable ASCII except '\"' and '\\' are allowed", c);
+                         "only printable ASCII except double quotes and backslashes is allowed", c);
             }
             return -1;
         }

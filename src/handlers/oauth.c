@@ -180,6 +180,7 @@ int oauth_authorize(db_handle_t *db,
                     const char *code_challenge,
                     const char *code_challenge_method,
                     const char *state,
+                    const char *refused,
                     const char *session_token,
                     long long document_pin,
                     int consent,
@@ -279,7 +280,14 @@ int oauth_authorize(db_handle_t *db,
         }
     }
 
-    /* Step 8: Validate PKCE (OAuth 2.1 — required for all authorization_code clients) */
+    /* Step 8: The request itself: what the caller found wrong with it, then PKCE (OAuth 2.1
+       — required for all authorization_code clients). After the sign-in, not before: the
+       answer is a redirect, and a request broken on purpose would send anyone from this
+       server's address to any client's (RFC 9700 Section 4.11.2). */
+    if (refused) {
+        log_info("Authorization request refused: %s", refused);
+        return -1;
+    }
     if (!code_challenge || code_challenge[0] == '\0') {
         log_info("PKCE code_challenge required");
         return -1;

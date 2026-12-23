@@ -65,8 +65,8 @@ server {
     proxy_read_timeout 30s;
     proxy_buffering on;
     # Holds the server's whole header block. The longest the server sends, a redirect from
-    # /authorize whose Location is about 4.1 KB, comes to about 4.5 KB with its other
-    # headers; at 4k nginx would answer it with a 502.
+    # /authorize with the longest redirect_uri, scope and state it takes, comes to about
+    # 5.5 KB; at 4k nginx would answer it with a 502.
     proxy_buffer_size 8k;
     proxy_buffers 8 4k;
 

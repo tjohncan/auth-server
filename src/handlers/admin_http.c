@@ -1057,7 +1057,7 @@ HttpResponse *admin_list_organization_keys_handler(const HttpRequest *req) {
         if (org_code_name_enc) {
             if (str_url_decode(org_code_name_param_buf, sizeof(org_code_name_param_buf), org_code_name_enc) < 0) {
                 free(org_code_name_enc);
-                return response_json_error(400, "Invalid URL encoding in organization_code_name");
+                return response_json_error(400, "organization_code_name is too long");
             }
             free(org_code_name_enc);
             org_code_name_param = org_code_name_param_buf;
