@@ -31,12 +31,22 @@ those responsibilities belong to the infrastructure layer in front of it.
 **TLS termination** is handled by nginx (self-hosted) or a load balancer like AWS ALB.
 Internal traffic between the proxy and auth-server is unencrypted within the trusted network.
 
-**Rate limiting** is handled by nginx (`limit_req_zone`, configured at 10 req/s per IP with
-burst of 20; and per IP, 10 a minute for what checks a password or recovery code, `POST /login`,
-`POST /api/user/mfa/recover` and `POST /api/user/password`, and 30 a minute for `/revoke`) or a
-cloud WAF. This is a deliberate architectural choice: rate limiting at
-the infrastructure edge is simpler, more efficient, and easier to tune than application-level
-throttling. The server's job is authentication logic, not traffic policing.
+**Rate limiting** is handled by nginx or a cloud WAF. The shipped nginx config, whose
+`nginx/nginx.conf` has the numbers and the reason for each, limits every client address, an IPv6
+client by its /64:
+
+- a general limit, 10 requests a second with room for a burst, and one on requests in progress;
+- a strict one, 10 a minute in all, on `POST` to whatever checks a password or recovery code
+  (`/login`, `/api/user/mfa/recover`, `/api/user/password`), or mails a link
+  (`/request-password-reset`, `/request-passwordless-login`), and another on `/revoke`;
+- a wider one for the pages' own files.
+
+A WAF in nginx's place needs the same. A backend that calls `/token` or the provisioning API for
+all its users, more than 10 times a second from one address, needs a wider limit there too.
+
+This is a deliberate architectural choice: rate limiting at the infrastructure edge is simpler,
+more efficient, and easier to tune than application-level throttling. The server's job is
+authentication logic, not traffic policing.
 
 ## Quick Start (Local Development)
 
