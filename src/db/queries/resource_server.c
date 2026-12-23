@@ -1253,7 +1253,8 @@ int rs_client_user_unlink(db_handle_t *db, long long client_pin,
 
         "UPDATE " TBL_ACCESS_TOKEN " "
         "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
-        "WHERE client_pin = " P"1 AND user_account_pin = " P"2 AND is_revoked = " BOOL_FALSE,
+        "WHERE client_pin = " P"1 AND user_account_pin = " P"2 AND is_revoked = " BOOL_FALSE " "
+        "AND expected_expiry > " NOW,
     };
     size_t step_count = is_universal ? 1 : sizeof(steps) / sizeof(steps[0]);
 
@@ -1299,14 +1300,17 @@ int rs_client_user_list(db_handle_t *db, long long client_pin,
         return -1;
     }
 
+    /* The page of links first, then its accounts: joined before the page is taken, every
+     * account linked would be read for each one */
     const char *sql =
         "SELECT UA.id, UA.username, UA.is_active, "
-        "COUNT(*) OVER() as total_count "
-        "FROM " TBL_CLIENT_USER " CU "
+        "(SELECT COUNT(*) FROM " TBL_CLIENT_USER " WHERE client_pin = " P"1) AS total_count "
+        "FROM (SELECT user_account_pin, created_at, pin FROM " TBL_CLIENT_USER " "
+        "      WHERE client_pin = " P"1 "
+        "      ORDER BY created_at ASC, pin ASC "
+        "      LIMIT " P"2 OFFSET " P"3) CU "
         "JOIN " TBL_USER_ACCOUNT " UA ON UA.pin = CU.user_account_pin "
-        "WHERE CU.client_pin = " P"1 "
-        "ORDER BY CU.created_at ASC, CU.pin ASC "
-        "LIMIT " P"2 OFFSET " P"3";
+        "ORDER BY CU.created_at ASC, CU.pin ASC";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {

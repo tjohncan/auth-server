@@ -3981,7 +3981,8 @@ int user_set_active(db_handle_t *db, const unsigned char *user_id, int active) {
 
             "UPDATE " TBL_ACCESS_TOKEN " "
             "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
-            "WHERE user_account_pin = " P"1 AND is_revoked = " BOOL_FALSE,
+            "WHERE user_account_pin = " P"1 AND is_revoked = " BOOL_FALSE " "
+            "AND expected_expiry > " NOW,
 
             "UPDATE " TBL_PASSWORD_RESET_TOKEN " "
             "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "

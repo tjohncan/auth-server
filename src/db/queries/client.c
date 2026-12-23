@@ -1753,14 +1753,15 @@ int client_resource_server_delete(db_handle_t *db, long long user_account_pin,
 
     /* Unlinking withdraws the client's access to the server. Introspection reads
      * the link, but linking the pair again would bring back every access token
-     * the client held for it, so those are revoked as the link goes. Refresh
-     * tokens stay: they aren't tied to one server, and a refresh can't mint a
-     * token for a server the client isn't linked to. */
+     * the client held for it, so those are revoked as the link goes: the ones still
+     * in date, which are few beside the expired ones kept until the cleaner takes
+     * them. Refresh tokens stay: they aren't tied to one server, and a refresh can't
+     * mint a token for a server the client isn't linked to. */
     const char *revoke_sql =
         "UPDATE " TBL_ACCESS_TOKEN " "
         "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
         "WHERE client_pin = " P"1 AND resource_server_pin = " P"2 "
-        "AND is_revoked = " BOOL_FALSE;
+        "AND is_revoked = " BOOL_FALSE " AND expected_expiry > " NOW;
 
     if (db_prepare(db, &stmt, revoke_sql) != 0) {
         log_error("Failed to prepare the unlinked pair's token revocation");
