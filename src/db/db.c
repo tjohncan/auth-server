@@ -762,6 +762,15 @@ static int pg_reconnect(db_handle_t *db) {
  * statement isn't run).
  */
 static int pg_session_gate(db_handle_t *db) {
+    /* A connection already known to be dead, whose last reconnect failed or waited for
+     * another's: tried again now, or this statement would be one more to fail on it once
+     * the database is back. It has no transaction open to carry on. */
+    if (PQstatus((PGconn *)db->connection) == CONNECTION_BAD && pg_reconnect(db) != 0) {
+        str_copy(db->error_msg, sizeof(db->error_msg), "No connection to PostgreSQL");
+        log_error("%s", db->error_msg);
+        return -1;
+    }
+
     if (!db->session_hook || db->session_ready || db->in_session_hook) return 0;
     db->in_session_hook = 1;
     int rc = db->session_hook(db);
