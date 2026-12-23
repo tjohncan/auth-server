@@ -373,19 +373,25 @@ static int test_logout(void) {
 static char g_ui_client[33];
 static char g_redirect_enc[128];
 
-/* /authorize as the admin, through the console's client, with this challenge */
-static Reply authorize_with(const char *challenge) {
+/* /authorize for a session, through this client, with this challenge */
+static Reply authorize_as(const char *cookie, const char *client, const char *challenge) {
     char target[512];
     snprintf(target, sizeof(target),
              "/authorize?response_type=code&client_id=%s&redirect_uri=%s&state=st8"
              "&code_challenge=%s&code_challenge_method=S256",
-             g_ui_client, g_redirect_enc, challenge);
-    return request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+             client, g_redirect_enc, challenge);
+    return request("GET", target, cookie, NULL, NULL, NULL);
 }
 
-/* The code from the redirect, for this challenge */
-static int authorize_for(const char *challenge, char *code, size_t size) {
-    Reply r = authorize_with(challenge);
+/* The same as the admin, through the console's client */
+static Reply authorize_with(const char *challenge) {
+    return authorize_as(g_admin_cookie, g_ui_client, challenge);
+}
+
+/* The code from the redirect, for this session, client and challenge */
+static int code_from(const char *cookie, const char *client, const char *challenge,
+                     char *code, size_t size) {
+    Reply r = authorize_as(cookie, client, challenge);
     const char *q = r.location ? strchr(r.location, '?') : NULL;
     char *c = q ? http_query_get_param(q + 1, "code") : NULL;
     char *state = q ? http_query_get_param(q + 1, "state") : NULL;
@@ -2282,7 +2288,12 @@ static int test_account_recovery(void) {
     printf("✓ the operator sets a password, no outstanding link can override it, and sessions stay\n");
 
     /* 2. The recovery order: deactivate, set, reactivate. Nothing signs in until
-          reactivation, and then only the password set */
+          reactivation, and then only the password set. A code the old session took
+          just before doesn't exchange once the account is back, either */
+    char held[2048];
+    if (code_from(before, g_ui_client, PKCE_CHALLENGE, held, sizeof(held)) != 0) {
+        FAIL("could not take an authorization code");
+    }
     snprintf(json, sizeof(json), "{\"user_id\":\"%s\"}", user_id);
     status = post_status("/api/admin/users/deactivate", json);
     if (status != 200) FAIL("deactivating answered %d", status);
@@ -2301,7 +2312,12 @@ static int test_account_recovery(void) {
         login("recovered", "the new password", cookie, sizeof(cookie)) == 0) {
         FAIL("after reactivation, the password set doesn't sign in, or the one before it does");
     }
-    printf("✓ deactivate, set, reactivate: nothing signs in until then, and only the new password\n");
+    r = exchange(held, PKCE_VERIFIER);
+    status = r.status;
+    reply_free(&r);
+    if (status != 400) FAIL("a code taken before the deactivation answered %d once reactivated", status);
+    printf("✓ deactivate, set, reactivate: nothing signs in until then, only the new password, "
+           "and a code taken before exchanges at no point\n");
 
     /* 3. An unknown user is 404, and the minimum length applies */
     status = post_status("/api/admin/users/set-password",

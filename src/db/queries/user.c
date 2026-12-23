@@ -3926,8 +3926,9 @@ int user_set_active(db_handle_t *db, const unsigned char *user_id, int active) {
      * every use-time check reads is_active, so reactivating would bring back
      * every session and token the account still held, an attacker's included,
      * MFA-complete sessions and all, and every emailed link still in date. So
-     * deactivating also closes the sessions, revokes the refresh and access
-     * tokens, and voids outstanding password-reset, passwordless-login,
+     * deactivating also spends the authorization codes not yet exchanged, closes
+     * the sessions, revokes the refresh and access tokens, and voids outstanding
+     * password-reset, passwordless-login,
      * invitation and email-verification links (an address an attacker added
      * would otherwise still verify, and then take reset links). It does so on
      * every call, so deactivating again sweeps up whatever the account still
@@ -3940,6 +3941,15 @@ int user_set_active(db_handle_t *db, const unsigned char *user_id, int active) {
      * nothing. */
     if (!val || !current) {
         const char *revoke_steps[] = {
+            /* The codes first. An exchange under way holds its code's row until it
+             * commits, so on PostgreSQL this waits for it, and the steps below see the
+             * tokens it made. Only the last minute's codes are unexpired, which the
+             * expiry index finds. */
+            "UPDATE " TBL_AUTHORIZATION_CODE " "
+            "SET is_exchanged = " BOOL_TRUE ", exchanged_at = " NOW ", updated_at = " NOW " "
+            "WHERE user_account_pin = " P"1 AND is_exchanged = " BOOL_FALSE " "
+            "AND expected_expiry > " NOW,
+
             "UPDATE " TBL_BROWSER " "
             "SET is_closed = " BOOL_TRUE ", closed_at = " NOW ", updated_at = " NOW " "
             "WHERE user_account_pin = " P"1 AND is_closed = " BOOL_FALSE,
