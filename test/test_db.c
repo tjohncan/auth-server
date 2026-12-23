@@ -307,7 +307,7 @@ static int test_credential_lifetimes(const config_t *config) {
         int want = (i == 0), active = -1;
         if (oauth_introspect_token(sdb, tokens[i], NULL, 1, &active,
                                    NULL, NULL, NULL, NULL, NULL, NULL) != 0 ||
-            active != want || oauth_access_token_is_active(sdb, tokens[i]) != want) {
+            active != want || oauth_access_token_user(sdb, tokens[i], NULL) != want) {
             log_error("Lifetimes: %s should be %s", tokens[i], want ? "active" : "inactive");
             goto done;
         }
@@ -2902,7 +2902,7 @@ static int test_deactivated_user_tokens(const config_t *config) {
     /* 1. Baseline: both live while the account is active. */
     if (oauth_introspect_token(sdb, "deact-user-token", NULL, 1, &active,
                                NULL, NULL, NULL, NULL, NULL, NULL) != 0 || !active ||
-        oauth_access_token_is_active(sdb, "deact-user-token") != 1) {
+        oauth_access_token_user(sdb, "deact-user-token", NULL) != 1) {
         log_error("Deactivation: user token not active before deactivation");
         goto done;
     }
@@ -2919,8 +2919,8 @@ static int test_deactivated_user_tokens(const config_t *config) {
         log_error("Deactivation: introspection still reports the token active");
         goto done;
     }
-    if (oauth_access_token_is_active(sdb, "deact-user-token") != 0) {
-        log_error("Deactivation: oauth_access_token_is_active still reports it active");
+    if (oauth_access_token_user(sdb, "deact-user-token", NULL) != 0) {
+        log_error("Deactivation: /userinfo would still take it");
         goto done;
     }
     log_info("  deactivated account: introspection and liveness both inactive (OK)");
@@ -2929,7 +2929,7 @@ static int test_deactivated_user_tokens(const config_t *config) {
     active = 0;
     if (oauth_introspect_token(sdb, "deact-machine-token", NULL, 1, &active,
                                NULL, NULL, NULL, NULL, NULL, NULL) != 0 || !active ||
-        oauth_access_token_is_active(sdb, "deact-machine-token") != 1) {
+        oauth_access_token_user(sdb, "deact-machine-token", NULL) != 1) {
         log_error("Deactivation: client_credentials token wrongly inactive");
         goto done;
     }
@@ -2955,7 +2955,7 @@ static int test_deactivated_user_tokens(const config_t *config) {
             active = -1;
             if (oauth_introspect_token(sdb, owned_tokens[i], NULL, 1, &active,
                                        NULL, NULL, NULL, NULL, NULL, NULL) != 0 || active != 0 ||
-                oauth_access_token_is_active(sdb, owned_tokens[i]) != 0) {
+                oauth_access_token_user(sdb, owned_tokens[i], NULL) != 0) {
                 log_error("Deactivation: %s still active after its %s was deactivated",
                           owned_tokens[i], owners[o]);
                 goto done;
@@ -2963,8 +2963,8 @@ static int test_deactivated_user_tokens(const config_t *config) {
         }
         snprintf(sql, sizeof(sql), "UPDATE %s SET is_active = 1", owners[o]);
         if (db_execute_direct(sdb, sql) != 0 ||
-            oauth_access_token_is_active(sdb, "deact-user-token") != 1 ||
-            oauth_access_token_is_active(sdb, "deact-machine-token") != 1) {
+            oauth_access_token_user(sdb, "deact-user-token", NULL) != 1 ||
+            oauth_access_token_user(sdb, "deact-machine-token", NULL) != 1) {
             log_error("Deactivation: tokens not active again after the %s was reactivated",
                       owners[o]);
             goto done;
@@ -3103,7 +3103,7 @@ static int test_deactivation_revokes(const config_t *config) {
         log_error("Revocation: the refresh token came back with the account");
         goto done;
     }
-    if (oauth_access_token_is_active(sdb, access[0]) != 0) {
+    if (oauth_access_token_user(sdb, access[0], NULL) != 0) {
         log_error("Revocation: the access token came back with the account");
         goto done;
     }
@@ -3126,7 +3126,7 @@ static int test_deactivation_revokes(const config_t *config) {
     if (oauth_session_get_by_token(sdb, sessions[1], &session) != 0 ||
         read_stored_value(sdb, "SELECT is_revoked FROM refresh_token WHERE user_account_pin = 2",
                           revoked, sizeof(revoked)) != 0 || strcmp(revoked, "0") != 0 ||
-        oauth_access_token_is_active(sdb, access[1]) != 1) {
+        oauth_access_token_user(sdb, access[1], NULL) != 1) {
         log_error("Revocation: another user's session or tokens were touched");
         goto done;
     }
@@ -3154,7 +3154,7 @@ static int test_deactivation_revokes(const config_t *config) {
     if (oauth_session_get_by_token(sdb, sessions[1], &session) == 0 ||
         read_stored_value(sdb, "SELECT is_revoked FROM refresh_token WHERE user_account_pin = 2",
                           revoked, sizeof(revoked)) != 0 || strcmp(revoked, "1") != 0 ||
-        oauth_access_token_is_active(sdb, access[1]) != 0 ||
+        oauth_access_token_user(sdb, access[1], NULL) != 0 ||
         user_consume_password_reset_token(sdb, resets[1], "a-new-password") != 1 ||
         user_consume_passwordless_login_token(sdb, pwless[1], "refused-session", NULL, NULL, 3600,
                                               return_to, sizeof(return_to)) != 1 ||
@@ -3197,7 +3197,7 @@ static int test_deactivation_revokes(const config_t *config) {
         read_stored_value(sdb, "SELECT MIN(is_revoked) FROM refresh_token "
                                "WHERE user_account_pin = 1",
                           revoked, sizeof(revoked)) != 0 || strcmp(revoked, "1") != 0 ||
-        oauth_access_token_is_active(sdb, "escaped-access") != 0) {
+        oauth_access_token_user(sdb, "escaped-access", NULL) != 0) {
         log_error("Revocation: what escaped the deactivation survived reactivation");
         goto done;
     }
@@ -3227,7 +3227,7 @@ static int token_live(db_handle_t *db, const char *token, long long resource_ser
                                NULL, NULL, NULL, NULL, NULL, NULL) != 0) {
         return -1;
     }
-    return oauth_access_token_is_active(db, token) == active ? active : -1;
+    return oauth_access_token_user(db, token, NULL) == active ? active : -1;
 }
 
 /* 1 if the user's refresh token is revoked, 0 if not, -1 if it can't be read */
@@ -3907,53 +3907,6 @@ done:
 }
 
 /*
- * /userinfo's address: the account's primary one, released only once it's
- * verified. An unverified address is whatever the account holder typed, someone
- * else's included, and an app reading the email claim takes it for theirs.
- *
- * Returns 0 on success.
- */
-static int test_userinfo_email(const config_t *config) {
-    log_info("=== UserInfo email tests");
-
-    db_handle_t *sdb = open_test_db(config);
-    if (!sdb) {
-        log_error("UserInfo email: could not open a test database");
-        return 1;
-    }
-
-    int failed = 1;
-    unsigned char user_id[16];
-    user_userinfo_t info;
-    if (user_create(sdb, "carol", "carol@example.com", "a password", user_id) != 0 ||
-        user_get_userinfo_by_id(sdb, user_id, &info) != 0) {
-        log_error("UserInfo email: could not set up");
-        goto done;
-    }
-    if (info.email[0] != '\0') {
-        log_error("UserInfo email: an unverified primary address was released");
-        goto done;
-    }
-    if (db_execute_direct(sdb, "UPDATE " TBL_USER_EMAIL " SET is_verified = " BOOL_TRUE ", "
-                               "verified_at = " NOW) != 0 ||
-        user_get_userinfo_by_id(sdb, user_id, &info) != 0 ||
-        strcmp(info.email, "carol@example.com") != 0 || !info.email_verified) {
-        log_error("UserInfo email: the primary address, verified, wasn't released");
-        goto done;
-    }
-    log_info("  the primary address is released once it's verified, not before (OK)");
-
-    failed = 0;
-
-done:
-    db_disconnect(sdb);
-    if (!failed) {
-        log_info("UserInfo email tests passed!");
-    }
-    return failed;
-}
-
-/*
  * Authorization-scoped writes must report when they matched nothing.
  *
  * These statements carry their authorization in the WHERE clause, so "not
@@ -4250,7 +4203,6 @@ static const struct {
     { test_rehash, 0 },
     { test_single_use, 0 },
     { test_email_removal_voids_links, 0 },
-    { test_userinfo_email, 1 },
     { test_short_id_blobs, 0 },
     { test_zero_row_writes, 0 },
     { test_blob_columns, 1 },

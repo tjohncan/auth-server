@@ -2,6 +2,7 @@
 #define DB_QUERIES_OAUTH_H
 
 #include "db/db.h"
+#include "db/queries/user.h"
 #include <time.h>
 
 /*
@@ -505,28 +506,30 @@ int oauth_introspect_token(db_handle_t *db,
                            long long *out_issued_at);
 
 /*
- * Check whether an access token is still active
+ * Whose access token this is, if it's live
  *
  * Access tokens are self-contained ES256 JWTs, so signature and expiry can be
  * verified offline. Two things cannot be: revocation, and whether what the token
  * stands on still holds (its client, user, resource server and the client's
  * organization still active, the client still linked to the resource server,
- * the user still linked to the client) — both live in the database. Endpoints
+ * the user still linked to the client) -- both live in the database. Endpoints
  * that accept a Bearer token (e.g. GET /userinfo) must consult this to honor
  * POST /revoke, replay-chain revocation, deactivation and unlinking; otherwise
  * such a token keeps working until exp.
  *
  * Applies the same liveness predicate as oauth_introspect_token(), but takes no
- * resource_server_pin — it answers only "is this token still valid at all", not
- * "is it valid for a given audience".
+ * resource_server_pin -- it answers only "is this token still valid at all", not
+ * "is it valid for a given audience". The user comes with the same query.
  *
  * Parameters:
  *   db    - Database handle
  *   token - Access token string (hashed internally for lookup)
+ *   out   - Output: the user, all zero for a client's own token, which has none
+ *           (NULL to ask only whether the token is live)
  *
- * Returns: 1 if active, 0 if revoked/expired/unknown/deactivated, -1 on error
+ * Returns: 1 if live, 0 if revoked/expired/unknown/deactivated, -1 on error
  */
-int oauth_access_token_is_active(db_handle_t *db, const char *token);
+int oauth_access_token_user(db_handle_t *db, const char *token, user_userinfo_t *out);
 
 /*
  * Revoke a single token (RFC 7009 Token Revocation)

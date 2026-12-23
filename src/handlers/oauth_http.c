@@ -2411,43 +2411,29 @@ HttpResponse *userinfo_handler(const HttpRequest *req) {
 
     /* Signature and exp are now verified, but a self-contained JWT cannot carry
      * revocation state — consult the token record so /revoke and replay-chain
-     * revocation are honored here as they are at /introspect.
+     * revocation are honored here as they are at /introspect. The user comes with it.
      *
      * Distinguish "token is dead" from "we could not tell": a transient database
      * error must not answer 401, or a well-behaved client would discard a
      * perfectly good token and force the user to log in again over a DB hiccup. */
-    int token_active = oauth_access_token_is_active(db, token);
-    if (token_active < 0) {
-        log_error("Failed to check access token state for userinfo");
-        return response_json_error(500, "Internal server error");
-    }
-    if (token_active == 0) {
-        return response_bearer_error("invalid_token", "Invalid or expired token");
-    }
-
-    /* Extract user UUID from sub claim */
-    if (claims.sub[0] == '\0') {
-        return response_bearer_error("invalid_token", "Token has no subject");
-    }
-
-    unsigned char user_id[16];
-    if (hex_to_bytes(claims.sub, user_id, 16) != 0) {
-        return response_bearer_error("invalid_token", "Invalid subject in token");
-    }
-
-    /* Look up user profile */
     user_userinfo_t info;
-    int found = user_get_userinfo_by_id(db, user_id, &info);
-    if (found < 0) {
+    int live = oauth_access_token_user(db, token, &info);
+    if (live < 0) {
         return response_json_error(500, "Internal server error");  /* logged */
     }
-    if (found != 0) {
-        return response_bearer_error("invalid_token", "User not found");
+    if (live == 0) {
+        return response_bearer_error("invalid_token", "Invalid or expired token");
+    }
+    static const unsigned char no_user[16] = {0};
+    if (memcmp(info.user_id, no_user, 16) == 0) {
+        return response_bearer_error("invalid_token", "Token has no user");
     }
 
     /* Build JSON response */
+    char sub[33];
+    bytes_to_hex(info.user_id, 16, sub, sizeof(sub));
     JsonBuf *jb = jsonbuf_new(2048);
-    jsonbuf_appendf(jb, "{\"sub\":\"%s\"", claims.sub);
+    jsonbuf_appendf(jb, "{\"sub\":\"%s\"", sub);
 
     if (info.username[0] != '\0') {
         jsonbuf_appendf(jb, ",\"preferred_username\":\"");

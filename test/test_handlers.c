@@ -5501,16 +5501,31 @@ static int test_refusals(void) {
     if (!told_apart("another client's revocation of a token", refused, allowed)) return 1;
     printf("✓ a client revokes its own tokens alone\n");
 
-    /* 5. An address is good for signing in, or a reset link, once verified */
+    /* 5. An address is good for signing in, for a reset link, or for an app to be told,
+          once verified */
     r = post_json("/api/user/emails", member, "{\"email\":\"member@example.com\"}");
     int added = r.status;
     reply_free(&r);
     if (added != 200) FAIL("adding an address answered %d", added);
     refused = login("member@example.com", "member password", another, sizeof(another)) != 0;
 #ifdef EMAIL_SUPPORT
-    char token[128];
+    char token[128], bearer[2200];
     r = post_json("/request-password-reset", NULL, "{\"email\":\"member@example.com\"}");
     refused = refused && r.status == 200 && mail_none();
+    reply_free(&r);
+    /* Nor does /userinfo give it to an app, which would take it for the user's */
+    r = post_json("/api/user/emails/set-primary", member, "{\"email\":\"member@example.com\"}");
+    int primary = r.status;
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&%s", rt, credentials);
+    r = post_form("/token", form);
+    if (primary != 200 || field(&r, "access_token", access, sizeof(access)) != 0) {
+        FAIL("making the address primary answered %d, and a refresh %d", primary, r.status);
+    }
+    reply_free(&r);
+    snprintf(bearer, sizeof(bearer), "Authorization: Bearer %s\r\n", access);
+    r = request("GET", "/userinfo", NULL, bearer, NULL, NULL);
+    refused = refused && r.status == 200 && !strstr(r.body, "email");
     reply_free(&r);
 #endif
     if (db_execute_trusted(db, "UPDATE " TBL_USER_EMAIL " SET is_verified = " BOOL_TRUE ", "
@@ -5522,6 +5537,9 @@ static int test_refusals(void) {
     r = post_json("/request-password-reset", NULL, "{\"email\":\"member@example.com\"}");
     allowed = allowed && r.status == 200 &&
               mail_token("member@example.com", token, sizeof(token)) == 0;
+    reply_free(&r);
+    r = request("GET", "/userinfo", NULL, bearer, NULL, NULL);
+    allowed = allowed && strstr(r.body, "\"email\":\"member@example.com\",\"email_verified\":true");
     reply_free(&r);
 #endif
     if (!told_apart("an address nobody verified", refused, allowed)) return 1;

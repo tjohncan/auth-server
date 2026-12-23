@@ -3,6 +3,7 @@
 #include "crypto/random.h"
 #include "crypto/sha256.h"
 #include "crypto/password.h"
+#include "crypto/encrypt.h"
 #include "db/queries/secret.h"
 #include "util/log.h"
 #include "util/data.h"
@@ -1444,14 +1445,14 @@ int oauth_resource_server_authenticate(db_handle_t *db,
 }
 
 /*
- * When an access token is live. Shared by introspection and
- * oauth_access_token_is_active, so the two can't drift apart.
+ * When an access token is live. Shared by introspection and /userinfo's
+ * oauth_access_token_user, so the two can't drift apart.
  *
  * Everything that withdraws a token is read here, at use time:
  * - Deactivating a client, its organization or a resource server revokes
  *   nothing, so each flag is read. A deactivated organization's or resource
  *   server's credentials can't authenticate to introspect, but this doesn't lean
- *   on that: oauth_access_token_is_active has no caller to authenticate.
+ *   on that: oauth_access_token_user has no caller to authenticate.
  * - Deactivating a user, unlinking a user from a client, and unlinking a client
  *   from a resource server do revoke (user_set_active, rs_client_user_unlink,
  *   client_resource_server_delete), and the account and both links are read too:
@@ -1635,47 +1636,75 @@ int oauth_introspect_token(db_handle_t *db,
     return 0;
 }
 
-int oauth_access_token_is_active(db_handle_t *db, const char *token) {
+int oauth_access_token_user(db_handle_t *db, const char *token, user_userinfo_t *out) {
     if (!db || !token) {
-        log_error("Invalid arguments to oauth_access_token_is_active");
+        log_error("Invalid arguments to oauth_access_token_user");
         return -1;
     }
+    if (out) memset(out, 0, sizeof(*out));
 
     /* Hash access token for lookup */
     char token_hash[SHA256_HEX_LENGTH];
     if (crypto_sha256_hex(token, strlen(token),
                           token_hash, sizeof(token_hash)) != 0) {
-        log_error("Failed to hash token for active check");
+        log_error("Failed to hash token for its user");
         return -1;
     }
 
-    /* The predicate oauth_introspect_token() applies, without its resource server */
+    /* The predicate oauth_introspect_token() applies, without its resource server; and
+       the account's primary address, once it's verified. An unverified one is whatever
+       the account holder typed, someone else's included, and an app reading the email
+       claim without email_verified would take it for theirs. A verified address is a fact
+       the server vouches for, so that's all it releases. */
     const char *sql =
-        "SELECT 1 " ACCESS_TOKEN_LIVE_FROM
+        "SELECT ua.id, ua.username, E.email_address, E.is_verified "
+        ACCESS_TOKEN_LIVE_FROM
+        "LEFT JOIN " TBL_USER_EMAIL " E "
+        "ON E.user_account_pin = ua.pin AND E.is_primary = " BOOL_TRUE " "
+        "AND E.is_verified = " BOOL_TRUE " "
         "WHERE at.token = " P"1 "
         "AND " ACCESS_TOKEN_LIVE_WHERE
         "LIMIT 1";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
-        log_error("Failed to prepare oauth_access_token_is_active statement");
+        log_error("Failed to prepare oauth_access_token_user statement");
         return -1;
     }
 
     db_bind_text(stmt, 1, token_hash, -1);
 
     int rc = db_step(stmt);
-    db_finalize(stmt);
-
-    if (rc == DB_ROW) {
-        return 1;  /* Active */
-    } else if (rc == DB_DONE) {
-        log_debug("Access token not active (revoked, expired, or unknown)");
-        return 0;
+    if (rc != DB_ROW) {
+        db_finalize(stmt);
+        if (rc == DB_DONE) {
+            log_debug("Access token not active (revoked, expired, or unknown)");
+            return 0;
+        }
+        log_error("Error looking up an access token's user");
+        return -1;
     }
 
-    log_error("Error checking whether access token is active");
-    return -1;
+    int result = 1;
+    if (out && db_column_type(stmt, 0) != DB_NULL) {
+        const void *id = db_column_blob(stmt, 0);
+        if (id && db_column_bytes(stmt, 0) == 16) {
+            memcpy(out->user_id, id, 16);
+        } else {
+            log_error("Invalid user account ID for an access token");
+            result = -1;
+        }
+        const char *username = db_column_text(stmt, 1);  /* NULL: none set */
+        const char *email = db_column_text(stmt, 2);
+        if ((username && decrypt_field(username, out->username, sizeof(out->username)) != 0) ||
+            (email && decrypt_field(email, out->email, sizeof(out->email)) != 0)) {
+            log_error("Failed to decrypt an access token's user");
+            result = -1;
+        }
+        out->email_verified = db_column_int(stmt, 3);
+    }
+    db_finalize(stmt);
+    return result;
 }
 
 #undef ACCESS_TOKEN_LIVE_FROM

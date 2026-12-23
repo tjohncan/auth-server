@@ -226,29 +226,13 @@ typedef struct {
 int user_get_profile(db_handle_t *db, long long user_account_pin,
                      user_profile_t *out_profile);
 
-/* OpenID Connect UserInfo data structure */
+/* What /userinfo says of a user (oauth_access_token_user) */
 typedef struct {
-    unsigned char user_id[16];   /* User UUID */
-    char username[256];          /* Decrypted username */
-    char email[256];             /* Decrypted primary email (empty if none) */
-    int email_verified;          /* 1 if primary email is verified */
+    unsigned char user_id[16];   /* User UUID; all zero for a token with no user */
+    char username[256];          /* Decrypted username (empty if none) */
+    char email[256];             /* Decrypted primary email, if it's verified (else empty) */
+    int email_verified;          /* 1 if there is one */
 } user_userinfo_t;
-
-/*
- * Get UserInfo by user UUID (for OIDC /userinfo endpoint)
- *
- * Looks up user by UUID, returns username and primary email, if it's verified.
- * Used when authenticating via Bearer token (JWT sub claim).
- *
- * Parameters:
- *   db       - Database handle
- *   user_id  - User UUID (16 bytes)
- *   out      - Output: UserInfo data
- *
- * Returns: 0 on success, 1 if the user isn't found or isn't active, -1 on error
- */
-int user_get_userinfo_by_id(db_handle_t *db, const unsigned char *user_id,
-                            user_userinfo_t *out);
 
 /* User email data structure */
 typedef struct {
