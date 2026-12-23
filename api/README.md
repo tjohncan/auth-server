@@ -2955,7 +2955,8 @@ Request a verification email for one of the current user's email addresses.
 - The email must belong to the current user's account
 - Sends an email containing a verification link to the address
 - Rate limited: at most 5 verification emails an hour per account, across all its addresses, and
-  5 an hour per address, whichever accounts ask
+  5 an hour per address, whichever accounts ask. An address counts as it's written: a `+tag`
+  makes it another
 - The limits count every link issued, used or not. An address sent one in the last hour can't be
   removed by the user until the hour is out (`DELETE /api/user/emails`), so removing it and adding
   it again doesn't start either count over
@@ -3799,8 +3800,9 @@ that can email, by the address alone or with its username; on one that can't, by
 (there, an address alone answers 400, as below). A server that can email (see **Invitations** below)
 invites it again: a fresh invitation to the mailbox, which voids the earlier ones once it's
 handed to the email command. One account gets at most five invitations in an hour; past that
-it's returned without one. An address gets at most five mailed to it in an hour too, whichever
-accounts they were for, since a new username with an address makes an account of its own: past
+it's returned without one. An address (as it's written: a `+tag` makes it another) gets at most
+five mailed to it in an hour too, whichever accounts they were for, since a new username with an
+address makes an account of its own: past
 that, an account found is returned without one, and a request that would make one answers 429
 and makes nothing. A server that can't email returns it without an invitation, since
 the link would come back to whichever resource server asked, and the account may be another

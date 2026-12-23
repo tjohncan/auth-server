@@ -683,7 +683,7 @@ under the same strict per-IP limit as `/login`.
 If you delegate a job to the edge, the edge has to actually do it: the shipped nginx config
 enforces a strict per-IP limit on `/login` specifically (10r/m, burst 10), separate from the
 generous limit on ordinary traffic, and holds `/api/user/password`, which checks the current
-password, to the same budget. Per-IP limiting does not stop a distributed or
+password, and the forms that ask for a reset or sign-in link to the same budget. Per-IP limiting does not stop a distributed or
 credential-stuffing attack — that is what a WAF in front of nginx is for — but it closes the
 single-IP hole, which a generic site-wide limit does not. It does assume nginx can see the
 client's address, which holds when nginx is the edge (as it is in the shipped compose file);
@@ -699,6 +699,28 @@ proxying, so the attacker gets in regardless and the *victim* is the one who get
 What it reliably produces is a race between legitimate co-holders of the same seed. Guessing,
 as opposed to observing, is capped: 5 failures a minute per method, and 10 a day per user
 across methods, which leaves someone holding the password about a 1% chance a year.
+
+**The email caps can be spent by someone else.**
+Each account gets at most five reset links and five sign-in links an hour, and each address at
+most five verification emails and five invitations, whoever asks. The caps keep the server from
+filling a stranger's mailbox, and the price is that anyone who knows an address can spend them.
+Reset links live an hour by default, as long as they count, so whenever that cap refuses one,
+five that work are in the mailbox. Sign-in links live ten minutes, so five asked for at once
+leave none that work for the rest of the hour, while the page says one was sent, as it says for
+any address. A deployment that relies on them can set `passwordless_login_token_ttl_seconds` to
+3600. An account that holds an address nobody has verified can spend its verification emails
+too, until the operator takes the address off it (`DELETE /api/admin/users/emails`). The caps
+count an address as it's written, `name+tag@` apart from `name@`, though many mail servers put
+both in one mailbox. Without them, one person's mailbox would be as many mails an hour as someone
+cares to ask for.
+
+**A request for a reset or sign-in link takes longer when the address has an account.**
+The answer is the same for any address, so it doesn't say whether one has an account. Its timing
+can: an account's link is stored, its mail rendered and the email command started before the
+answer goes, a millisecond or two that someone close to the server can measure. `/login` hashes
+a dummy password for an unknown account to hide the same difference; doing the equivalent here
+would store a link for every address asked about. The shipped nginx config holds both forms to
+`/login`'s strict per-IP limit instead, so one source can't work through a list of addresses.
 
 **A user's first MFA method can be enrolled with the password alone.**
 Once a user has a factor, managing factors (adding, deleting, regenerating recovery codes,
