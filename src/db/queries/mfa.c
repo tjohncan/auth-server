@@ -590,8 +590,14 @@ int mfa_method_delete(db_handle_t *db, const unsigned char *method_id) {
     if (confirmed_count == 0) {
         /* Revoke active recovery codes since user has no MFA methods left */
         recovery_code_set_t active_set;
-        if (recovery_code_set_get_active(db, user_account_pin, &active_set) == 0) {
-            /* Found active set - revoke it */
+        int found = recovery_code_set_get_active(db, user_account_pin, &active_set);
+        if (found < 0) {
+            /* Not "none": the codes would stay active on an account without MFA */
+            log_error("Failed to look up the recovery codes");
+            db_execute_trusted(db, "ROLLBACK");
+            return -1;
+        }
+        if (found == 0) {
             if (recovery_code_set_revoke(db, active_set.id) != 0) {
                 log_error("Failed to revoke recovery codes");
                 OPENSSL_cleanse(&active_set, sizeof(active_set));

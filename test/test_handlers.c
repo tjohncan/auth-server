@@ -1839,6 +1839,27 @@ static int test_mfa_gates(void) {
     if (!own || !none) FAIL("the masked recovery codes weren't the caller's own, or only theirs");
     printf("✓ a user lists their own recovery codes, masked, and no one else's\n");
 
+    /* 7. Removing the last method ends the recovery codes with it. When they can't be
+          looked up, that's a fault, not "none": 500, and the method stays */
+    db_handle_t *conn = db_pool_get_connection();
+    if (db_execute_direct(conn, HIDE_TABLE(SECURITY_, "recovery_code_set")) != 0) {
+        FAIL("could not hide the recovery codes");
+    }
+    r = request("DELETE", target, second, NULL, NULL, NULL);
+    int unreadable = r.status;
+    reply_free(&r);
+    if (db_execute_direct(conn, SHOW_TABLE(SECURITY_, "recovery_code_set")) != 0) {
+        FAIL("could not show the recovery codes");
+    }
+    r = request("DELETE", target, second, NULL, NULL, NULL);
+    int removed = r.status;
+    reply_free(&r);
+    if (unreadable != 500 || removed != 200) {
+        FAIL("removing the last method while the recovery codes couldn't be read answered %d, "
+             "and then %d", unreadable, removed);
+    }
+    printf("✓ the last method goes with its recovery codes, or answers 500 and stays\n");
+
     return 0;
 }
 
