@@ -2357,12 +2357,12 @@ static int test_account_recovery(void) {
     if (code_from(before, g_ui_client, PKCE_CHALLENGE, held, sizeof(held)) != 0) {
         FAIL("could not take an authorization code");
     }
-    snprintf(json, sizeof(json), "{\"user_id\":\"%s\"}", user_id);
-    status = post_status("/api/admin/users/deactivate", json);
+    /* By username, which is all an operator may know, and which finds the account
+       once it's deactivated too */
+    status = post_status("/api/admin/users/deactivate", "{\"username\":\"recovered\"}");
     if (status != 200) FAIL("deactivating answered %d", status);
-    snprintf(json, sizeof(json), "{\"user_id\":\"%s\",\"password\":\"the recovered password\"}",
-             user_id);
-    status = post_status("/api/admin/users/set-password", json);
+    status = post_status("/api/admin/users/set-password",
+                         "{\"username\":\"recovered\",\"password\":\"the recovered password\"}");
     if (status != 200) FAIL("set-password on a deactivated account answered %d", status);
     if (login("recovered", "the recovered password", cookie, sizeof(cookie)) == 0 ||
         login("recovered", "the new password", cookie, sizeof(cookie)) == 0) {
@@ -2386,6 +2386,14 @@ static int test_account_recovery(void) {
     status = post_status("/api/admin/users/set-password",
                          "{\"user_id\":\"ffffffffffffffffffffffffffffffff\",\"password\":\"whatever\"}");
     if (status != 404) FAIL("set-password for an unknown user answered %d", status);
+    snprintf(json, sizeof(json), "{\"user_id\":\"%s\",\"username\":\"recovered\"}", user_id);
+    int both = post_status("/api/admin/users/activate", json);
+    int neither = post_status("/api/admin/users/activate", "{}");
+    int unknown = post_status("/api/admin/users/activate", "{\"username\":\"nobody-here\"}");
+    if (both != 400 || neither != 400 || unknown != 404) {
+        FAIL("a user named twice answered %d, not named %d, and by an unknown name %d",
+             both, neither, unknown);
+    }
     snprintf(json, sizeof(json), "{\"user_id\":\"%s\",\"password\":\"\"}", user_id);
     status = post_status("/api/admin/users/set-password", json);
     if (status != 400) FAIL("set-password with an empty password answered %d", status);

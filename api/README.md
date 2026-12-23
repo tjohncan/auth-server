@@ -131,11 +131,7 @@ A deactivated account's username counts as existing: the account keeps it, and c
 reactivated. A bootstrap that fails part-way (a `500`) makes nothing, so the same request can
 be sent again once the cause is fixed.
 
-Reactivating takes the account's `user_id` (`POST /api/admin/users/activate`). Nothing on the
-admin listener finds the id from the name: use the one `POST /api/admin/users` returned when
-the account was made. Alternatively, a resource server allowed to provision users can find it
-by name with `POST /api/rs/users`, which returns an existing account, a deactivated one
-included, rather than making another.
+Reactivate it by its username (`POST /api/admin/users/activate`).
 
 **Request Body**:
 ```json
@@ -676,9 +672,10 @@ deactivation ran, which escaped it: reactivating closes whatever the account hol
 }
 ```
 
-| Field   | Type   | Required | Description           |
-|---------|--------|----------|-----------------------|
-| user_id | string | Yes      | 32-character hex UUID |
+| Field    | Type   | Required       | Description                                         |
+|----------|--------|----------------|-----------------------------------------------------|
+| user_id  | string | One of the two | 32-character hex UUID                               |
+| username | string | One of the two | The account's username, whatever the account's state |
 
 **Success Response** (200 OK):
 ```json
@@ -688,14 +685,14 @@ deactivation ran, which escaped it: reactivating closes whatever the account hol
 ```
 
 **Error Responses**:
-- **400** — missing or invalid user_id
+- **400** — neither user_id nor username, or both, or one malformed
 - **403** — not on the admin listener, or not from this host
 - **404** — user not found
 
 **Example**:
 ```bash
 ./auth-server --admin POST /api/admin/users/activate - <<'EOF'
-{"user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"}
+{"username": "alice"}
 EOF
 ```
 
@@ -753,9 +750,10 @@ The old password works at no point in between.
 }
 ```
 
-| Field   | Type   | Required | Description           |
-|---------|--------|----------|-----------------------|
-| user_id | string | Yes      | 32-character hex UUID |
+| Field    | Type   | Required       | Description                                         |
+|----------|--------|----------------|-----------------------------------------------------|
+| user_id  | string | One of the two | 32-character hex UUID                               |
+| username | string | One of the two | The account's username, whatever the account's state |
 
 **Success Response** (200 OK):
 ```json
@@ -765,14 +763,14 @@ The old password works at no point in between.
 ```
 
 **Error Responses**:
-- **400** — missing or invalid user_id
+- **400** — neither user_id nor username, or both, or one malformed
 - **403** — not on the admin listener, or not from this host
 - **404** — user not found
 
 **Example**:
 ```bash
 ./auth-server --admin POST /api/admin/users/deactivate - <<'EOF'
-{"user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"}
+{"username": "alice"}
 EOF
 ```
 
@@ -797,9 +795,10 @@ the user too, and follow the recovery order under `POST /api/admin/users/deactiv
 }
 ```
 
-| Field   | Type   | Required | Description           |
-|---------|--------|----------|-----------------------|
-| user_id | string | Yes      | 32-character hex UUID |
+| Field    | Type   | Required       | Description                                         |
+|----------|--------|----------------|-----------------------------------------------------|
+| user_id  | string | One of the two | 32-character hex UUID                               |
+| username | string | One of the two | The account's username, whatever the account's state |
 
 **Success Response** (200 OK):
 ```json
@@ -809,14 +808,14 @@ the user too, and follow the recovery order under `POST /api/admin/users/deactiv
 ```
 
 **Error Responses**:
-- **400** — missing or invalid user_id
+- **400** — neither user_id nor username, or both, or one malformed
 - **403** — not on the admin listener, or not from this host
 - **404** — user not found
 
 **Example**:
 ```bash
 ./auth-server --admin POST /api/admin/users/reset-mfa - <<'EOF'
-{"user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"}
+{"username": "alice"}
 EOF
 ```
 
@@ -844,10 +843,11 @@ a channel you trust, and they can change it themselves once signed in.
 }
 ```
 
-| Field    | Type   | Required | Description           |
-|----------|--------|----------|-----------------------|
-| user_id  | string | Yes      | 32-character hex UUID |
-| password | string | Yes      | The new password      |
+| Field    | Type   | Required       | Description                                         |
+|----------|--------|----------------|-----------------------------------------------------|
+| user_id  | string | One of the two | 32-character hex UUID                               |
+| username | string | One of the two | The account's username, whatever the account's state |
+| password | string | Yes            | The new password                                    |
 
 **Success Response** (200 OK):
 ```json
@@ -857,14 +857,14 @@ a channel you trust, and they can change it themselves once signed in.
 ```
 
 **Error Responses**:
-- **400** — missing or invalid user_id, missing password, or a password below the minimum length
+- **400** — neither user_id nor username, or both, or one malformed; missing password, or a password below the minimum length
 - **403** — not on the admin listener, or not from this host
 - **404** — user not found
 
 **Example**:
 ```bash
 ./auth-server --admin POST /api/admin/users/set-password - <<'EOF'
-{"user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", "password": "a temporary password"}
+{"username": "alice", "password": "a temporary password"}
 EOF
 ```
 
@@ -883,6 +883,8 @@ Up to 100; `total` counts them all.
 }
 ```
 
+`username` in place of `user_id` names the user too, whatever the account's state.
+
 **Success Response** (200 OK):
 ```json
 {
@@ -899,14 +901,14 @@ Up to 100; `total` counts them all.
 `verified_at` is `null` for an address not verified.
 
 **Error Responses**:
-- **400** — missing or invalid user_id
+- **400** — neither user_id nor username, or both, or one malformed
 - **403** — not on the admin listener, or not from this host
 - **404** — user not found
 
 **Example**:
 ```bash
 ./auth-server --admin GET /api/admin/users/emails - <<'EOF'
-{"user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"}
+{"username": "alice"}
 EOF
 ```
 
@@ -928,6 +930,8 @@ back. Matching is case-insensitive.
 }
 ```
 
+`username` in place of `user_id` names the user too, whatever the account's state.
+
 **Success Response** (200 OK):
 ```json
 {
@@ -936,14 +940,14 @@ back. Matching is case-insensitive.
 ```
 
 **Error Responses**:
-- **400** — missing or invalid user_id, or missing email
+- **400** — neither user_id nor username, or both, or one malformed; or missing email
 - **403** — not on the admin listener, or not from this host
 - **404** — user not found, or the user has no such address (so a typo isn't taken for a removal)
 
 **Example**:
 ```bash
 ./auth-server --admin DELETE /api/admin/users/emails - <<'EOF'
-{"user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", "email": "someone@elsewhere.example"}
+{"username": "alice", "email": "someone@elsewhere.example"}
 EOF
 ```
 

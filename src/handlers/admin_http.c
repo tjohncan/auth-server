@@ -547,11 +547,43 @@ HttpResponse *admin_list_org_admins_handler(const HttpRequest *req) {
 }
 
 /*
+ * The account an operator's request is about: user_id or username, one of the two. By
+ * username it's found whatever its state, since many of these requests are about an
+ * account the operator has deactivated.
+ *
+ * Returns: NULL with out_user_id filled, or the error response
+ */
+static HttpResponse *read_account(db_handle_t *db, const char *body,
+                                  unsigned char *out_user_id) {
+    HttpResponse *bad = NULL;
+    char *user_id_str = read_text_field(body, "user_id", &bad);
+    char *username = bad ? NULL : read_text_field(body, "username", &bad);
+    char validation_error[256];
+    if (!bad && (user_id_str != NULL) == (username != NULL)) {
+        bad = response_json_error(400, "user_id or username required, one of the two");
+    } else if (!bad && user_id_str && hex_to_bytes(user_id_str, out_user_id, 16) != 0) {
+        bad = response_json_error(400, "Invalid user_id format");
+    } else if (!bad && username &&
+               validate_username(username, validation_error, sizeof(validation_error)) != 0) {
+        bad = response_json_error(400, validation_error);
+    } else if (!bad && username) {
+        int found = user_lookup_id_by_username(db, username, 0, out_user_id);
+        if (found != 0) {
+            bad = found > 0 ? response_json_error(404, "User not found")
+                            : response_json_error(500, "Internal server error");  /* logged */
+        }
+    }
+    free(user_id_str);
+    free(username);
+    return bad;
+}
+
+/*
  * Takes a user's admin of an organization away, at once: every org-admin check
- * reads the grant. The user is named by user_id, as the listing gives it, or by
- * username, and found whatever their account's state: a deactivated account keeps
- * its grants and has them again on reactivation, and the operator deactivates
- * first (the compromise steps, an eviction). Idempotent, as granting is.
+ * reads the grant. The user is found whatever their account's state (read_account):
+ * a deactivated account keeps its grants and has them again on reactivation, and
+ * the operator deactivates first (the compromise steps, an eviction). Idempotent,
+ * as granting is.
  */
 HttpResponse *admin_remove_org_admin_handler(const HttpRequest *req) {
     if (!is_localhost(req)) {
@@ -570,42 +602,22 @@ HttpResponse *admin_remove_org_admin_handler(const HttpRequest *req) {
         return response_json_error(400, "Request body required");
     }
 
-    HttpResponse *resp = NULL, *bad = NULL;
-    char *username = read_text_field(req->body, "username", &bad);
-    char *user_id_str = read_text_field(req->body, "user_id", &bad);
-    char *org_code_name = read_text_field(req->body, "org_code_name", &bad);
-    if (bad) {
-        resp = bad;
+    HttpResponse *resp = NULL;
+    char *org_code_name = read_text_field(req->body, "org_code_name", &resp);
+    if (resp) goto cleanup;
+    if (!org_code_name) {
+        resp = response_json_error(400, "org_code_name required");
         goto cleanup;
     }
-    if (!org_code_name || (username != NULL) == (user_id_str != NULL)) {
-        resp = response_json_error(400, "org_code_name, and username or user_id (one of them), "
-                                        "are required");
-        goto cleanup;
-    }
-
     char validation_error[256];
-    if (validate_code_name(org_code_name, validation_error, sizeof(validation_error)) != 0 ||
-        (username &&
-         validate_username(username, validation_error, sizeof(validation_error)) != 0)) {
+    if (validate_code_name(org_code_name, validation_error, sizeof(validation_error)) != 0) {
         resp = response_json_error(400, validation_error);
         goto cleanup;
     }
 
     unsigned char user_id[16];
-    if (user_id_str) {
-        if (hex_to_bytes(user_id_str, user_id, 16) != 0) {
-            resp = response_json_error(400, "Invalid user_id format");
-            goto cleanup;
-        }
-    } else {
-        int found = user_lookup_id_by_username(db, username, 0, user_id);
-        if (found != 0) {
-            resp = found > 0 ? response_json_error(404, "User not found")
-                             : response_json_error(500, "Internal server error");  /* logged */
-            goto cleanup;
-        }
-    }
+    resp = read_account(db, req->body, user_id);
+    if (resp) goto cleanup;
 
     int result = admin_remove_org_admin(db, user_id, org_code_name);
     if (result == 0) {
@@ -627,8 +639,6 @@ HttpResponse *admin_remove_org_admin_handler(const HttpRequest *req) {
     }
 
 cleanup:
-    free(username);
-    free(user_id_str);
     free(org_code_name);
     return resp;
 }
@@ -1227,7 +1237,7 @@ HttpResponse *admin_revoke_organization_key_handler(const HttpRequest *req) {
 
 /*
  * The part the server's user endpoints share: localhost only, and a JSON body
- * naming the user by user_id.
+ * naming the user (read_account).
  *
  * Returns: NULL with *out_db and out_user_id filled, or the error response
  */
@@ -1245,17 +1255,8 @@ static HttpResponse *server_user_request(const HttpRequest *req, db_handle_t **o
         return response_json_error(500, "Internal server error");
     }
 
-    HttpResponse *bad = NULL;
-    char *user_id_str = read_text_field(req->body ? req->body : "", "user_id", &bad);
+    HttpResponse *bad = read_account(db, req->body ? req->body : "", out_user_id);
     if (bad) return bad;
-    if (!user_id_str)
-        return response_json_error(400, "user_id required");
-
-    if (hex_to_bytes(user_id_str, out_user_id, 16) != 0) {
-        free(user_id_str);
-        return response_json_error(400, "Invalid user_id format");
-    }
-    free(user_id_str);
 
     *out_db = db;
     return NULL;
