@@ -105,36 +105,31 @@ static char *read_file(const char *path) {
 }
 
 /*
- * Check if schema is already initialized
- * Looks for the "organization" table as a sentinel
+ * Whether the schema is there already, by its "organization" table: 1 or 0, or -1 if the
+ * query failed
  */
 static int schema_exists(db_handle_t *db, db_type_t type) {
     db_result_t *result = NULL;
-    int exists = 0;
+    int rc = -1;
 
 #ifdef DB_BACKEND_SQLITE
     if (type == DB_TYPE_SQLITE) {
         /* Query SQLite system table */
-        int rc = db_query(db, &result,
+        rc = db_query(db, &result,
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='organization';");
-        if (rc == 0 && db_result_row_count(result) > 0) {
-            exists = 1;
-        }
     }
 #endif
 
 #ifdef DB_BACKEND_POSTGRESQL
     if (type == DB_TYPE_POSTGRESQL) {
         /* Query PostgreSQL system catalog */
-        int rc = db_query(db, &result,
+        rc = db_query(db, &result,
                 "SELECT 1 FROM information_schema.tables "
                 "WHERE table_schema='security' AND table_name='organization';");
-        if (rc == 0 && db_result_row_count(result) > 0) {
-            exists = 1;
-        }
     }
 #endif
 
+    int exists = rc == 0 ? db_result_row_count(result) > 0 : -1;
     if (result) {
         db_result_free(result);
     }
@@ -239,7 +234,12 @@ int db_init_schema(db_handle_t *db, db_type_t type, const char *schema_dir,
 #endif
 
     /* Check if schema already exists */
-    if (schema_exists(db, type)) {
+    int exists = schema_exists(db, type);
+    if (exists < 0) {
+        log_error("Couldn't ask the database whether its schema is there");
+        return -1;
+    }
+    if (exists) {
         log_info("Database schema already initialized");
         return 1;
     }
