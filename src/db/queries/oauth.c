@@ -1704,20 +1704,24 @@ int oauth_access_token_is_active(db_handle_t *db, const char *token) {
 static int revoke_grant(db_handle_t *db, const unsigned char *origin,
                         const unsigned char *code_id,
                         int *out_refresh_revoked, int *out_access_revoked) {
+    /* The code's token, the rotations', and the exchange's, each found by an index of its
+     * own. As one WHERE with an OR of subqueries, PostgreSQL read the whole table. */
     const char *access_sql =
         "UPDATE " TBL_ACCESS_TOKEN " "
         "SET is_revoked = " BOOL_TRUE ", "
         "revoked_at = " NOW ", "
         "updated_at = " NOW " "
-        "WHERE ("
-            "authorization_code_id = " P"2 "
-            "OR refresh_token_id IN ("
-                "SELECT id FROM " TBL_REFRESH_TOKEN " "
-                "WHERE id = " P"1" " OR origin_refresh_token_id = " P"1"
-            ") OR authorization_code_id = ("
-                "SELECT authorization_code_id FROM " TBL_REFRESH_TOKEN " "
-                "WHERE id = " P"1" " LIMIT 1"
-            ")"
+        "WHERE id IN ("
+            "SELECT at1.id FROM " TBL_ACCESS_TOKEN " at1 "
+            "WHERE at1.authorization_code_id = " P"2 "
+            "UNION ALL "
+            "SELECT at2.id FROM " TBL_REFRESH_TOKEN " rt2 "
+            "JOIN " TBL_ACCESS_TOKEN " at2 ON at2.refresh_token_id = rt2.id "
+            "WHERE rt2.id = " P"1 OR rt2.origin_refresh_token_id = " P"1 "
+            "UNION ALL "
+            "SELECT at3.id FROM " TBL_REFRESH_TOKEN " rt3 "
+            "JOIN " TBL_ACCESS_TOKEN " at3 ON at3.authorization_code_id = rt3.authorization_code_id "
+            "WHERE rt3.id = " P"1"
         ") AND is_revoked = " BOOL_FALSE " "
         "RETURNING id";
 
