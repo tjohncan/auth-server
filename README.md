@@ -705,7 +705,7 @@ Each account gets at most five reset links and five sign-in links an hour, and e
 most five verification emails and five invitations, whoever asks. The caps keep the server from
 filling a stranger's mailbox, and the price is that anyone who knows an address can spend them.
 Reset links live an hour by default, as long as they count, so whenever that cap refuses one,
-five that work are in the mailbox. Sign-in links live ten minutes, so five asked for at once
+five that work are in the mailbox, unless a new password has voided them since. Sign-in links live ten minutes, so five asked for at once
 leave none that work for the rest of the hour, while the page says one was sent, as it says for
 any address. A deployment that relies on them can set `passwordless_login_token_ttl_seconds` to
 3600. An account that holds an address nobody has verified can spend its verification emails
