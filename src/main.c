@@ -396,8 +396,12 @@ static void signal_handler(int signum) {
  * default action would. A handler all the same: as process 1, which the server is in its
  * container, it's sent only the signals it handles, and the kernel drops the rest. What it
  * was doing, a maintenance run or the start, is a transaction, so ending there undoes it.
+ *
+ * It dies of the signal where it can, rather than exit: a shell script that ran it stops at
+ * Ctrl-C only if the signal is what ended the program, and goes on to its next line if not.
  */
 static void stop_now(int signum) {
+    raise(signum);  /* ends the process, unless it's process 1 */
     _exit(128 + signum);
 }
 
@@ -419,7 +423,8 @@ static void handle_stop_signals(void (*handler)(int)) {
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
+    /* For stop_now's raise: the default action back in place, and the signal not held */
+    sa.sa_flags = handler == stop_now ? (int)(SA_RESETHAND | SA_NODEFER) : 0;
 
     if (sigaction(SIGINT, &sa, NULL) == -1) {
         log_warn("Failed to install SIGINT handler");
