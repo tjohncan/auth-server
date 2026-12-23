@@ -773,13 +773,13 @@ class OAuthClient {
     async fetchWithToken(url, options = {}) {
         let tokens = await this._ensureFreshTokens();
 
-        const response = await fetch(url, {
-            ...options,
-            headers: {
-                ...options.headers,
-                'Authorization': `Bearer ${tokens.access_token}`
-            }
-        });
+        /* The caller's headers in any form fetch takes them: an object, a Headers, or pairs */
+        const send = () => {
+            const headers = new Headers(options.headers);
+            headers.set('Authorization', `Bearer ${tokens.access_token}`);
+            return fetch(url, { ...options, headers });
+        };
+        const response = await send();
 
         /* Retry once on 401 — the token may have been revoked server-side between the
          * expiry check and the request.
@@ -792,13 +792,7 @@ class OAuthClient {
          * to know this retry is not stream-safe. */
         if (response.status === 401 && tokens.refresh_token) {
             tokens = await this.refreshAccessToken();
-            return fetch(url, {
-                ...options,
-                headers: {
-                    ...options.headers,
-                    'Authorization': `Bearer ${tokens.access_token}`
-                }
-            });
+            return send();
         }
 
         return response;
