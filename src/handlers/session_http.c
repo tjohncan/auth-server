@@ -191,6 +191,7 @@ HttpResponse *login_handler(const HttpRequest *req) {
     /* Authenticate and create session */
     char *session_token = NULL;
     long long user_pin = 0;
+    int require_mfa = 0;
 
     int rc = session_authenticate_and_create(
         db, username, password,
@@ -198,7 +199,8 @@ HttpResponse *login_handler(const HttpRequest *req) {
         http_request_get_user_agent(req),  /* user_agent */
         g_config->session_ttl_seconds,
         &session_token,
-        &user_pin
+        &user_pin,
+        &require_mfa
     );
 
     free(username);
@@ -219,18 +221,12 @@ HttpResponse *login_handler(const HttpRequest *req) {
              "%s=%s; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=%d",
              SESSION_COOKIE_NAME, session_token, g_config->session_ttl_seconds);
 
-    /* Get user profile to check MFA preference */
-    user_profile_t profile;
-    if (user_get_profile(db, user_pin, &profile) != 0) {
-        cleanse_free(session_token);
-        OPENSSL_cleanse(cookie_header, sizeof(cookie_header));
-        return response_json_error(500, "Failed to retrieve user profile");
-    }
-
-    /* Check if user has MFA configured */
+    /* The methods to choose from, read only when a second factor is required: anyone
+       else is signed in already, enrolled or not, and their TOTP secrets needn't leave
+       the database */
     mfa_method_t *mfa_methods = NULL;
     int mfa_count = 0;
-    if (mfa_method_list(db, user_pin, 1, &mfa_methods, &mfa_count) != 0) {
+    if (require_mfa && mfa_method_list(db, user_pin, 1, &mfa_methods, &mfa_count) != 0) {
         cleanse_free(session_token);
         OPENSSL_cleanse(cookie_header, sizeof(cookie_header));
         return response_json_error(500, "Failed to retrieve MFA methods");
@@ -238,7 +234,7 @@ HttpResponse *login_handler(const HttpRequest *req) {
 
     /* Build JSON response body */
     HttpResponse *resp;
-    if (profile.require_mfa && mfa_count > 0) {
+    if (mfa_count > 0) {
         JsonBuf *jb = jsonbuf_new(2048 + mfa_count * 256);
         jsonbuf_appendf(jb, "{\"message\":\"Login successful\","
                         "\"mfa_required\":true,\"mfa_methods\":[");
@@ -257,7 +253,6 @@ HttpResponse *login_handler(const HttpRequest *req) {
         free(mfa_methods);
         resp = jsonbuf_to_response(jb, 200);
     } else {
-        OPENSSL_cleanse(mfa_methods, mfa_count * sizeof(*mfa_methods));
         free(mfa_methods);
         resp = response_json_ok("{\"message\":\"Login successful\"}");
     }

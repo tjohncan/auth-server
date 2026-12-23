@@ -383,7 +383,7 @@ int user_create(db_handle_t *db, const char *username,
 
 int user_verify_password(db_handle_t *db, const char *username,
                          const char *password, long long *out_pin,
-                         unsigned char *out_id) {
+                         unsigned char *out_id, int *out_require_mfa) {
     if (!db || !username || !password) {
         log_error("Invalid arguments to user_verify_password");
         return -1;
@@ -399,7 +399,7 @@ int user_verify_password(db_handle_t *db, const char *username,
     }
 
     const char *sql =
-        "SELECT pin, id, salt, hash_iterations, secret_hash FROM " TBL_USER_ACCOUNT " "
+        "SELECT pin, id, salt, hash_iterations, secret_hash, require_mfa FROM " TBL_USER_ACCOUNT " "
         "WHERE username_hash = " P"1 AND is_active = " BOOL_TRUE " "
         "AND secret_hash IS NOT NULL "
         "LIMIT 1";
@@ -431,6 +431,7 @@ int user_verify_password(db_handle_t *db, const char *username,
     const char *salt_ptr = (const char *)db_column_text(stmt, 2);
     int iterations = db_column_int(stmt, 3);
     const char *hash_ptr = (const char *)db_column_text(stmt, 4);
+    int require_mfa = db_column_int(stmt, 5);
 
     if (!id || id_len != 16 || !salt_ptr || !hash_ptr) {
         log_error("NULL or malformed fields in user_account");
@@ -458,13 +459,16 @@ int user_verify_password(db_handle_t *db, const char *username,
     OPENSSL_cleanse(salt, sizeof(salt));
     OPENSSL_cleanse(hash, sizeof(hash));
 
-    /* If password valid, return pin and id if requested */
+    /* If password valid, return what was requested */
     if (valid == 1) {
         if (out_pin != NULL) {
             *out_pin = pin;
         }
         if (out_id != NULL) {
             memcpy(out_id, user_id, 16);
+        }
+        if (out_require_mfa != NULL) {
+            *out_require_mfa = require_mfa;
         }
     }
 
@@ -473,7 +477,7 @@ int user_verify_password(db_handle_t *db, const char *username,
 
 int user_verify_password_by_email(db_handle_t *db, const char *email,
                                    const char *password, long long *out_pin,
-                                   unsigned char *out_id) {
+                                   unsigned char *out_id, int *out_require_mfa) {
     if (!db || !email || !password) {
         log_error("Invalid arguments to user_verify_password_by_email");
         return -1;
@@ -489,7 +493,7 @@ int user_verify_password_by_email(db_handle_t *db, const char *email,
     }
 
     const char *sql =
-        "SELECT ua.pin, ua.id, ua.salt, ua.hash_iterations, ua.secret_hash "
+        "SELECT ua.pin, ua.id, ua.salt, ua.hash_iterations, ua.secret_hash, ua.require_mfa "
         "FROM " TBL_USER_EMAIL " ue "
         "JOIN " TBL_USER_ACCOUNT " ua ON ua.pin = ue.user_account_pin "
         "WHERE ue.email_hash = " P"1 AND ue.is_verified = " BOOL_TRUE " "
@@ -524,6 +528,7 @@ int user_verify_password_by_email(db_handle_t *db, const char *email,
     const char *salt_ptr = (const char *)db_column_text(stmt, 2);
     int iterations = db_column_int(stmt, 3);
     const char *hash_ptr = (const char *)db_column_text(stmt, 4);
+    int require_mfa = db_column_int(stmt, 5);
 
     if (!id || id_len != 16 || !salt_ptr || !hash_ptr) {
         log_error("NULL or malformed fields in user_account (email login)");
@@ -556,6 +561,9 @@ int user_verify_password_by_email(db_handle_t *db, const char *email,
         }
         if (out_id != NULL) {
             memcpy(out_id, user_id, 16);
+        }
+        if (out_require_mfa != NULL) {
+            *out_require_mfa = require_mfa;
         }
     }
 

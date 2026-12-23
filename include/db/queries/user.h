@@ -91,14 +91,16 @@ int user_create(db_handle_t *db, const char *username,
  *   password - Plaintext password to verify
  *   out_pin  - Output: User PIN (optional, can be NULL)
  *   out_id   - Output: User ID (16-byte UUID, optional, can be NULL)
+ *   out_require_mfa - Output: whether the user requires a second factor
+ *                     (optional, can be NULL)
  *
- * Returns: 1 if password valid (and sets out_pin/out_id if provided),
+ * Returns: 1 if password valid (and sets each output if provided),
  *          0 if invalid,
  *          -1 on error
  */
 int user_verify_password(db_handle_t *db, const char *username,
                          const char *password, long long *out_pin,
-                         unsigned char *out_id);
+                         unsigned char *out_id, int *out_require_mfa);
 
 /*
  * Verify user password by verified email
@@ -112,7 +114,7 @@ int user_verify_password(db_handle_t *db, const char *username,
  */
 int user_verify_password_by_email(db_handle_t *db, const char *email,
                                    const char *password, long long *out_pin,
-                                   unsigned char *out_id);
+                                   unsigned char *out_id, int *out_require_mfa);
 
 /*
  * Make user an admin of organization

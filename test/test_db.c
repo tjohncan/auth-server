@@ -175,13 +175,13 @@ static int test_storage_at_rest(const config_t *config) {
     /* 2. Login finds the user through the blind index, whatever the case, and
        the password verifies only as itself */
     long long user_pin = 0;
-    if (user_verify_password(sdb, "alice", "correct horse", &user_pin, NULL) != 1 ||
-        user_verify_password(sdb, "ALICE", "correct horse", NULL, NULL) != 1) {
+    if (user_verify_password(sdb, "alice", "correct horse", &user_pin, NULL, NULL) != 1 ||
+        user_verify_password(sdb, "ALICE", "correct horse", NULL, NULL, NULL) != 1) {
         log_error("Storage: login by username failed");
         goto done;
     }
-    if (user_verify_password(sdb, "Alice", "correct horsE", NULL, NULL) != 0 ||
-        user_verify_password(sdb, "Alicia", "correct horse", NULL, NULL) != 0) {
+    if (user_verify_password(sdb, "Alice", "correct horsE", NULL, NULL, NULL) != 0 ||
+        user_verify_password(sdb, "Alicia", "correct horse", NULL, NULL, NULL) != 0) {
         log_error("Storage: a wrong password or an unknown username verified");
         goto done;
     }
@@ -1506,14 +1506,14 @@ static int test_rehash(const config_t *config) {
     /* 2. Under another method, at an iteration count within the range: signs in,
           and is stored under the configured method; signing in again stores nothing */
     if (plant_hash(sdb, "user_account", 1, "pbkdf2-sha256", 1, "a password") != 0 ||
-        user_verify_password(sdb, "rehash", "a password", NULL, NULL) != 1 ||
+        user_verify_password(sdb, "rehash", "a password", NULL, NULL, NULL) != 1 ||
         stored_method(sdb, "user_account", 1, seen, sizeof(seen)) != 0 ||
         strcmp(seen, "argon2id/1") != 0) {
         log_error("Re-hash: a password under another method wasn't stored again (%s)", seen);
         goto done;
     }
     if (read_stored_value(sdb, hash_sql, before, sizeof(before)) != 0 ||
-        user_verify_password(sdb, "rehash", "a password", NULL, NULL) != 1 ||
+        user_verify_password(sdb, "rehash", "a password", NULL, NULL, NULL) != 1 ||
         read_stored_value(sdb, hash_sql, after, sizeof(after)) != 0 || strcmp(before, after) != 0) {
         log_error("Re-hash: a password within the configured settings was stored again");
         goto done;
@@ -1530,7 +1530,7 @@ static int test_rehash(const config_t *config) {
 
     /* 3. The same method at an iteration count outside the range: stored again */
     if (plant_hash(sdb, "user_account", 1, "argon2id", 2, "a password") != 0 ||
-        user_verify_password(sdb, "rehash", "a password", NULL, NULL) != 1 ||
+        user_verify_password(sdb, "rehash", "a password", NULL, NULL, NULL) != 1 ||
         stored_method(sdb, "user_account", 1, seen, sizeof(seen)) != 0 ||
         strcmp(seen, "argon2id/1") != 0) {
         log_error("Re-hash: a password at iterations outside the range wasn't stored again (%s)",
@@ -1543,7 +1543,7 @@ static int test_rehash(const config_t *config) {
           label fails, changing nothing */
     if (plant_hash(sdb, "user_account", 1, "pbkdf2-sha256", 1000, "a password") != 0 ||
         read_stored_value(sdb, hash_sql, before, sizeof(before)) != 0 ||
-        user_verify_password(sdb, "rehash", "not the password", NULL, NULL) != 0 ||
+        user_verify_password(sdb, "rehash", "not the password", NULL, NULL, NULL) != 0 ||
         read_stored_value(sdb, hash_sql, after, sizeof(after)) != 0 || strcmp(before, after) != 0) {
         log_error("Re-hash: a wrong password stored something");
         goto done;
@@ -1552,7 +1552,7 @@ static int test_rehash(const config_t *config) {
         db_execute_direct(sdb, "UPDATE user_account SET secret_hash = "
                                "substr(secret_hash, instr(secret_hash, '$') + 1) WHERE pin = 1") != 0 ||
         read_stored_value(sdb, hash_sql, before, sizeof(before)) != 0 ||
-        user_verify_password(sdb, "rehash", "a password", NULL, NULL) != -1 ||
+        user_verify_password(sdb, "rehash", "a password", NULL, NULL, NULL) != -1 ||
         read_stored_value(sdb, hash_sql, after, sizeof(after)) != 0 || strcmp(before, after) != 0) {
         log_error("Re-hash: a hash with no label didn't fail, or changed");
         goto done;
@@ -1901,9 +1901,9 @@ static int test_rekey(const config_t *config) {
     passwordless_login_lookup_t link;
     mfa_method_t method;
     char opened[64];
-    if (user_verify_password(sdb, "ALICE", "a password", NULL, NULL) != 1 ||
-        user_verify_password_by_email(sdb, "alice@EXAMPLE.com", "a password", NULL, NULL) != 1 ||
-        user_verify_password_by_email(sdb, "BOB@example.com", "a password", NULL, NULL) != 1) {
+    if (user_verify_password(sdb, "ALICE", "a password", NULL, NULL, NULL) != 1 ||
+        user_verify_password_by_email(sdb, "alice@EXAMPLE.com", "a password", NULL, NULL, NULL) != 1 ||
+        user_verify_password_by_email(sdb, "BOB@example.com", "a password", NULL, NULL, NULL) != 1) {
         log_error("Re-key: a username or address isn't found under the new key");
         goto done;
     }
