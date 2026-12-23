@@ -2357,31 +2357,17 @@ HttpResponse *userinfo_handler(const HttpRequest *req) {
         return response_bearer_error(NULL, "Bearer token required");
     }
 
-    /* Get signing keys for JWT verification */
     db_handle_t *db = db_pool_get_connection();
     if (!db) {
         log_error("Failed to get database connection for userinfo");
         return response_json_error(500, "Internal server error");
     }
 
-    signing_key_t *key = NULL;
-    if (signing_key_get_or_rotate(db, SIGNING_KEY_ACCESS_TOKEN, &key) != 0) {
-        log_error("Failed to get signing key for userinfo");
-        return response_json_error(500, "Internal server error");
-    }
-
-    /* Verify and decode the JWT */
-    jwt_claims_t claims;
-    if (jwt_decode_es256(token, key->current_public_key,
-                         key->prior_public_key, &claims) != 0) {
-        signing_key_free(key);
-        return response_bearer_error("invalid_token", "Invalid or expired token");
-    }
-    signing_key_free(key);
-
-    /* Signature and exp are now verified, but a self-contained JWT cannot carry
-     * revocation state — consult the token record so /revoke and replay-chain
-     * revocation are honored here as they are at /introspect. The user comes with it.
+    /* One lookup says whether the token is live, as at /introspect, and whose it is. Its
+     * signature isn't checked, because there's nothing left for that to say: the row is
+     * found by the SHA-256 of the whole token, signature included, and only issuing one
+     * makes a row. A token that's found is one this server signed, unchanged, and any other
+     * isn't found. The signature is for resource servers, which have no row to look at.
      *
      * Distinguish "token is dead" from "we could not tell": a transient database
      * error must not answer 401, or a well-behaved client would discard a

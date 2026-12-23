@@ -136,7 +136,7 @@ Cryptographic primitives for OAuth2 security.
     again when next verified.
 - **SHA-256** (`sha256.c`, `include/crypto/sha256.h`) - SHA-256 hashing for token storage (sessions, auth codes, refresh/access tokens)
 - **HMAC** (`hmac.c`, `include/crypto/hmac.h`) - HMAC-SHA256 for JWT signatures and token validation. Timing-safe comparison.
-- **JWT** (`jwt.c`, `include/crypto/jwt.h`) - HS256/ES256 JWT encoding/decoding for OAuth2 tokens with expiration checking
+- **JWT** (`jwt.c`, `include/crypto/jwt.h`) - ES256 access tokens, signed here and verified by resource servers; HS256 authorization codes, signed and verified here
 - **Signing Keys** (`signing_keys.c`, `include/crypto/signing_keys.h`) - Automatic key rotation management for JWTs. 
     HMAC secrets for auth requests, ES256 keypairs for access tokens.
 - **Encrypt** (`encrypt.c`, `include/crypto/encrypt.h`) - AES-256-GCM field encryption and HMAC-SHA256 blind indexing 
@@ -324,12 +324,12 @@ Manages cryptographic signing keys for JWTs with automatic rotation.
     - A signing key that won't open while the users do was sealed under another key: rows
       copied in from another deployment, say. The error names both tables. Deleting the rows
       in both regenerates the keys on next use, and refresh tokens and sessions survive that.
-      Outstanding access tokens stop verifying against the published keys and at
-      `/userinfo`, but `/introspect` reports them active until they expire, so deleting the
-      rows is no way to retire leaked tokens: revoke them, or deactivate the user.
+      Outstanding access tokens stop verifying against the published keys, but
+      `/introspect` and `/userinfo`, which look a token up, take them until they expire, so
+      deleting the rows is no way to retire leaked tokens: revoke them, or deactivate the user.
     - With no users yet, a signing key that won't open could be either, and the error says so.
 - A signing key is never silently regenerated: one that won't decrypt while the server runs
-    stops token issuance, `/userinfo` and the JWKS endpoint with the same error. `/introspect`
+    stops token issuance and the JWKS endpoint with the same error. `/introspect`, `/userinfo`
     and `/revoke` don't use the keys and keep working.
 
 **Rotation:**
@@ -339,14 +339,17 @@ Manages cryptographic signing keys for JWTs with automatic rotation.
 - **Grace period**: Prior keys retained to validate tokens issued before rotation
 
 ### JWT Implementation (`crypto/jwt.c`)
-Generates and verifies JWTs for OAuth2 access tokens.
+Signs OAuth2 access tokens, and signs and verifies authorization codes. The server doesn't
+verify an access token given back to it: `/introspect`, `/userinfo` and `/revoke` look it up by
+the SHA-256 of the whole token, signature included, which only issuing it stores.
 
 **Algorithms:**
 - **HS256** (HMAC-SHA256): For internal auth request JWTs
 - **ES256** (ECDSA P-256): For OAuth2 access tokens
 
 **Configuration:**
-- `jwt_clock_skew_seconds`: Clock skew tolerance for token expiration (default: 0 for strict validation)
+- `jwt_clock_skew_seconds`: How far past its expiry, by this server's clock, an authorization
+  code is still taken: for several servers whose clocks drift apart (default 0)
 
 **Access Token (ES256 JWT):**
 ```

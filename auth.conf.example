@@ -194,9 +194,10 @@ max_access_token_ttl_seconds = 5097600
 client_id_documents = false
 
 # JWT clock skew tolerance (in seconds)
-# Allows tokens to be accepted if expired within this tolerance window
+# How far past its expiry, by this server's clock, an authorization code is still taken: for
+# several servers whose clocks drift apart. The database's record of the code expires on time
+# whatever this says.
 # Default: 0 (strict validation, recommended for single-server deployments)
-# Increase for distributed systems with potential clock drift
 jwt_clock_skew_seconds = 0
 
 # Database Cleaner - Background thread for purging old data

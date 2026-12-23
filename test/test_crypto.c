@@ -14,10 +14,42 @@
 #include <openssl/pem.h>
 #include <openssl/bio.h>
 #include <openssl/ec.h>
+#include <openssl/ecdsa.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+
+/*
+ * Check an access token as a resource server does, by the public key alone: the signature is
+ * R and S, 32 bytes each (RFC 7518 Section 3.4). Returns 1 if it holds, with the claims'
+ * JSON in out.
+ */
+static int es256_verifies(const char *token, const char *public_pem, char *out, size_t size) {
+    const char *dot1 = strchr(token, '.');
+    const char *dot2 = dot1 ? strchr(dot1 + 1, '.') : NULL;
+    unsigned char raw[64], *der = NULL;
+    if (!dot2 || crypto_base64url_decode(dot2 + 1, strlen(dot2 + 1), raw, sizeof(raw)) != 64) return 0;
+    int n = crypto_base64url_decode(dot1 + 1, (size_t)(dot2 - dot1 - 1), (unsigned char *)out, size - 1);
+    if (n <= 0) return 0;
+    out[n] = '\0';
+
+    ECDSA_SIG *sig = ECDSA_SIG_new();
+    ECDSA_SIG_set0(sig, BN_bin2bn(raw, 32, NULL), BN_bin2bn(raw + 32, 32, NULL));
+    int der_len = i2d_ECDSA_SIG(sig, &der);
+    BIO *bio = BIO_new_mem_buf(public_pem, -1);
+    EVP_PKEY *key = PEM_read_bio_PUBKEY(bio, NULL, NULL, NULL);
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    int holds = der_len > 0 && EVP_DigestVerifyInit(ctx, NULL, EVP_sha256(), NULL, key) == 1 &&
+                EVP_DigestVerify(ctx, der, (size_t)der_len, (const unsigned char *)token,
+                                 (size_t)(dot2 - token)) == 1;
+    EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(key);
+    BIO_free(bio);
+    OPENSSL_free(der);
+    ECDSA_SIG_free(sig);
+    return holds;
+}
 
 int main(void) {
     log_init(LOG_INFO);
@@ -685,116 +717,31 @@ int main(void) {
         log_info("ES256 kid in header: PASS\n");
     }
 
-    /* ES256 JWT decoding with current key */
-    log_info("Test: ES256 JWT decoding and verification");
-    jwt_claims_t es256_decoded = {0};
-
-    if (jwt_decode_es256(es256_token, current_public_pem, NULL, &es256_decoded) != 0) {
-        log_error("ES256 JWT decoding failed");
-        free(current_private_pem);
-        free(current_public_pem);
-        return 1;
+    /* A resource server has the published key and the token, and nothing else */
+    log_info("Test: an ES256 token verifies by the public key, and holds its claims");
+    char claims_json[2048];
+    int good = es256_verifies(es256_token, current_public_pem, claims_json, sizeof(claims_json));
+    static const char *const es256_wants[] = {
+        "\"iss\":\"https://auth.example.com\"", "\"sub\":\"789\"", "\"aud\":\"456\"",
+        "\"scope\":\"read write\"", "\"client_id\":\"123\"" };
+    for (size_t i = 0; i < sizeof(es256_wants) / sizeof(es256_wants[0]); i++) {
+        good = good && strstr(claims_json, es256_wants[i]);
     }
 
-    /* Verify claims match */
-    if (strcmp(es256_decoded.sub, es256_claims.sub) != 0 ||
-        strcmp(es256_decoded.aud, es256_claims.aud) != 0 ||
-        strcmp(es256_decoded.scope, es256_claims.scope) != 0 ||
-        strcmp(es256_decoded.client_id, es256_claims.client_id) != 0) {
-        log_error("ES256 decoded claims don't match original");
-        free(current_private_pem);
-        free(current_public_pem);
-        return 1;
-    }
-
-    log_info("Decoded ES256 claims:");
-    log_info("  sub: %s", es256_decoded.sub);
-    log_info("  aud: %s", es256_decoded.aud);
-    log_info("  scope: %s", es256_decoded.scope);
-    log_info("  client_id: %s", es256_decoded.client_id);
-    log_info("ES256 decoding with current key: PASS\n");
-
-    /* ES256 JWT with prior key fallback (simulate rotation) */
-    log_info("Test: ES256 JWT with prior key fallback");
-
-    /* Token was signed with current_private_pem, now make it the "prior" key */
-    char *prior_public_pem = current_public_pem;
-
-    /* Generate new "current" key */
-    ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
-    EVP_PKEY_keygen_init(ctx);
-    EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx, NID_X9_62_prime256v1);
-    EVP_PKEY *new_pkey = NULL;
-    EVP_PKEY_keygen(ctx, &new_pkey);
-    EVP_PKEY_CTX_free(ctx);
-
-    BIO *new_pub_bio = BIO_new(BIO_s_mem());
-    PEM_write_bio_PUBKEY(new_pub_bio, new_pkey);
-    char *new_pub_pem_data = NULL;
-    long new_pub_len = BIO_get_mem_data(new_pub_bio, &new_pub_pem_data);
-    char *new_current_public_pem = malloc(new_pub_len + 1);
-    memcpy(new_current_public_pem, new_pub_pem_data, new_pub_len);
-    new_current_public_pem[new_pub_len] = '\0';
-    BIO_free(new_pub_bio);
-    EVP_PKEY_free(new_pkey);
-
-    /* Try to verify old token with new current key + prior key fallback */
-    jwt_claims_t fallback_decoded = {0};
-    if (jwt_decode_es256(es256_token, new_current_public_pem, prior_public_pem,
-                         &fallback_decoded) != 0) {
-        log_error("ES256 JWT prior key fallback failed");
-        free(current_private_pem);
-        free(prior_public_pem);
-        free(new_current_public_pem);
-        return 1;
-    }
-
-    log_info("Old token verified with prior key: PASS\n");
-
-    /* ES256 JWT with wrong public key */
-    log_info("Test: ES256 JWT with wrong public key");
-    jwt_claims_t wrong_key_decoded = {0};
-
-    /* Try to verify with only the new key (no prior key) - should fail */
-    if (jwt_decode_es256(es256_token, new_current_public_pem, NULL,
-                         &wrong_key_decoded) == 0) {
-        log_error("ES256 JWT accepted with wrong public key!");
-        free(current_private_pem);
-        free(prior_public_pem);
-        free(new_current_public_pem);
-        return 1;
-    }
-
-    log_info("Wrong public key correctly rejected: PASS\n");
-
-    /* ES256 JWT tampered token detection */
-    log_info("Test: ES256 JWT tampered token detection");
+    /* And one with a byte of its payload changed doesn't */
     char tampered_es256[JWT_MAX_TOKEN_LENGTH];
     strcpy(tampered_es256, es256_token);
-
-    /* Tamper with payload */
-    char *es256_payload_start = strchr(tampered_es256, '.') + 1;
-    char *es256_payload_end = strchr(es256_payload_start, '.');
-    if (es256_payload_end > es256_payload_start) {
-        es256_payload_start[0] = (es256_payload_start[0] == 'A') ? 'B' : 'A';
-    }
-
-    jwt_claims_t tampered_es256_decoded = {0};
-    if (jwt_decode_es256(tampered_es256, current_public_pem, NULL,
-                         &tampered_es256_decoded) == 0) {
-        log_error("Tampered ES256 JWT was accepted!");
-        free(current_private_pem);
-        free(prior_public_pem);
-        free(new_current_public_pem);
+    char *es256_payload = strchr(tampered_es256, '.') + 1;
+    es256_payload[4] = es256_payload[4] == 'A' ? 'B' : 'A';
+    char tampered_json[2048];
+    int changed = es256_verifies(tampered_es256, current_public_pem, tampered_json, sizeof(tampered_json));
+    free(current_private_pem);
+    free(current_public_pem);
+    if (!good || changed) {
+        log_error("An ES256 token as issued verified: %d; one changed: %d", good, changed);
         return 1;
     }
-
-    log_info("Tampered ES256 token correctly rejected: PASS\n");
-
-    /* Cleanup */
-    free(current_private_pem);
-    free(prior_public_pem);
-    free(new_current_public_pem);
+    log_info("Verified by the public key: PASS\n");
 
     /* ====================================================================
      * TOTP Tests

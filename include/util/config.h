@@ -97,7 +97,7 @@ typedef struct {
     int client_id_documents;
 
     /* JWT settings */
-    int jwt_clock_skew_seconds;  /* Clock skew tolerance for JWT validation (default 0) */
+    int jwt_clock_skew_seconds;  /* Clock skew tolerance for authorization codes (default 0) */
 
     /* Invitation token TTL (not gated by EMAIL_SUPPORT — RS provisioning always needs this) */
     int invitation_token_ttl_seconds;  /* How long invitation tokens are valid (default 72 hours) */

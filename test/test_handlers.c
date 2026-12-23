@@ -691,6 +691,32 @@ static int test_authorization_code_flow(void) {
     }
     reply_free(&r);
     if (userinfo_status(access) != 200) FAIL("a fresh access token is refused at /userinfo");
+
+    /* /userinfo knows a token by the hash of all of it, so nothing in one can be changed:
+       not whom it's for, nor the signature, nor how it says it's signed */
+    char header_part[512], payload[1024], forged[3][2048];
+    const char *dot1 = strchr(access, '.'), *dot2 = dot1 ? strchr(dot1 + 1, '.') : NULL;
+    int payload_len = dot2 ? crypto_base64url_decode(dot1 + 1, (size_t)(dot2 - dot1 - 1),
+                                                     (unsigned char *)payload, sizeof(payload) - 1) : -1;
+    if (payload_len <= 0) FAIL("the access token isn't a JWT");
+    payload[payload_len] = '\0';
+    char *sub = strstr(payload, "\"sub\":\"");
+    if (!sub) FAIL("the access token has no sub");
+    memset(sub + 7, 'a', 32);  /* someone else's */
+    char payload_enc[1400];
+    crypto_base64url_encode((unsigned char *)payload, (size_t)payload_len, payload_enc, sizeof(payload_enc));
+    snprintf(forged[0], sizeof(forged[0]), "%.*s.%s%s", (int)(dot1 - access), access, payload_enc, dot2);
+    snprintf(forged[1], sizeof(forged[1]), "%s", access);
+    char *middle = forged[1] + (dot2 - access) + 40;
+    *middle = *middle == 'A' ? 'B' : 'A';
+    crypto_base64url_encode((const unsigned char *)"{\"alg\":\"none\"}", 14, header_part, sizeof(header_part));
+    snprintf(forged[2], sizeof(forged[2]), "%s%.*s.", header_part, (int)(dot2 - dot1), dot1);
+    for (int i = 0; i < 3; i++) {
+        int answered = userinfo_status(forged[i]);
+        if (answered != 401) FAIL("/userinfo answered %d to forged token %d", answered, i);
+    }
+    printf("✓ /userinfo refuses a token with its subject, signature or algorithm changed\n");
+
     /* An authentication scheme and a media type have no case (RFC 9110), and a longer
        type isn't the one it begins with */
     char header[4096];

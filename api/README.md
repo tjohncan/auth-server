@@ -2153,9 +2153,9 @@ curl -X POST http://localhost:8080/introspect \
 
 OpenID Connect UserInfo endpoint (OIDC Core Section 5.3). Returns claims about the authenticated user.
 
-**Security**: Bearer token authentication. The access token (ES256 JWT) must be provided in the Authorization header. The token is verified against the server's current (and prior) signing keys.
+**Security**: Bearer token authentication. The access token must be provided in the Authorization header.
 
-Signature and expiry are verified from the JWT itself, but a self-contained token cannot carry revocation state — so the token record is also consulted. A token revoked via `POST /revoke`, auto-revoked by replay-chain revocation, whose user, client, resource server or client's organization has since been deactivated, or whose client or user has since been unlinked, is rejected here immediately rather than remaining usable until `exp`. This applies the same liveness predicate as `POST /introspect`.
+The token is looked up as `POST /introspect` looks one up, by the hash of all of it, so only a token this server issued, unchanged, is found, and the same conditions apply. One that has expired, been revoked via `POST /revoke` or by replay-chain revocation, whose user, client, resource server or client's organization has since been deactivated, or whose client or user has since been unlinked, is rejected here immediately rather than remaining usable until `exp`.
 
 **Who can call it**: any holder of a live access token for the user, whatever the token's resource server or scopes. That's the client it was issued to, and any resource server the client sends it to. This is a first-party identity provider (README.md, "Deliberate Tradeoffs"): every resource server is registered by an org admin of this deployment, so one that receives a user's token is trusted with that user's identity. Looking users up through `/api/rs/users` still needs `allow_user_provisioning`; reading the identity of a user whose token it holds doesn't.
 

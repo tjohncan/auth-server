@@ -7,8 +7,9 @@
 /*
  * JWTs (JSON Web Tokens)
  *
- * Access tokens are ES256 (ECDSA P-256) JWTs, jwt_encode_es256 and
- * jwt_decode_es256, which resource servers can check against the server's JWKS.
+ * Access tokens are ES256 (ECDSA P-256) JWTs, jwt_encode_es256, which resource servers can
+ * check against the server's JWKS. The server doesn't decode them: it knows its own by the
+ * hash of the whole token (oauth_access_token_user, oauth_introspect_token).
  * Authorization codes are HS256 (HMAC-SHA256) JWTs, jwt_encode_auth_request and
  * jwt_decode_auth_request: the server's own, which only it checks, under a secret
  * it keeps.
@@ -72,31 +73,6 @@ int jwt_encode_es256(const jwt_claims_t *claims,
                      const char *private_key_pem,
                      const char *kid,
                      char *out_token, size_t token_len);
-
-/*
- * Decode and verify a JWT access token with ES256 (ECDSA P-256)
- *
- * Parses JWT, validates ES256 signature, checks expiration, extracts claims.
- * Tries current public key first, falls back to prior key if signature fails.
- *
- * Parameters:
- *   token               - JWT string to decode
- *   current_public_pem  - Current public key in PEM format
- *   prior_public_pem    - Prior public key in PEM format (NULL if none)
- *   out_claims          - Output buffer for decoded claims
- *
- * Returns: 0 on success (token valid), negative on error/invalid/expired
- *
- * Example:
- *   jwt_claims_t claims;
- *   if (jwt_decode_es256(token, current_pub, prior_pub, &claims) == 0) {
- *       // Token valid, use claims.sub, claims.scope, etc.
- *   }
- */
-int jwt_decode_es256(const char *token,
-                     const char *current_public_pem,
-                     const char *prior_public_pem,
-                     jwt_claims_t *out_claims);
 
 /* ============================================================================
  * Authorization Request JWTs (Stateless Authorization Codes)

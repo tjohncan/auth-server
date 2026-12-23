@@ -235,9 +235,9 @@ static int seal_key_material(const char *plaintext, char *out, size_t out_size) 
 /* Returns a heap copy of the plaintext (caller cleanses and frees), or NULL. */
 static char *open_key_material(const char *stored, const char *table, const char *column) {
     if (strncmp(stored, SIGNING_KEY_SEALED_PREFIX, SIGNING_KEY_SEALED_PREFIX_LEN) != 0) {
-        log_error("Signing key %s.%s is stored unencrypted (no e1: prefix). Token issuance, "
-                  "/userinfo and JWKS will fail until it is removed: delete the rows in %s "
-                  "and %s; new keys are generated on next use.",
+        log_error("Signing key %s.%s is stored unencrypted (no e1: prefix). Token issuance and "
+                  "JWKS will fail until it is removed: delete the rows in %s and %s; new keys "
+                  "are generated on next use.",
                   table, column, TBL_ACCESS_TOKEN_SIGNING, TBL_AUTH_REQUEST_SIGNING);
         return NULL;
     }
@@ -245,9 +245,9 @@ static char *open_key_material(const char *stored, const char *table, const char
     char plaintext[ENCRYPT_FIELD_MAX_LENGTH + 1];
     if (decrypt_field(stored + SIGNING_KEY_SEALED_PREFIX_LEN, plaintext, sizeof(plaintext)) != 0) {
         log_error("Signing key %s.%s cannot be decrypted: encryption_key is not the one that "
-                  "stored it. Restore that key: until then token issuance, /userinfo and JWKS "
-                  "fail, and so does sign-in, which needs it too. Only if it is lost for good, "
-                  "delete the rows in %s and %s; new signing keys are generated on next use.",
+                  "stored it. Restore that key: until then token issuance and JWKS fail, and so "
+                  "does sign-in, which needs it too. Only if it is lost for good, delete the "
+                  "rows in %s and %s; new signing keys are generated on next use.",
                   table, column, TBL_ACCESS_TOKEN_SIGNING, TBL_AUTH_REQUEST_SIGNING);
         OPENSSL_cleanse(plaintext, sizeof(plaintext));
         return NULL;
