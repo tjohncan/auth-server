@@ -3016,8 +3016,6 @@ static int test_deactivation_revokes(const config_t *config) {
 
     oauth_session_info_t session;
     char revoked[8];
-    long long link_pin;
-    unsigned char link_id[16];
     char return_to[64];
 
     /* 1. Deactivate user 1, then reactivate: none of theirs comes back */
@@ -3043,7 +3041,7 @@ static int test_deactivation_revokes(const config_t *config) {
         log_error("Revocation: the password-reset link came back with the account");
         goto done;
     }
-    if (user_consume_passwordless_login_token(sdb, pwless[0], &link_pin, link_id,
+    if (user_consume_passwordless_login_token(sdb, pwless[0], "refused-session", NULL, NULL, 3600,
                                                return_to, sizeof(return_to)) != 1) {
         log_error("Revocation: the passwordless-login link came back with the account");
         goto done;
@@ -3088,7 +3086,7 @@ static int test_deactivation_revokes(const config_t *config) {
                           revoked, sizeof(revoked)) != 0 || strcmp(revoked, "1") != 0 ||
         oauth_access_token_is_active(sdb, access[1]) != 0 ||
         user_consume_password_reset_token(sdb, resets[1], "a-new-password") != 1 ||
-        user_consume_passwordless_login_token(sdb, pwless[1], &link_pin, link_id,
+        user_consume_passwordless_login_token(sdb, pwless[1], "refused-session", NULL, NULL, 3600,
                                               return_to, sizeof(return_to)) != 1 ||
         user_consume_invitation_token(sdb, invites[1], "a-new-password") != 1) {
         log_error("Revocation: deactivating an already-inactive account left something open");
@@ -3802,8 +3800,7 @@ static int test_email_removal_voids_links(const config_t *config) {
     }
 
     int failed = 1;
-    unsigned char user_id[16], seen_id[16];
-    long long seen_pin;
+    unsigned char user_id[16];
     char return_to[64];
     if (user_create(sdb, "alice", "alice@example.com", "a password", user_id) != 0 ||
         db_execute_direct(sdb, "UPDATE user_account SET allow_passwordless_login = 1") != 0 ||
@@ -3813,16 +3810,16 @@ static int test_email_removal_voids_links(const config_t *config) {
     }
     if (user_delete_email(sdb, 1, "nobody@example.com") != 1 ||
         user_consume_password_reset_token(sdb, "removal-reset-1", "a new password") != 0 ||
-        user_consume_passwordless_login_token(sdb, "removal-pwless-1", &seen_pin, seen_id,
-                                              return_to, sizeof(return_to)) != 0) {
+        user_consume_passwordless_login_token(sdb, "removal-pwless-1", "removal-session", NULL, NULL,
+                                              3600, return_to, sizeof(return_to)) != 0) {
         log_error("Email removal: removing an address the account doesn't have voided its links");
         goto done;
     }
     if (plant_links(sdb, "removal-reset-2", "removal-pwless-2") != 0 ||
         user_delete_email(sdb, 1, "Alice@Example.com") != 0 ||
         user_consume_password_reset_token(sdb, "removal-reset-2", "another password") != 1 ||
-        user_consume_passwordless_login_token(sdb, "removal-pwless-2", &seen_pin, seen_id,
-                                              return_to, sizeof(return_to)) != 1) {
+        user_consume_passwordless_login_token(sdb, "removal-pwless-2", "refused-session", NULL, NULL,
+                                              3600, return_to, sizeof(return_to)) != 1) {
         log_error("Email removal: a link outstanding when the address was removed still worked");
         goto done;
     }

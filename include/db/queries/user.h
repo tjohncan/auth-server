@@ -572,19 +572,23 @@ int user_lookup_passwordless_login_token(db_handle_t *db, const char *token,
 /*
  * Consume passwordless login token
  *
- * Transaction: validate token, mark used, return user identity for session creation.
+ * Validates the token, then in one transaction marks it used and creates the
+ * session it signs in, so a fault storing the session leaves the link to try again.
  *
  * Parameters:
- *   out_user_pin  - Output: user account PIN
- *   out_user_id   - Output: user UUID (16 bytes)
+ *   session_token - The session's token, pre-generated (oauth_session_create)
+ *   source_ip     - Client IP address (optional, can be NULL)
+ *   user_agent    - Browser user agent (optional, can be NULL)
+ *   session_ttl_seconds - Session lifetime in seconds
  *   out_return_to - Output: return_to query string (caller-provided buffer, can be empty)
  *   return_to_size - Size of out_return_to buffer
  *
  * Returns: 0 on success, 1 if token invalid/expired/used, -1 on error
  */
 int user_consume_passwordless_login_token(db_handle_t *db, const char *token,
-                                           long long *out_user_pin,
-                                           unsigned char *out_user_id,
+                                           const char *session_token,
+                                           const char *source_ip, const char *user_agent,
+                                           int session_ttl_seconds,
                                            char *out_return_to, size_t return_to_size);
 
 /*

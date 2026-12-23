@@ -1702,48 +1702,37 @@ HttpResponse *passwordless_login_handler(const HttpRequest *req) {
         return response_html_error(400, "Missing token");
     }
 
-    long long user_pin = 0;
-    unsigned char user_id[16];
-    char return_to[2048];
-    int rc = user_consume_passwordless_login_token(db, token, &user_pin, user_id,
-                                                    return_to, sizeof(return_to));
-    cleanse_free(token);
-
-    if (rc != 0) {
-        if (rc < 0) return link_check_failed();
-        HttpResponse *resp = response_template(400, "pages/passwordless-login-invalid.html", NULL);
-        return resp ? resp : response_html_error(400, "Invalid login link");
-    }
-
     /* Generate session token */
     size_t token_buf_size = crypto_token_encoded_size(SESSION_TOKEN_BYTES);
     char *session_token = malloc(token_buf_size);
     if (!session_token) {
         log_error("Failed to allocate session token");
-        return response_json_error(500, "Internal server error");
+        cleanse_free(token);
+        return link_check_failed();
     }
 
     if (crypto_random_token(session_token, token_buf_size, SESSION_TOKEN_BYTES) <= 0) {
         log_error("Failed to generate session token");
+        cleanse_free(token);
         OPENSSL_cleanse(session_token, token_buf_size);
         free(session_token);
-        return response_json_error(500, "Internal server error");
+        return link_check_failed();
     }
 
-    /* Create session */
-    unsigned char session_id[16];
-    rc = oauth_session_create(db, user_pin, user_id, session_token,
-                              "passwordless",
-                              http_request_get_client_ip(req),
-                              http_request_get_user_agent(req),
-                              g_config->session_ttl_seconds,
-                              session_id);
+    char return_to[2048];
+    int rc = user_consume_passwordless_login_token(db, token, session_token,
+                                                    http_request_get_client_ip(req),
+                                                    http_request_get_user_agent(req),
+                                                    g_config->session_ttl_seconds,
+                                                    return_to, sizeof(return_to));
+    cleanse_free(token);
 
     if (rc != 0) {
-        log_error("Failed to create session for passwordless login");
         OPENSSL_cleanse(session_token, token_buf_size);
         free(session_token);
-        return response_json_error(500, "Internal server error");
+        if (rc < 0) return link_check_failed();
+        HttpResponse *resp = response_template(400, "pages/passwordless-login-invalid.html", NULL);
+        return resp ? resp : response_html_error(400, "Invalid login link");
     }
 
     /* Build Set-Cookie header */

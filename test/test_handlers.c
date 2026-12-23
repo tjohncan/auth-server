@@ -2638,6 +2638,40 @@ static int test_database_failures(void) {
     }
     printf("✓ a sign-in the database fails answers 500, not \"Invalid credentials\"\n");
 
+#ifdef EMAIL_SUPPORT
+    /* A sign-in link whose session can't be stored: 500, and the link still signs in.
+       A link is a row with a known token hash: all its redemption reads */
+    char link_hash[SHA256_HEX_LENGTH], plant[768], pin[24];
+    if (query_text("SELECT pin FROM " TBL_USER_ACCOUNT " WHERE username_hash IS NOT NULL "
+                   "ORDER BY pin LIMIT 1", pin, sizeof(pin)) != 0 ||
+        crypto_sha256_hex("fault-link", 10, link_hash, sizeof(link_hash)) != 0) {
+        FAIL("could not find an account for a sign-in link");
+    }
+    snprintf(plant, sizeof(plant),
+             "UPDATE " TBL_USER_ACCOUNT " SET allow_passwordless_login = " BOOL_TRUE " WHERE pin = %s; "
+             "INSERT INTO " TBL_PASSWORDLESS_LOGIN_TOKEN " (id, user_account_pin, token, email_address, "
+             "issued_at, expected_expiry) VALUES (" NEW_ID ", %s, '%s', 'fault@example.com', " NOW ", "
+             INTERVAL_SECONDS("600") ")",
+             pin, pin, link_hash);
+    if (db_execute_direct(conn, plant) != 0 ||
+        db_execute_direct(conn, REFUSE_INSERTS(TBL_BROWSER)) != 0) {
+        FAIL("could not plant a sign-in link, or make sessions refuse");
+    }
+    r = post_form("/passwordless-login", "token=fault-link");
+    status = r.status;
+    reply_free(&r);
+    if (db_execute_direct(conn, ALLOW_INSERTS) != 0) FAIL("could not drop the trigger");
+    r = post_form("/passwordless-login", "token=fault-link");
+    int again_status = r.status;
+    int signed_in = r.cookie != NULL;
+    reply_free(&r);
+    if (status != 500 || again_status != 200 || !signed_in) {
+        FAIL("a sign-in link whose session couldn't be stored answered %d, and then %d%s",
+             status, again_status, signed_in ? "" : " with no session");
+    }
+    printf("✓ a sign-in link the database fails answers 500, and still signs in\n");
+#endif
+
     /* 3. A list whose query fails, not an empty list */
     char target[128];
     snprintf(target, sizeof(target), "/api/admin/clients?organization_id=%s", g_org_id);

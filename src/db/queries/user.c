@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "db/queries/user.h"
+#include "db/queries/oauth.h"
 #include "db/db_sql.h"
 #include "crypto/random.h"
 #include "crypto/password.h"
@@ -2695,10 +2696,11 @@ int user_lookup_passwordless_login_token(db_handle_t *db, const char *token,
 }
 
 int user_consume_passwordless_login_token(db_handle_t *db, const char *token,
-                                           long long *out_user_pin,
-                                           unsigned char *out_user_id,
+                                           const char *session_token,
+                                           const char *source_ip, const char *user_agent,
+                                           int session_ttl_seconds,
                                            char *out_return_to, size_t return_to_size) {
-    if (!db || !token || !out_user_pin || !out_user_id || !out_return_to) {
+    if (!db || !token || !session_token || !out_return_to) {
         log_error("Invalid arguments to user_consume_passwordless_login_token");
         return -1;
     }
@@ -2741,6 +2743,7 @@ int user_consume_passwordless_login_token(db_handle_t *db, const char *token,
 
     long long user_pin = db_column_int64(lookup_stmt, 0);
 
+    unsigned char user_id[16];
     const void *id_blob = db_column_blob(lookup_stmt, 1);
     int id_len = db_column_bytes(lookup_stmt, 1);
     if (!id_blob || id_len != 16) {
@@ -2748,7 +2751,7 @@ int user_consume_passwordless_login_token(db_handle_t *db, const char *token,
         log_error("Invalid user_account_id in passwordless token lookup");
         return -1;
     }
-    memcpy(out_user_id, id_blob, 16);
+    memcpy(user_id, id_blob, 16);
 
     const char *return_to_val = db_column_text(lookup_stmt, 2);
     if (return_to_val) {
@@ -2757,7 +2760,9 @@ int user_consume_passwordless_login_token(db_handle_t *db, const char *token,
 
     db_finalize(lookup_stmt);
 
-    /* Step 2: Transaction — mark token used */
+    /* Step 2: Transaction — mark the token used and create the session it signs in,
+     * together: a link used without its session would be gone, and the user told to try
+     * it again */
     if (db_execute_trusted(db, BEGIN_WRITE) != 0) {
         log_error("Failed to begin passwordless login transaction");
         return -1;
@@ -2786,13 +2791,19 @@ int user_consume_passwordless_login_token(db_handle_t *db, const char *token,
         return (rc == DB_DONE) ? 1 : -1;
     }
 
+    unsigned char session_id[16];
+    if (oauth_session_create(db, user_pin, user_id, session_token, "passwordless",
+                             source_ip, user_agent, session_ttl_seconds, session_id) != 0) {
+        db_execute_trusted(db, "ROLLBACK");
+        return -1;  /* logged */
+    }
+
     if (db_execute_trusted(db, "COMMIT") != 0) {
         log_error("Failed to commit passwordless login transaction");
         db_execute_trusted(db, "ROLLBACK");
         return -1;
     }
 
-    *out_user_pin = user_pin;
     return 0;
 }
 
