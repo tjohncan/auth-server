@@ -8,7 +8,7 @@ Drop-in JavaScript library for OAuth2 authorization code flow with PKCE (S256).
 - Automatic token storage (localStorage default, configurable)
 - Automatic token refresh with proactive scheduling
 - Transparent 401 retry with fresh tokens
-- Concurrent refresh de-duplication
+- Concurrent refresh de-duplication, across tabs too
 - Session expiry callbacks
 - Helper methods for authenticated API requests
 - Zero dependencies, pure vanilla JS
@@ -158,7 +158,7 @@ const freshTokens = await client.startAutoRefresh();
 
 #### `refreshAccessToken()`
 
-Manually trigger a token refresh. Concurrent calls are de-duplicated — only one network request will be in flight at a time.
+Manually trigger a token refresh. Concurrent calls are de-duplicated — only one network request will be in flight at a time. Tabs that share tokens take turns: one refreshes, however long the server takes to answer, and the others wait and use what it stored.
 
 ```javascript
 const tokens = await client.refreshAccessToken();
@@ -233,7 +233,7 @@ const expired = client.tokensExpired(tokens);  // Check specific tokens
 
 #### `clearTokens()`
 
-Removes tokens and PKCE data from storage, releases the cross-tab refresh lock if this tab holds it, and cancels any scheduled refresh.
+Removes tokens and PKCE data from storage, and cancels any scheduled refresh.
 
 ```javascript
 client.clearTokens();
@@ -257,7 +257,7 @@ await client.logout();
 
 Cancels the scheduled refresh timer and removes the cross-tab `storage` listener. Call when the client instance is no longer needed (e.g., on page unload or when switching accounts).
 
-Deliberately does **not** release the refresh lock. A tab destroyed mid-refresh keeps its claim until the 10-second TTL expires, and that window is what lets its in-flight response still land and write the new tokens for other tabs to pick up. Past storing them, a destroyed instance schedules no refresh and calls none of its callbacks. Releasing eagerly would hand the lock to a tab that would then send the old refresh token — already invalidated by the in-flight rotation — and take an `invalid_grant` that logs every tab out.
+A refresh in flight still finishes and stores its tokens for other tabs, which wait for it: the token it sent is spent, and sent again it would log every tab out. Past storing them, a destroyed instance schedules no refresh and calls none of its callbacks.
 
 ```javascript
 client.destroy();
@@ -284,7 +284,6 @@ The library stores data in browser storage using these keys:
 
 **Token storage** (localStorage by default, configurable via `tokenStorage`):
 - `tokens_{clientId}` - Access and refresh tokens with expiration
-- `refresh_lock_{clientId}` - Cross-tab refresh coordination lock
 
 **sessionStorage:**
 - `pkce_{clientId}` - PKCE code verifier (temporary, cleared after token exchange)
@@ -308,5 +307,6 @@ See `admin.html` and `callback.html` in this repository for a complete working e
 Requires browsers with:
 - ES6+ support (classes, async/await, arrow functions)
 - Web Crypto API (`crypto.subtle.digest`)
+- Web Locks API (`navigator.locks`), by which tabs take turns to refresh: Chrome and Edge 69, Firefox 96, Safari 15.4 or later. Like Web Crypto, it needs HTTPS, or `localhost`
 - localStorage
 - TextEncoder
