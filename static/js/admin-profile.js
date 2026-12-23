@@ -36,6 +36,7 @@ function attachMFAConfirmHandler(formId, methodId, closeModal) {
 // ===== Profile =====
 
 let cachedProfile = null;
+let cachedEmails = [];
 let cachedHasVerifiedEmail = false;
 
 async function loadProfile() {
@@ -216,6 +217,7 @@ async function loadEmails() {
             container.innerHTML = html;
         }
 
+        cachedEmails = data.emails;
         const hadVerified = cachedHasVerifiedEmail;
         cachedHasVerifiedEmail = data.emails.some(e => e.is_verified);
         if (cachedHasVerifiedEmail !== hadVerified && cachedProfile) {
@@ -305,6 +307,15 @@ function addEmail() {
 }
 
 async function deleteEmail(email) {
+    /* A user signs in by username or by a verified address, and nobody can give an account
+       either: not the operator, who can set only a password */
+    const verified = cachedEmails.filter(e => e.is_verified);
+    if (cachedProfile && !cachedProfile.username &&
+        verified.length === 1 && verified[0].email_address === email) {
+        showAlert('This address is the only way you can sign in. To delete it, set a username ' +
+                  'first (Change Username), or verify another address.');
+        return;
+    }
     if (!(await showConfirm(`Delete email address: ${email}?`))) return;
     try {
         await apiDelete('/user/emails', { email });
