@@ -792,13 +792,13 @@ async function addRedirectURI(clientId) {
     const { modal, close } = showModal('Add Redirect URI', `
         <form id="addURIForm">
             <div class="form-group">
-                <label>Redirect URI <span class="text-error">*</span></label>
+                <label for="uriPath">Redirect URI <span class="text-error">*</span></label>
                 <div class="flex-row">
-                    <select name="uri_scheme" class="form-input input-narrow">
+                    <select name="uri_scheme" aria-label="Scheme" class="form-input input-narrow">
                         <option value="https://">https://</option>
                         <option value="http://">http://</option>
                     </select>
-                    <input type="text" name="uri_path" placeholder="localhost:3000/callback" required maxlength="2000" class="form-input flex-fill">
+                    <input type="text" id="uriPath" name="uri_path" placeholder="localhost:3000/callback" required maxlength="2000" class="form-input flex-fill">
                 </div>
                 <small class="form-hint-inline">Select the scheme and enter the path.</small>
             </div>
@@ -986,19 +986,19 @@ function showSecretModal(keyId, secret, entityId, keyType) {
     const formattedKeyId = formatUUID(keyId);
     const formattedEntityId = formatUUID(entityId);
 
-    const { modal, close, onClose } = showModal('Save Your Secret', `
+    const { modal, onClose } = showModal('Save Your Secret', `
         <div class="warning-box">
             <strong>Warning:</strong> This secret will only be shown once and cannot be retrieved later!
         </div>
         <div class="form-group mb-md">
-            <label class="form-label-bold">Key ID</label>
+            <label class="form-label-bold" for="keyIdValue">Key ID</label>
             <div class="flex-row">
                 <input type="text" id="keyIdValue" value="${escapeHtml(formattedKeyId)}" readonly class="key-display">
                 <button data-action="copy-key-id" class="btn-gray">Copy</button>
             </div>
         </div>
         <div class="form-group mb-md">
-            <label class="form-label-bold">Secret</label>
+            <label class="form-label-bold" for="secretValue">Secret</label>
             <div class="flex-row">
                 <input type="text" id="secretValue" value="${escapeHtml(secret)}" readonly class="key-display">
                 <button data-action="copy-secret" class="btn-green">Copy</button>
@@ -1006,9 +1006,9 @@ function showSecretModal(keyId, secret, entityId, keyType) {
         </div>
         <div class="modal-actions">
             <button data-action="download-json" class="btn-teal btn-modal">Download as JSON</button>
-            <button data-action="close-secret-modal" class="btn-blue btn-modal">I've Saved My Secret</button>
+            <button data-action="close-modal" class="btn-blue btn-modal">I've Saved My Secret</button>
         </div>
-    `);
+    `, { showsOnce: true });
 
     modal.querySelector('[data-action="copy-key-id"]').onclick = function(e) {
         e.stopPropagation();
@@ -1056,11 +1056,6 @@ function showSecretModal(keyId, secret, entityId, keyType) {
     };
 
     onClose(renderOrgManagement);
-
-    modal.querySelector('[data-action="close-secret-modal"]').onclick = function(e) {
-        e.stopPropagation();
-        close();
-    };
 }
 
 // ===== Start =====

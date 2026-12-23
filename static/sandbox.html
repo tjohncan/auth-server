@@ -34,23 +34,23 @@
         <p class="desc">Authenticate as a client using <code>client_credentials</code> and receive an access token. No user context — the token represents the application itself.</p>
         <div class="note">Requires a confidential client with an active client key.</div>
         <div class="field">
-            <label>Client ID <span class="req">*</span></label>
+            <label for="cc-client-id">Client ID <span class="req">*</span></label>
             <input type="text" id="cc-client-id" placeholder="32-character hex UUID">
         </div>
         <div class="field">
-            <label>Client Key ID <span class="req">*</span></label>
+            <label for="cc-key-id">Client Key ID <span class="req">*</span></label>
             <input type="text" id="cc-key-id" placeholder="32-character hex UUID">
         </div>
         <div class="field">
-            <label>Client Secret <span class="req">*</span></label>
+            <label for="cc-secret">Client Secret <span class="req">*</span></label>
             <input type="password" id="cc-secret" placeholder="Client key secret" autocomplete="off">
         </div>
         <div class="field">
-            <label>Scope</label>
+            <label for="cc-scope">Scope</label>
             <input type="text" id="cc-scope" placeholder="e.g. read write">
         </div>
         <div class="field">
-            <label>Resource</label>
+            <label for="cc-resource">Resource</label>
             <input type="text" id="cc-resource" placeholder="Resource server address (RFC 8707)">
         </div>
         <div id="cc-error" class="field-error"></div>
@@ -63,19 +63,19 @@
         <p class="desc">Validate an access token using resource server credentials. Active tokens return metadata including scopes, client, audience, and expiry. Invalid or expired tokens return <code>{"active": false}</code>.</p>
         <div class="note">The authenticating resource server must be the token's audience.</div>
         <div class="field">
-            <label>Access Token <span class="req">*</span></label>
+            <label for="intro-token">Access Token <span class="req">*</span></label>
             <textarea id="intro-token" placeholder="Paste access token"></textarea>
         </div>
         <div class="field">
-            <label>Resource Server ID <span class="req">*</span></label>
+            <label for="intro-rs-id">Resource Server ID <span class="req">*</span></label>
             <input type="text" id="intro-rs-id" placeholder="32-character hex UUID">
         </div>
         <div class="field">
-            <label>Resource Server Key ID <span class="req">*</span></label>
+            <label for="intro-rs-key-id">Resource Server Key ID <span class="req">*</span></label>
             <input type="text" id="intro-rs-key-id" placeholder="32-character hex UUID">
         </div>
         <div class="field">
-            <label>Resource Server Secret <span class="req">*</span></label>
+            <label for="intro-rs-secret">Resource Server Secret <span class="req">*</span></label>
             <input type="password" id="intro-rs-secret" placeholder="Resource server key secret" autocomplete="off">
         </div>
         <div id="intro-error" class="field-error"></div>
@@ -88,19 +88,19 @@
         <p class="desc">Revoke an access token or a refresh token. The endpoint answers <code>200 OK</code> whether or not the token existed — revoking an unknown token is not an error, and saying so would let anyone probe which tokens are real. Confidential clients must authenticate; public clients revoke with their client ID alone.</p>
         <div class="note warn">Revoking a refresh token also revokes the access tokens issued under the same grant.</div>
         <div class="field">
-            <label>Access or Refresh Token <span class="req">*</span></label>
+            <label for="rev-token">Access or Refresh Token <span class="req">*</span></label>
             <textarea id="rev-token" placeholder="Paste the token to revoke"></textarea>
         </div>
         <div class="field">
-            <label>Client ID <span class="req">*</span></label>
+            <label for="rev-client-id">Client ID <span class="req">*</span></label>
             <input type="text" id="rev-client-id" placeholder="32-character hex UUID">
         </div>
         <div class="field">
-            <label>Client Key ID</label>
+            <label for="rev-key-id">Client Key ID</label>
             <input type="text" id="rev-key-id" placeholder="Confidential clients only — leave blank if public">
         </div>
         <div class="field">
-            <label>Client Secret</label>
+            <label for="rev-secret">Client Secret</label>
             <input type="password" id="rev-secret" placeholder="Confidential clients only — leave blank if public" autocomplete="off">
         </div>
         <div id="rev-error" class="field-error"></div>
@@ -112,23 +112,23 @@
     <div id="panel-refresh" class="panel">
         <p class="desc">Exchange a refresh token for a new access token and refresh token. The old refresh token is invalidated (rotation). Refresh tokens are issued with <code>authorization_code</code> grants. Confidential clients must also authenticate here — public clients leave the key fields blank.</p>
         <div class="field">
-            <label>Client ID <span class="req">*</span></label>
+            <label for="ref-client-id">Client ID <span class="req">*</span></label>
             <input type="text" id="ref-client-id" placeholder="32-character hex UUID">
         </div>
         <div class="field">
-            <label>Refresh Token <span class="req">*</span></label>
+            <label for="ref-token">Refresh Token <span class="req">*</span></label>
             <textarea id="ref-token" placeholder="Paste refresh token"></textarea>
         </div>
         <div class="field">
-            <label>Client Key ID</label>
+            <label for="ref-key-id">Client Key ID</label>
             <input type="text" id="ref-key-id" placeholder="Confidential clients only — leave blank if public">
         </div>
         <div class="field">
-            <label>Client Secret</label>
+            <label for="ref-secret">Client Secret</label>
             <input type="password" id="ref-secret" placeholder="Confidential clients only — leave blank if public" autocomplete="off">
         </div>
         <div class="field">
-            <label>Scope</label>
+            <label for="ref-scope">Scope</label>
             <input type="text" id="ref-scope" placeholder="Optional — downscope from original grant">
         </div>
         <div id="ref-error" class="field-error"></div>
@@ -141,19 +141,19 @@
         <p class="desc">Demonstrate refresh token replay detection. After rotating a token in the Refresh panel, the old token is automatically loaded here. The server detects the replay and revokes the entire token chain — including the new tokens from the rotation.</p>
         <div class="note warn">This is a destructive test. All tokens in the chain will be revoked.</div>
         <div class="field">
-            <label>Client ID <span class="req">*</span></label>
+            <label for="replay-client-id">Client ID <span class="req">*</span></label>
             <input type="text" id="replay-client-id" placeholder="32-character hex UUID">
         </div>
         <div class="field">
-            <label>Old Refresh Token <span class="req">*</span></label>
+            <label for="replay-token">Old Refresh Token <span class="req">*</span></label>
             <textarea id="replay-token" placeholder="Paste the old refresh token (before rotation)"></textarea>
         </div>
         <div class="field">
-            <label>Client Key ID</label>
+            <label for="replay-key-id">Client Key ID</label>
             <input type="text" id="replay-key-id" placeholder="Confidential clients only — leave blank if public">
         </div>
         <div class="field">
-            <label>Client Secret</label>
+            <label for="replay-secret">Client Secret</label>
             <input type="password" id="replay-secret" placeholder="Confidential clients only — leave blank if public" autocomplete="off">
         </div>
         <div id="replay-error" class="field-error"></div>

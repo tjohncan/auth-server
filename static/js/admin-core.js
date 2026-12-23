@@ -130,51 +130,39 @@ const apiDelete = (endpoint, data) => api('DELETE', endpoint, data);
 
 // ===== UI Helpers =====
 
-function showModal(title, content) {
-    const modal = document.createElement('div');
-    modal.className = 'modal modal-overlay';
+let modalCount = 0;
 
-    const box = document.createElement('div');
-    box.className = 'modal-box';
+/* A dialog over the page. The browser keeps the keyboard and a screen reader inside it,
+   closes the topmost one on Escape, and puts the focus back where it was. showsOnce: what
+   it holds can't be shown again, so only a button of its own closes it. */
+function showModal(title, content, { showsOnce = false } = {}) {
+    const modal = document.createElement('dialog');
+    modal.className = 'modal';
+    modal.innerHTML = `${title ? `<h3 class="no-margin">${escapeHtml(title)}</h3>` : ''}${content}`;
 
-    const titleHtml = title ? `<h3 class="no-margin">${escapeHtml(title)}</h3>` : '';
-    box.innerHTML = `${titleHtml}${content}`;
-
-    modal.appendChild(box);
-    document.body.appendChild(modal);
+    /* Its name, for a screen reader: the title, or a message's own words */
+    const name = modal.querySelector('h3, .modal-message');
+    if (name) {
+        name.id = `modalName${++modalCount}`;
+        modal.setAttribute('aria-labelledby', name.id);
+    }
 
     let closeCallback = null;
-
-    const close = () => {
-        if (modal.parentNode) {
-            document.removeEventListener('keydown', onKeydown);
-            modal.remove();
-            if (closeCallback) closeCallback();
-        }
-    };
-
-    modal._close = close;
-
-    const onKeydown = (e) => {
-        if (e.key === 'Escape') {
-            const modals = document.querySelectorAll('.modal');
-            if (modals.length && modals[modals.length - 1] === modal) {
-                e.preventDefault();
-                close();
-            }
-        }
-    };
-    document.addEventListener('keydown', onKeydown);
-
-    requestAnimationFrame(() => {
-        const el = box.querySelector('input:not([type="hidden"]):not([readonly]), textarea, select, button');
-        if (el) el.focus();
-        else { box.tabIndex = -1; box.focus(); }
+    modal.addEventListener('close', () => {
+        modal.remove();
+        if (closeCallback) closeCallback();
     });
+    if (showsOnce) {
+        modal.setAttribute('closedby', 'none');
+        modal.addEventListener('cancel', (e) => e.preventDefault());  /* browsers without closedby */
+    }
+
+    document.body.appendChild(modal);
+    modal.showModal();
 
     return {
         modal,
-        close,
+        close: () => modal.close(),
         onClose: (cb) => { closeCallback = cb; }
     };
 }
@@ -217,8 +205,8 @@ function formField(label, name, value = '', type = 'text', required = false, rea
     const ml = maxlength > 0 ? ` maxlength="${maxlength}"` : '';
     return `
         <div class="mb-md">
-            <label class="form-label">${escapeHtml(label)}${req}</label>
-            <input type="${type}" name="${name}" value="${escapeHtml(value)}"
+            <label class="form-label" for="field-${name}">${escapeHtml(label)}${req}</label>
+            <input type="${type}" id="field-${name}" name="${name}" value="${escapeHtml(value)}"
                    class="form-input"${ro}${rq}${ml}>
         </div>
     `;
@@ -229,8 +217,8 @@ function formTextarea(label, name, value = '', required = false, maxlength = 0) 
     const ml = maxlength > 0 ? ` maxlength="${maxlength}"` : '';
     return `
         <div class="mb-md">
-            <label class="form-label">${escapeHtml(label)}${req}</label>
-            <textarea name="${name}"
+            <label class="form-label" for="field-${name}">${escapeHtml(label)}${req}</label>
+            <textarea id="field-${name}" name="${name}"
                       class="form-input"${ml}>${escapeHtml(value)}</textarea>
         </div>
     `;
@@ -255,8 +243,8 @@ function formSelect(label, name, options, value = '', required = false) {
     ).join('');
     return `
         <div class="mb-md">
-            <label class="form-label">${escapeHtml(label)}${req}</label>
-            <select name="${name}" class="form-input">${opts}</select>
+            <label class="form-label" for="field-${name}">${escapeHtml(label)}${req}</label>
+            <select id="field-${name}" name="${name}" class="form-input">${opts}</select>
         </div>
     `;
 }
@@ -290,13 +278,13 @@ function formDuration(label, name, value, presets, required = false, min = 1) {
 
     return `
         <div class="mb-md">
-            <label class="form-label">${escapeHtml(label)}${req}</label>
+            <label class="form-label" for="field-${name}">${escapeHtml(label)}${req}</label>
             <div class="flex-center">
-                <select data-duration-for="${name}" data-duration-min="${min}" class="form-input flex-fill">
+                <select id="field-${name}" data-duration-for="${name}" data-duration-min="${min}" class="form-input flex-fill">
                     ${opts}
                     <option value="custom" ${showCustom ? 'selected' : ''}>Custom...</option>
                 </select>
-                <input type="number" name="${name}" value="${numValue}"${showCustom ? ` min="${min}" required` : ''}
+                <input type="number" name="${name}" aria-label="${escapeHtml(label)}, in seconds" value="${numValue}"${showCustom ? ` min="${min}" required` : ''}
                        class="form-input input-narrow${showCustom ? '' : ' hidden'}">
                 <span class="text-muted text-sm${showCustom ? '' : ' hidden'}" data-duration-unit="${name}">seconds</span>
             </div>
@@ -359,7 +347,7 @@ async function runAction(action, target) {
         case 'link-client-to-rs': return linkClientToRS(target.dataset.clientId);
         case 'link-rs-to-client': return linkRSToClient(target.dataset.rsId);
         case 'unlink-client-from-rs': return unlinkClientFromRS(target.dataset.clientId, target.dataset.rsId);
-        case 'close-modal': { const m = target.closest('.modal'); if (m && m._close) m._close(); else if (m) m.remove(); return; }
+        case 'close-modal': return target.closest('dialog').close();
         case 'fetch-userinfo': return fetchUserInfo();
     }
 }

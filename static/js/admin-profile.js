@@ -24,8 +24,7 @@ function attachMFAConfirmHandler(formId, methodId, closeModal) {
             if (data.recovery_codes) {
                 showMFARecoveryCodes(data.recovery_codes, 'MFA Enabled \u2014 Save Your Recovery Codes');
             } else {
-                const profile = await loadProfile();
-                if (profile) renderSecuritySection(profile);
+                await loadProfile();
             }
         } catch (error) {
             submitBtn.disabled = false;
@@ -627,16 +626,17 @@ function showMFARecoveryCodes(codes, title) {
     const codeList = codes.map(c =>
         `<div class="recovery-code">${escapeHtml(c)}</div>`
     ).join('');
-    const { modal, close } = showModal(title || 'Recovery Codes', `
+    const { onClose } = showModal(title || 'Recovery Codes', `
         <p class="text-warning mb-md">Save these codes now. Each code works once and cannot be retrieved again.</p>
         <div class="settings-panel mb-lg">
             ${codeList}
         </div>
         <div class="flex-row">
             <button type="button" id="copyCodesBtn" class="btn-blue btn-modal nowrap">Copy All</button>
-            <button type="button" id="doneBtn" class="btn-green btn-modal">Done</button>
+            <button type="button" data-action="close-modal" class="btn-green btn-modal">Done</button>
         </div>
-    `);
+    `, { showsOnce: true });
+    onClose(loadProfile);
 
     document.getElementById('copyCodesBtn').addEventListener('click', () => {
         navigator.clipboard.writeText(codes.join('\n')).then(() => {
@@ -646,12 +646,6 @@ function showMFARecoveryCodes(codes, title) {
             document.getElementById('copyCodesBtn').textContent = 'Failed.';
             setTimeout(() => { document.getElementById('copyCodesBtn').textContent = 'Copy All'; }, 2000);
         });
-    });
-
-    document.getElementById('doneBtn').addEventListener('click', async () => {
-        close();
-        const profile = await loadProfile();
-        if (profile) renderSecuritySection(profile);
     });
 }
 
@@ -671,8 +665,7 @@ async function mfaDeleteMethod(methodId) {
         await apiDelete(`/user/mfa/methods?id=${methodId}`);
         const data = await apiGet('/user/mfa/methods');
         renderMFAContent(data.methods);
-        const profile = await loadProfile();
-        if (profile) renderSecuritySection(profile);
+        await loadProfile();
     } catch (error) {
         showAlert('Failed to remove MFA method: ' + error.message);
     }
