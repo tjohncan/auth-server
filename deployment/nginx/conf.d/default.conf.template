@@ -141,6 +141,15 @@ server {
         proxy_pass http://auth_backend;
     }
 
+    # An address added to an account: the answer says whether another account has verified it
+    # (README.md, "Deliberate Tradeoffs"). The same limit and budget, on POST alone: the
+    # path also lists a user's addresses and removes one.
+    location = /api/user/emails {
+        limit_req zone=auth_limit burst=100 nodelay;
+        limit_req zone=login_limit burst=10 nodelay;
+        proxy_pass http://auth_backend;
+    }
+
     # Token checks by resource servers, each one address asking for all its users: a wide
     # limit of its own in place of the general one (see nginx.conf).
     location = /introspect {

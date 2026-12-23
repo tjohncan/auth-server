@@ -2401,7 +2401,7 @@ Add an email address to the current user's account.
 **Notes**:
 - New emails are added as non-primary and unverified
 - Rejects if the same user already has this email (verified or not)
-- Rejects if a different user has this email verified
+- Rejects if a different user has this email verified, which tells whoever asks that the address has an account here (see the README's Deliberate Tradeoffs)
 - Email format is validated server-side
 
 **Error Responses**:
