@@ -724,9 +724,12 @@ class OAuthClient {
             return;
         }
 
+        /* A timer's delay is held in 32 bits, signed: past 2^31 - 1 ms, 24.8 days, it wraps
+         * to a negative one, which runs at once, and each token refreshed at once schedules
+         * the next. A token that lives longer is refreshed at 24.8 days instead. */
         this._refreshTimer = setTimeout(() => {
             this.refreshAccessToken().catch(() => {});
-        }, refreshIn);
+        }, Math.min(refreshIn, 0x7fffffff));
     }
 
     /**
