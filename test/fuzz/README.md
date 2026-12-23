@@ -108,10 +108,10 @@ of adversarial inputs do not corrupt memory — a claim anyone can re-check by r
 ## When a run finds something
 
 libFuzzer stops, prints the sanitizer trace, and saves the reproducer to
-`crashes/<target>/crash-<hash>`.
+`test/fuzz/crashes/<target>/crash-<hash>`. These commands run from the repository root.
 
 1. Read the trace bottom-up; the frame in `src/` nearest the top is the bug site.
-2. Reproduce in isolation: `.fuzz-work/<target>/fuzz_<target> crashes/<target>/crash-<hash>`.
+2. Reproduce in isolation: `.fuzz-work/<target>/fuzz_<target> test/fuzz/crashes/<target>/crash-<hash>`.
 3. Fix the root cause, not the one input — the saved file is one witness of a class.
 4. Rename it to describe the input (e.g. `01-header-line-without-colon`) and keep it. It is
    now a regression seed replayed by every `make test`.
@@ -124,6 +124,6 @@ code from before the fix and watch the sanitizer fire:
 git show <pre-fix-rev>:src/server/http.c > /tmp/http_old.c
 gcc -std=c11 -g -O1 -Iinclude -fsanitize=address,undefined -fno-sanitize-recover=undefined \
     -DFUZZ_STANDALONE test/fuzz/fuzz_http.c /tmp/http_old.c src/util/str.c src/util/json.c \
-    -lcrypto -o /tmp/replay-old
+    src/util/log.c -lcrypto -o /tmp/replay-old
 /tmp/replay-old test/fuzz/crashes/http/01-header-line-without-colon   # expect: sanitizer fires
 ```

@@ -70,7 +70,7 @@ Organizations, resource servers, clients, and users.
 - `user_account` - Resource owners (people with credentials)
 - `user_email` - Email addresses associated with users
 - `user_mfa` - MFA methods enrolled by users
-- `client_user` - Junction: user membership in public clients
+- `client_user` - Junction: which users may sign in through a client, public or confidential, that isn't universal
 - `recovery_code_set` - MFA backup code generations
 - `recovery_code` - Individual backup codes (hashed)
 - `organization_admin` - Junction: users with admin access to organizations
@@ -299,7 +299,7 @@ Chain tracking via `origin_refresh_token_id` and `generation` fields.
 
 **Critical Design Decision:** There is **no `authorization_request` table** in this schema.
 
-**Why:** Prevents DoS attacks where unauthenticated users create unlimited DB records. Instead, authorization state is carried in signed JWTs that are verified server-side before creating the `authorization_code` record.
+**Why:** Prevents DoS attacks where unauthenticated users create unlimited DB records. A visitor who isn't signed in is sent to `/login` with the request in the address, and nothing is stored. `/authorize` makes a code, a signed JWT that carries the request, and its `authorization_code` row together, and only for a signed-in user who may use the client; `/token` verifies the JWT and then spends the row.
 
 ### Token Exchange Protection
 
@@ -315,7 +315,7 @@ Partial unique indexes enforce single-use semantics for authorization codes and 
 The `client_redirect_uri` table stores registered OAuth2 callback URLs for each client. Per OAuth2 spec (RFC 6749):
 
 - The `redirect_uri` parameter is **always required** in authorization requests, and must be one of the client's registered URIs: the server never substitutes a registered one, even when the client has only one
-- Validation uses **exact match only** - no prefix matching, no wildcards (prevents authorization code interception attacks)
+- Validation is an **exact match** - no prefix matching, no wildcards (prevents authorization code interception attacks). The one exception is the port of a loopback URI (RFC 8252 §7.3): a native client listens on whatever port the system gives it, so `http://127.0.0.1:<any port>/...` matches one registered with any port or none, and the user is asked first
 
 ### Universal Clients
 
@@ -410,7 +410,7 @@ The `auth_request_signing` and `access_token_signing` tables support automatic k
 
 A background cleaner thread continuously purges old transient data to prevent unbounded database growth:
 
-**Target tables:** Sessions, tokens (access/refresh/auth codes/passwordless/verification/reset), usage logs (client/resource server/organization keys, MFA), unconfirmed MFA methods, used recovery codes, revoked recovery code sets, and history tables.
+**Target tables:** Sessions, tokens (access/refresh/auth codes/passwordless/verification/reset/invitation), usage logs (client/resource server/organization keys, MFA), unconfirmed MFA methods, used recovery codes, revoked recovery code sets, and history tables.
 
 **Retention periods:** Configurable for usage logs (default 60 days), history tables (default 90 days), sessions/tokens grace periods (default 8 days). Short-lived tokens use hardcoded retention (1-7 days).
 
@@ -437,7 +437,7 @@ Cleanup queries filter on timestamp columns to identify purgeable rows. Indexes 
 ```sql
 CREATE INDEX idx_browser_expected_expiry ON browser(expected_expiry);
 CREATE INDEX idx_access_token_expected_expiry ON access_token(expected_expiry);
--- ... (7 total session/token tables)
+-- ... (8 total session/token tables)
 
 CREATE INDEX idx_client_key_usage_authenticated_at ON client_key_usage(authenticated_at);
 -- ... (4 total usage log tables)
