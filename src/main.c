@@ -597,13 +597,17 @@ static int init_field_keys(db_handle_t *db, const config_t *config) {
     if (have == 0) {
         log_info("Field encryption initialized (encryption_key stretched with %s, %d iterations)",
                  params.method, params.iterations);
-        /* Set when the database was made or last re-keyed, whatever the settings say since */
+        /* Set when the database was made or last re-keyed, whatever the settings say since.
+           Raising the count comes first only where the settings would make another weak one:
+           under argon2id the same setting has another scale, and 600,000 refuses the start */
         if (strcmp(params.method, "pbkdf2-sha256") == 0 &&
             params.iterations < STRICT_PBKDF2_MIN_ITERATIONS) {
+            int still_low = config->secret_hashing_algorithm == PASSWORD_HASH_PBKDF2_SHA256 &&
+                            config->secret_hash_max_iterations < STRICT_PBKDF2_MIN_ITERATIONS;
             log_warn("The encryption key's stretch stays at %d pbkdf2-sha256 iterations, under %d, "
-                     "until a re-key: raise secret_hash_max_iterations and, with every instance "
-                     "stopped, run ./auth-server --rekey (sql/README.md)",
-                     params.iterations, STRICT_PBKDF2_MIN_ITERATIONS);
+                     "until a re-key: %swith every instance stopped, run ./auth-server --rekey "
+                     "(sql/README.md)", params.iterations, STRICT_PBKDF2_MIN_ITERATIONS,
+                     still_low ? "raise secret_hash_max_iterations and, " : "");
         }
     } else {
         log_warn("encryption_key is used without stretching (no encryption_params row): with "
