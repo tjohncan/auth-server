@@ -874,7 +874,7 @@ int main(int argc, char **argv) {
     log_init(config->log_level);
 
     if (drophistory || rekey) {
-        char pg_buf[512];
+        char pg_buf[1024];
         const char *connection_string;
         int rc = connection_string_for(config, pg_buf, sizeof(pg_buf), &connection_string) != 0 ? 1
                  : drophistory ? run_drophistory(config, connection_string)
@@ -1015,7 +1015,7 @@ int main(int argc, char **argv) {
 
     /* Initialize database pool */
     log_info("Initializing database pool...");
-    char pg_conn_str[512];
+    char pg_conn_str[1024];
     const char *connection_string;
     if (connection_string_for(config, pg_conn_str, sizeof(pg_conn_str), &connection_string) != 0) {
         encrypt_cleanup();

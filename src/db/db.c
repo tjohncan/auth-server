@@ -1,3 +1,6 @@
+/* clock_gettime */
+#define _POSIX_C_SOURCE 200809L
+
 #include "db/db.h"
 #include "util/log.h"
 #include "util/str.h"
@@ -5,6 +8,9 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <time.h>
+#include <limits.h>
+#include <stdatomic.h>
 
 /* Backend-specific includes (conditionally compiled) */
 #ifdef DB_BACKEND_SQLITE
@@ -647,17 +653,52 @@ static int pg_disconnect(db_handle_t *db) {
 }
 
 /*
+ * While the database's host gives no answer, one connection tries it at a time. An
+ * attempt takes all of connect_timeout to fail, and a worker waiting it out serves
+ * nothing else, /health included; with every worker taking its turn, few requests
+ * would be answered until the host came back. So after an attempt that timed out, the
+ * next waits PG_RETRY_PAUSE_MS, one connection makes it, and the statements of the
+ * others fail at once meanwhile. An attempt refused at once, as while PostgreSQL
+ * restarts, costs nothing to repeat, so each connection makes its own.
+ */
+#define PG_RETRY_PAUSE_MS 5000
+
+/* When the next attempt may start, monotonic ms: 0 while the host answers, LLONG_MAX
+ * while one connection makes the attempt */
+static _Atomic long long pg_retry_at;
+
+static long long monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/*
  * Reconnect a dead PostgreSQL connection in place.
  * Uses PQreset (libpq re-establishes using original connect params).
- * Returns 0 on success, -1 if reconnect failed.
+ * Returns 0 on success, -1 if reconnect failed or another attempt comes first.
  */
 static int pg_reconnect(db_handle_t *db) {
     PGconn *conn = (PGconn *)db->connection;
+    long long started = monotonic_ms();
+    long long due = atomic_load(&pg_retry_at);
+
+    if (due != 0 && (started < due ||
+                     !atomic_compare_exchange_strong(&pg_retry_at, &due, LLONG_MAX))) {
+        return -1;
+    }
 
     log_warn("PostgreSQL connection lost, attempting reconnect...");
     PQreset(conn);
 
-    if (PQstatus(conn) != CONNECTION_OK) {
+    /* A new session: the hook holds again before it runs anything else */
+    db->session_ready = 0;
+
+    int connected = PQstatus(conn) == CONNECTION_OK;
+    long long now = monotonic_ms();
+    atomic_store(&pg_retry_at, connected || now - started < 1000 ? 0 : now + PG_RETRY_PAUSE_MS);
+
+    if (!connected) {
         char reason[384];
         pg_reason(NULL, conn, reason, sizeof(reason));
         snprintf(db->error_msg, sizeof(db->error_msg),
@@ -673,9 +714,6 @@ static int pg_reconnect(db_handle_t *db) {
         return -1;
     }
     PQclear(tz_result);
-
-    /* A new session: the hook holds again before it runs anything else */
-    db->session_ready = 0;
 
     log_info("PostgreSQL reconnected successfully");
     return 0;

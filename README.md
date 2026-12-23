@@ -802,7 +802,8 @@ and its randomness, not the hash, is what protects it. So they have a method of 
 iterations, well under a millisecond. Left unset, it's the password method. Anything else that waits
 behaves the same way, in smaller measure: a write that meets another's SQLite write lock
 waits for it (up to the 2.2 s busy timeout, then fails), and on PostgreSQL every query is a
-round trip the worker spends waiting.
+round trip the worker spends waiting, for about 20 seconds at most when the database's host
+stops answering; that request then fails.
 
 ## Design Philosophy
 

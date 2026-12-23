@@ -1664,6 +1664,19 @@ int config_build_pg_connection_string(const config_t *config, char *out, size_t 
 
     q = pg_quote_append(out, out_size, pos, config->db_password);
     if (q < 0) return -1;
+    pos += q;
+
+    /* When the database's host stops answering without closing its connections (a
+     * failover that loses the old host, a network partition), nothing comes back, and
+     * the kernel's own timers would hold every worker, /health included, for a quarter
+     * of an hour. So a connection gives up after about 10 seconds of unacknowledged data,
+     * or 15 of unanswered probes when idle, and a reconnect after 5. A live host
+     * acknowledges both while a long statement runs, so none is cut short. On a Unix
+     * socket only connect_timeout applies. */
+    n = snprintf(out + pos, out_size - pos,
+                 " connect_timeout=5 tcp_user_timeout=10000"
+                 " keepalives_idle=10 keepalives_interval=5 keepalives_count=3");
+    if (n < 0 || (size_t)n >= out_size - pos) return -1;
 
     return 0;
 }
