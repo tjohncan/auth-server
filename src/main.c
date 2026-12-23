@@ -878,6 +878,8 @@ int main(int argc, char **argv) {
         log_error("Failed to load configuration");
         return 1;
     }
+    /* The email command, and what it runs in turn, needs none of them */
+    config_unset_secret_env(config);
 
     /* Apply configured log level (parsed from config file / env var) */
     log_init(config->log_level);

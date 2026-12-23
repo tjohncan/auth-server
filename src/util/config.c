@@ -1696,6 +1696,13 @@ int config_build_pg_connection_string(const config_t *config, char *out, size_t 
     return 0;
 }
 
+void config_unset_secret_env(const config_t *config) {
+    unsetenv(config->db_password_env ? config->db_password_env : "AUTH_DB_PASSWORD");
+    unsetenv(config->encryption_key_env ? config->encryption_key_env : "AUTH_ENCRYPTION_KEY");
+    unsetenv(config->encryption_key_previous_env ? config->encryption_key_previous_env
+                                                 : "AUTH_ENCRYPTION_KEY_PREVIOUS");
+}
+
 void config_free(config_t *config) {
     if (!config) return;
 

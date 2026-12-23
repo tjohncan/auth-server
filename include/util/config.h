@@ -183,6 +183,14 @@ config_t *config_load(const char *config_file);
  */
 int config_build_pg_connection_string(const config_t *config, char *out, size_t out_size);
 
+/*
+ * Take the secrets config_load read from the environment (the database password and
+ * both encryption keys, under their configured names) out of it, so that no command
+ * the server runs inherits them. Call it once they're read, before any thread starts:
+ * unsetenv isn't safe once other threads read the environment.
+ */
+void config_unset_secret_env(const config_t *config);
+
 /* The shortest password_min_length strict accepts: NIST SP 800-63B's minimum
    for a password a person chooses */
 #define STRICT_PASSWORD_MIN_LENGTH 8
