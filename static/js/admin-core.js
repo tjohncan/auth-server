@@ -85,61 +85,48 @@ function ensureQRCodeLoaded() {
 
 /* Turn a non-OK response into a thrown Error.
  *
- * One case is not an error to show: a session that logged in with a password
- * alone, for a user who has MFA enrolled, is refused MFA management with
- * 403 "MFA verification required". The login page already runs the MFA step for
- * an existing session (mfa_step=1) and returns here afterwards, so send the user
- * there instead of alerting. The return keeps this page's query, so the client
- * the console was opened for is still selected when the user comes back. */
+ * Two are not errors to show, but the login page's to settle, which returns here
+ * afterwards. A session that's over: the tokens that open this page can outlive it,
+ * renewed at every visit, and the page would go on opening with nothing on it. And
+ * a session that logged in with a password alone, for a user who has MFA enrolled,
+ * refused MFA management: the login page runs the MFA step for an existing session
+ * (mfa_step=1). Told by their messages, since a wrong current password is a 401 too.
+ * The return keeps this page's query, so the client the console was opened for is
+ * still selected when the user comes back. */
 async function apiFail(response) {
-    const error = await response.json().catch(() => ({ error: 'Unknown error' }));
-    if (response.status === 403 && error.error === 'MFA verification required') {
+    /* Not JSON: a proxy's own page, at one of its limits or with the server away */
+    const error = await response.json().catch(() => ({
+        error: `the server is busy or out of reach (HTTP ${response.status}). Wait a minute and try again.`
+    }));
+    const over = response.status === 401 &&
+        (error.error === 'Authentication required' || error.error === 'Invalid or expired session');
+    const owesMFA = response.status === 403 && error.error === 'MFA verification required';
+    if (over || owesMFA) {
         /* replace, not href: Back must not land on the page that bounces again.
            Never settle: a throw here would run the caller's catch and flash its
            error alert while the page is already navigating away. */
-        window.location.replace('/login?mfa_step=1&return=' +
+        window.location.replace((owesMFA ? '/login?mfa_step=1&return=' : '/login?return=') +
             encodeURIComponent(window.location.pathname + window.location.search));
         return new Promise(() => {});
     }
     throw new Error(error.error || `HTTP ${response.status}`);
 }
 
-async function apiGet(endpoint) {
-    const response = await fetch(`${API_URL}${endpoint}`, { credentials: 'include' });
+async function api(method, endpoint, data) {
+    const options = { method, credentials: 'include' };
+    if (data !== undefined) {
+        options.headers = { 'Content-Type': 'application/json' };
+        options.body = JSON.stringify(data);
+    }
+    const response = await fetch(`${API_URL}${endpoint}`, options);
     if (!response.ok) await apiFail(response);
     return response.json();
 }
 
-async function apiPost(endpoint, data) {
-    const response = await fetch(`${API_URL}${endpoint}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify(data)
-    });
-    if (!response.ok) await apiFail(response);
-    return response.json();
-}
-
-async function apiPut(endpoint, data) {
-    const response = await fetch(`${API_URL}${endpoint}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify(data)
-    });
-    if (!response.ok) await apiFail(response);
-    return response.json();
-}
-
-async function apiDelete(endpoint) {
-    const response = await fetch(`${API_URL}${endpoint}`, {
-        method: 'DELETE',
-        credentials: 'include'
-    });
-    if (!response.ok) await apiFail(response);
-    return response.json();
-}
+const apiGet = (endpoint) => api('GET', endpoint);
+const apiPost = (endpoint, data) => api('POST', endpoint, data);
+const apiPut = (endpoint, data) => api('PUT', endpoint, data);
+const apiDelete = (endpoint, data) => api('DELETE', endpoint, data);
 
 // ===== UI Helpers =====
 

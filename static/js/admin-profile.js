@@ -41,10 +41,7 @@ let cachedHasVerifiedEmail = false;
 
 async function loadProfile() {
     try {
-        const response = await fetch(`${API_URL}/user/profile`, { credentials: 'include' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-        const profile = await response.json();
+        const profile = await apiGet('/user/profile');
         const username = profile.username || '(not set)';
         const formattedUserId = formatUUID(profile.user_id);
 
@@ -168,10 +165,7 @@ async function fetchUserInfo() {
 async function loadEmails() {
     if (!document.getElementById('emailsContent')) return;
     try {
-        const response = await fetch(`${API_URL}/user/emails`, { credentials: 'include' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-        const data = await response.json();
+        const data = await apiGet('/user/emails');
         const container = document.getElementById('emailsContent');
 
         if (data.emails.length === 0) {
@@ -243,9 +237,7 @@ async function loadConnectedApps() {
     if (!container) return;
     container.innerHTML = '<p>Loading connected apps...</p>';
     try {
-        const response = await fetch(`${API_URL}/user/connected-apps`, { credentials: 'include' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await response.json();
+        const data = await apiGet('/user/connected-apps');
         if (data.connected_apps.length === 0) {
             container.innerHTML = '<p class="text-muted text-italic">No connected apps.</p>';
             return;
@@ -281,16 +273,7 @@ async function loadConnectedApps() {
 async function disconnectApp(clientId, host) {
     if (!(await showConfirm(`Disconnect ${host}? It loses access until you sign in to it again.`))) return;
     try {
-        const response = await fetch(`${API_URL}/user/connected-apps`, {
-            method: 'DELETE',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
-            body: JSON.stringify({ client_id: clientId })
-        });
-        if (!response.ok) {
-            const error = await response.json().catch(() => ({ error: 'Unknown error' }));
-            throw new Error(error.error || `HTTP ${response.status}`);
-        }
+        await apiDelete('/user/connected-apps', { client_id: clientId });
         loadConnectedApps();
     } catch (error) {
         showAlert('Failed to disconnect the app: ' + error.message);
@@ -325,16 +308,7 @@ function addEmail() {
 async function deleteEmail(email) {
     if (!(await showConfirm(`Delete email address: ${email}?`))) return;
     try {
-        const response = await fetch(`${API_URL}/user/emails`, {
-            method: 'DELETE',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
-            body: JSON.stringify({ email })
-        });
-        if (!response.ok) {
-            const error = await response.json().catch(() => ({ error: 'Unknown error' }));
-            throw new Error(error.error || `HTTP ${response.status}`);
-        }
+        await apiDelete('/user/emails', { email });
         loadEmails();
     } catch (error) {
         showAlert('Failed to delete email: ' + error.message);
@@ -361,10 +335,7 @@ async function requestEmailVerification(email) {
             credentials: 'include',
             body: JSON.stringify({ email })
         });
-        if (!response.ok) {
-            const error = await response.json().catch(() => ({ error: 'Unknown error' }));
-            throw new Error(error.error || `HTTP ${response.status}`);
-        }
+        if (!response.ok) await apiFail(response);
         showModal('Verification Email Sent', `
             <p>A verification email has been sent to <strong>${escapeHtml(email)}</strong>.</p>
             <p class="mt-md">Check your inbox and click the verification link.</p>
@@ -402,17 +373,11 @@ function showChangeUsername() {
 
 async function changeUsername(newUsername) {
     try {
-        const response = await fetch(`${API_URL}/user/username`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
-            body: JSON.stringify({ new_username: newUsername })
-        });
-        if (response.ok) { showAlert('Username changed successfully!'); loadProfile(); }
-        else { const error = await response.json(); showAlert(`Failed to change username: ${error.error || 'Unknown error'}`); }
+        await apiPost('/user/username', { new_username: newUsername });
+        showAlert('Username changed successfully!');
+        loadProfile();
     } catch (error) {
-        console.error('Failed to change username:', error);
-        showAlert(`Error: ${error.message}`);
+        showAlert('Failed to change username: ' + error.message);
     }
 }
 
@@ -443,17 +408,10 @@ function showChangePassword() {
 
 async function changePassword(currentPassword, newPassword) {
     try {
-        const response = await fetch(`${API_URL}/user/password`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
-            body: JSON.stringify({ current_password: currentPassword, new_password: newPassword })
-        });
-        if (response.ok) { showAlert('Password changed successfully!'); }
-        else { const error = await response.json(); showAlert(`Failed to change password: ${error.error || 'Unknown error'}`); }
+        await apiPost('/user/password', { current_password: currentPassword, new_password: newPassword });
+        showAlert('Password changed successfully!');
     } catch (error) {
-        console.error('Failed to change password:', error);
-        showAlert(`Error: ${error.message}`);
+        showAlert('Failed to change password: ' + error.message);
     }
 }
 
