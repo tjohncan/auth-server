@@ -650,7 +650,11 @@ int oauth_exchange_authorization_code(db_handle_t *db,
             log_warn("Authorization code replay: revoked %d refresh, %d access tokens",
                      refresh_revoked, access_revoked);
         } else {
+            /* Answered as a fault, not a refusal: a client told its code is no good
+               drops it, and nothing would try the revocation again while the tokens
+               live. Told to try again, it brings the replay back, to be caught here */
             log_error("Failed to revoke token chain after authorization code replay");
+            return -2;
         }
 
         return 1;
@@ -872,7 +876,9 @@ int oauth_refresh_access_token(db_handle_t *db,
             log_warn("Refresh token replay: revoked %d refresh, %d access tokens",
                      refresh_revoked, access_revoked);
         } else {
+            /* Answered as a fault, as for a code (oauth_exchange_authorization_code) */
             log_error("Failed to revoke token chain after refresh token replay");
+            return -2;
         }
 
         return 1;

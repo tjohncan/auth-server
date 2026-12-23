@@ -403,17 +403,26 @@ static int code_from(const char *cookie, const char *client, const char *challen
     return ok ? 0 : -1;
 }
 
+/* The admin's, through the console's client, for this challenge */
+static int authorize_for(const char *challenge, char *code, size_t size) {
+    return code_from(g_admin_cookie, g_ui_client, challenge, code, size);
+}
+
 /* The same with the verifier's challenge */
 static int authorize(char *code, size_t size) {
     return authorize_for(PKCE_CHALLENGE, code, size);
 }
 
-static Reply exchange(const char *code, const char *verifier) {
+static Reply exchange_as(const char *client, const char *code, const char *verifier) {
     char form[4096];
     snprintf(form, sizeof(form),
              "grant_type=authorization_code&code=%s&redirect_uri=%s&client_id=%s&code_verifier=%s",
-             code, g_redirect_enc, g_ui_client, verifier);
+             code, g_redirect_enc, client, verifier);
     return post_form("/token", form);
+}
+
+static Reply exchange(const char *code, const char *verifier) {
+    return exchange_as(g_ui_client, code, verifier);
 }
 
 static Reply refresh(const char *refresh_token) {
@@ -2540,6 +2549,40 @@ static int test_database_failures(void) {
     reply_free(&r);
     if (status != 200) FAIL("unlinking the second resource server answered %d", status);
     printf("✓ a refused resource or scope leaves the refresh token working\n");
+
+    /* A rotated token replayed while its grant can't be revoked: 500, so the client
+       keeps it and tries again. A refusal would have it dropped, and the revocation
+       with it, while the grant's tokens live. Once the database works, the same
+       replay is refused, and the grant's newest token with it */
+    char newest[256];
+    r = refresh(rt);
+    got = r.status == 200 && field(&r, "refresh_token", newest, sizeof(newest)) == 0;
+    reply_free(&r);
+    if (!got || db_execute_direct(conn, HIDE_TABLE(SESSION_, "access_token")) != 0) {
+        FAIL("could not rotate the token, or hide the access tokens");
+    }
+    r = refresh(rt);
+    status = r.status;
+    reply_free(&r);
+    if (db_execute_direct(conn, SHOW_TABLE(SESSION_, "access_token")) != 0) {
+        FAIL("could not show the access tokens");
+    }
+    r = refresh(rt);
+    int again = r.status;
+    reply_free(&r);
+    r = refresh(newest);
+    int left = r.status;
+    reply_free(&r);
+    if (status != 500 || again != 400 || left != 400) {
+        FAIL("a replay whose revocation failed answered %d; once it could revoke, %d, and the "
+             "grant's newest token %d", status, again, left);
+    }
+    if (authorize(code, sizeof(code)) != 0) FAIL("/authorize did not redirect with a code");
+    r = exchange(code, PKCE_VERIFIER);
+    got = r.status == 200 && field(&r, "refresh_token", rt, sizeof(rt)) == 0;
+    reply_free(&r);
+    if (!got) FAIL("the code exchange failed");
+    printf("✓ a replay that can't be revoked answers 500, and once it can, its grant ends\n");
 
     /* A client lookup that fails, not a client that isn't there */
     if (db_execute_direct(conn, HIDE_TABLE(SECURITY_, "client")) != 0) {
