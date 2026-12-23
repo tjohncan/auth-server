@@ -1221,6 +1221,23 @@ int oauth_client_authenticate(db_handle_t *db,
     return 1;
 }
 
+/*
+ * The pin of the resource server a token of client P1's is for, as a subquery (RFC 8707):
+ * the one with the address asked for, or, with none asked for, the only one it's linked
+ * to. Client, organization and resource server active, client and resource server linked.
+ */
+#define LINKED_RESOURCE_SERVERS \
+    "FROM " TBL_RESOURCE_SERVER " RS1 " \
+    "JOIN " TBL_CLIENT_RESOURCE_SERVER " CRS1 ON CRS1.resource_server_pin = RS1.pin " \
+    "JOIN " TBL_CLIENT " C1 ON C1.pin = CRS1.client_pin " \
+    "JOIN " TBL_ORGANIZATION " O1 ON O1.pin = C1.organization_pin " \
+    "WHERE C1.pin = " P"1 AND C1.is_active = " BOOL_TRUE " " \
+    "AND RS1.is_active = " BOOL_TRUE " AND O1.is_active = " BOOL_TRUE " "
+#define RESOURCE_SERVER_AT(address) \
+    "(SELECT RS1.pin " LINKED_RESOURCE_SERVERS "AND RS1.address = " address " LIMIT 1)"
+#define RESOURCE_SERVER_ONLY \
+    "(SELECT MIN(RS1.pin) " LINKED_RESOURCE_SERVERS "HAVING COUNT(*) = 1)"
+
 int oauth_resolve_resource_server(db_handle_t *db, long long client_pin,
                                     const char *resource_address,
                                     long long *out_resource_server_pin,
@@ -1230,112 +1247,106 @@ int oauth_resolve_resource_server(db_handle_t *db, long long client_pin,
         return -1;
     }
 
+    const char *sql = resource_address
+        ? "SELECT RS.pin, RS.id FROM " TBL_RESOURCE_SERVER " RS "
+          "WHERE RS.pin = " RESOURCE_SERVER_AT(P"2")
+        : "SELECT RS.pin, RS.id FROM " TBL_RESOURCE_SERVER " RS "
+          "WHERE RS.pin = " RESOURCE_SERVER_ONLY;
+
     db_stmt_t *stmt = NULL;
-
-    if (resource_address) {
-        /* Path 1: Explicit resource address provided (RFC 8707) */
-        /* Validate all entities (client, resource_server, organization) are active and linked */
-        const char *sql =
-            "SELECT RS.pin, RS.id "
-            "FROM " TBL_RESOURCE_SERVER " RS "
-            "JOIN " TBL_CLIENT_RESOURCE_SERVER " CRS ON CRS.resource_server_pin = RS.pin "
-            "JOIN " TBL_CLIENT " C ON C.pin = CRS.client_pin "
-            "JOIN " TBL_ORGANIZATION " O ON O.pin = C.organization_pin "
-            "WHERE C.pin = " P"1 "
-            "AND C.is_active = " BOOL_TRUE " "
-            "AND RS.address = " P"2 "
-            "AND RS.is_active = " BOOL_TRUE " "
-            "AND O.is_active = " BOOL_TRUE " "
-            "LIMIT 1";
-
-        if (db_prepare(db, &stmt, sql) != 0) {
-            log_error("Failed to prepare resource server lookup by address");
-            return -1;
-        }
-
-        db_bind_int64(stmt, 1, client_pin);
-        db_bind_text(stmt, 2, resource_address, -1);
-
-        int rc = db_step(stmt);
-
-        if (rc == DB_ROW) {
-            *out_resource_server_pin = db_column_int64(stmt, 0);
-            const unsigned char *id_blob = db_column_blob(stmt, 1);
-            int id_blob_len = db_column_bytes(stmt, 1);
-            if (id_blob_len != 16) {
-                log_error("Invalid resource server ID length: %d", id_blob_len);
-                db_finalize(stmt);
-                return -1;
-            }
-            memcpy(out_resource_server_id, id_blob, 16);
-            db_finalize(stmt);
-            log_debug("Resolved resource server by address: address='%s', pin=%lld",
-                     resource_address, *out_resource_server_pin);
-            return 0;
-        } else if (rc == DB_DONE) {
-            db_finalize(stmt);
-            log_info("Resource server not found, inactive, or client not linked: address='%s'",
-                     resource_address);
-            return 1;
-        } else {
-            log_error("Error looking up resource server by address");
-            db_finalize(stmt);
-            return -1;
-        }
-    } else {
-        /* Path 2: No resource specified, fallback to single linked active resource */
-        /* Subquery enforces exactly 1 active link; outer join retrieves UUID */
-        const char *sql =
-            "SELECT sub.pin, RS.id "
-            "FROM ("
-            "  SELECT MIN(RS2.pin) AS pin "
-            "  FROM " TBL_RESOURCE_SERVER " RS2 "
-            "  JOIN " TBL_CLIENT_RESOURCE_SERVER " CRS ON CRS.resource_server_pin = RS2.pin "
-            "  JOIN " TBL_CLIENT " C ON C.pin = CRS.client_pin "
-            "  JOIN " TBL_ORGANIZATION " O ON O.pin = C.organization_pin "
-            "  WHERE C.pin = " P"1 "
-            "  AND C.is_active = " BOOL_TRUE " "
-            "  AND RS2.is_active = " BOOL_TRUE " "
-            "  AND O.is_active = " BOOL_TRUE " "
-            "  HAVING COUNT(*) = 1"
-            ") sub "
-            "JOIN " TBL_RESOURCE_SERVER " RS ON RS.pin = sub.pin";
-
-        if (db_prepare(db, &stmt, sql) != 0) {
-            log_error("Failed to prepare resource server fallback query");
-            return -1;
-        }
-
-        db_bind_int64(stmt, 1, client_pin);
-
-        int rc = db_step(stmt);
-
-        if (rc == DB_ROW) {
-            *out_resource_server_pin = db_column_int64(stmt, 0);
-            const unsigned char *id_blob = db_column_blob(stmt, 1);
-            int id_blob_len = db_column_bytes(stmt, 1);
-            if (id_blob_len != 16) {
-                log_error("Invalid resource server ID length: %d", id_blob_len);
-                db_finalize(stmt);
-                return -1;
-            }
-            memcpy(out_resource_server_id, id_blob, 16);
-            db_finalize(stmt);
-            log_debug("Resolved single linked resource server: pin=%lld",
-                     *out_resource_server_pin);
-            return 0;
-        } else if (rc == DB_DONE) {
-            /* No single linked active resource server: none, or more than one */
-            db_finalize(stmt);
-            log_info("Client has no single linked active resource server");
-            return 1;
-        } else {
-            log_error("Error querying linked resource servers");
-            db_finalize(stmt);
-            return -1;
-        }
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the resource server lookup");
+        return -1;
     }
+
+    db_bind_int64(stmt, 1, client_pin);
+    if (resource_address) db_bind_text(stmt, 2, resource_address, -1);
+
+    int rc = db_step(stmt);
+    if (rc == DB_ROW) {
+        *out_resource_server_pin = db_column_int64(stmt, 0);
+        const unsigned char *id_blob = db_column_blob(stmt, 1);
+        if (!id_blob || db_column_bytes(stmt, 1) != 16) {
+            log_error("Invalid resource server ID");
+            db_finalize(stmt);
+            return -1;
+        }
+        memcpy(out_resource_server_id, id_blob, 16);
+        db_finalize(stmt);
+        return 0;
+    }
+    db_finalize(stmt);
+    if (rc != DB_DONE) {
+        log_error("Error looking up the resource server");
+        return -1;
+    }
+    log_info(resource_address
+             ? "Resource server not found, inactive, or client not linked"
+             : "Client has no single linked active resource server");
+    return 1;
 }
+
+int oauth_grant_parties(db_handle_t *db, long long client_pin, long long user_account_pin,
+                        const char *resource_address, oauth_grant_parties_t *out) {
+    if (!db || !out) {
+        log_error("Invalid arguments to oauth_grant_parties");
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+
+    /* One row, whichever of them are there: NULLs for a user who isn't active and for no
+     * resource server */
+#define GRANT_PARTIES(resource_server) \
+    "SELECT UA.id, " \
+    "CASE WHEN EXISTS (SELECT 1 FROM " TBL_CLIENT_USER " CU " \
+    "WHERE CU.client_pin = " P"1 AND CU.user_account_pin = " P"2) THEN 1 ELSE 0 END, " \
+    "RS.pin, RS.id " \
+    "FROM (SELECT 1 AS one) X " \
+    "LEFT JOIN " TBL_USER_ACCOUNT " UA ON UA.pin = " P"2 AND UA.is_active = " BOOL_TRUE " " \
+    "LEFT JOIN " TBL_RESOURCE_SERVER " RS ON RS.pin = " resource_server
+    const char *sql = resource_address ? GRANT_PARTIES(RESOURCE_SERVER_AT(P"3"))
+                                       : GRANT_PARTIES(RESOURCE_SERVER_ONLY);
+#undef GRANT_PARTIES
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the lookup of a grant's user and resource server");
+        return -1;
+    }
+
+    db_bind_int64(stmt, 1, client_pin);
+    db_bind_int64(stmt, 2, user_account_pin);
+    if (resource_address) db_bind_text(stmt, 3, resource_address, -1);
+
+    if (db_step(stmt) != DB_ROW) {
+        log_error("Error looking up a grant's user and resource server");
+        db_finalize(stmt);
+        return -1;
+    }
+
+    unsigned char *const ids[2] = { out->user_account_id, out->resource_server_id };
+    int *const there[2] = { &out->user_active, &out->resource_server_found };
+    static const int columns[2] = { 0, 3 };
+    for (int i = 0; i < 2; i++) {
+        if (db_column_type(stmt, columns[i]) == DB_NULL) continue;
+        const void *blob = db_column_blob(stmt, columns[i]);
+        if (!blob || db_column_bytes(stmt, columns[i]) != 16) {
+            log_error("Invalid %s ID for a grant", i ? "resource server" : "user account");
+            db_finalize(stmt);
+            return -1;
+        }
+        memcpy(ids[i], blob, 16);
+        *there[i] = 1;
+    }
+    out->user_linked = db_column_int(stmt, 1);
+    out->resource_server_pin = db_column_int64(stmt, 2);
+    db_finalize(stmt);
+    return 0;
+}
+
+#undef LINKED_RESOURCE_SERVERS
+#undef RESOURCE_SERVER_AT
+#undef RESOURCE_SERVER_ONLY
 
 int oauth_resource_server_authenticate(db_handle_t *db,
                                         const unsigned char *resource_server_id,

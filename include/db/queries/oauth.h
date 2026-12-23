@@ -405,6 +405,26 @@ int oauth_resolve_resource_server(db_handle_t *db, long long client_pin,
                                     long long *out_resource_server_pin,
                                     unsigned char *out_resource_server_id);
 
+/* Who a grant's tokens are for */
+typedef struct {
+    int user_active;                       /* the user account is there and active, with its ID: */
+    unsigned char user_account_id[16];
+    int user_linked;                       /* linked to the client, universal or not */
+    int resource_server_found;             /* oauth_resolve_resource_server's 0, with: */
+    long long resource_server_pin;
+    unsigned char resource_server_id[16];
+} oauth_grant_parties_t;
+
+/*
+ * What a code exchange or a refresh must know of its user and its resource server before
+ * it issues a token, in one query: three would each be a round trip on PostgreSQL. Each
+ * part is told apart, since the caller answers each with an error of its own.
+ *
+ * Returns: 0, or -1 on error
+ */
+int oauth_grant_parties(db_handle_t *db, long long client_pin, long long user_account_pin,
+                        const char *resource_address, oauth_grant_parties_t *out);
+
 /*
  * Authenticate resource server with secret
  *
