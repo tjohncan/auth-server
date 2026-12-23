@@ -1243,18 +1243,44 @@ static void apply_env_overrides(config_t *config) {
     }
 }
 
+/* Whether text is what follows "https://" in an address: a host name, an IPv4 address or an
+ * IPv6 one in brackets, and a :port after it if there is one */
+static int is_url_host(const char *text) {
+    const char *end;
+    if (text[0] == '[') {
+        end = text + 1 + strspn(text + 1, "0123456789abcdefABCDEF:.");
+        if (end == text + 1 || *end++ != ']') return 0;
+    } else {
+        end = text + strspn(text, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                  "0123456789.-_");
+        if (end == text) return 0;
+    }
+    if (*end == ':') {
+        const char *port = end + 1;
+        end = port + strspn(port, "0123456789");
+        if (end == port) return 0;
+    }
+    return *end == '\0';
+}
+
 /*
  * Derive public_base_url (see config.h) once host and port are final. localhost
  * is a development setup reached directly, so http and the listen port; any other
- * host is reached through the TLS-terminating proxy, on the default port. An empty
- * host refuses the start: token issuers, links in emails and the console's
- * addresses (stored at bootstrap) would all be "https://".
+ * host is reached through the TLS-terminating proxy, on the default port. A host that's
+ * empty, or an address in full, refuses the start: token issuers, links in emails and the
+ * console's addresses (stored at bootstrap, for good) would all be "https://", or
+ * "https://https://auth.example.com".
  */
 static int set_public_base_url(config_t *config) {
     if (config->host[0] == '\0') {
         log_error("server_host is empty (in auth.conf, or %s): the server's public address, "
                   "https:// and the host, needs one",
                   config->server_host_env ? config->server_host_env : "AUTH_SERVER_HOST");
+        return -1;
+    }
+    if (!is_url_host(config->host)) {
+        log_error("server_host is '%s': it takes a host name alone, such as auth.example.com, "
+                  "without https:// or a path (a :port may follow it)", config->host);
         return -1;
     }
     size_t size = sizeof(config->public_base_url);

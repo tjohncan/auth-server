@@ -1362,7 +1362,8 @@ static int test_config(void) {
 
     /* An empty server_host refuses the start, from the file or from AUTH_SERVER_HOST,
        which is trimmed as the file's value is: the server's public address is built
-       from it, and an empty text variable is a value */
+       from it, and an empty text variable is a value. So does a whole address, or a host
+       with anything else round it, which "https://" would go in front of. */
     config_t *blank = config_from("server_host =\n");
     setenv("AUTH_SERVER_HOST", "  ", 1);
     config_t *env_blank = config_from("server_host = auth.example.com\n");
@@ -1374,13 +1375,27 @@ static int test_config(void) {
     config_free(blank);
     config_free(env_blank);
     config_free(padded);
+    static const struct { const char *line; const char *url; } host_lines[] = {
+        { "server_host = https://auth.example.com\n", NULL },
+        { "server_host = auth.example.com/\n", NULL },
+        { "server_host = auth example.com\n", NULL },
+        { "server_host = auth.example.com:\n", NULL },
+        { "server_host = auth.example.com:8443\n", "https://auth.example.com:8443" },
+        { "server_host = [2001:db8::1]:8443\n", "https://[2001:db8::1]:8443" },
+    };
+    for (size_t i = 0; i < sizeof(host_lines) / sizeof(host_lines[0]); i++) {
+        config_t *c = config_from(host_lines[i].line);
+        ok_host = ok_host && (host_lines[i].url ? c && strcmp(c->public_base_url, host_lines[i].url) == 0
+                                                : c == NULL);
+        config_free(c);
+    }
     if (!ok_host) {
-        log_error("Config: an empty server_host didn't refuse the start, or AUTH_SERVER_HOST "
-                  "wasn't trimmed");
+        log_error("Config: a server_host that's empty or more than a host didn't refuse the "
+                  "start, one with a port did, or AUTH_SERVER_HOST wasn't trimmed");
         return 1;
     }
-    log_info("  server_host: empty refuses the start, in the file or AUTH_SERVER_HOST, which is "
-             "trimmed (OK)");
+    log_info("  server_host: empty or more than a host and port refuses the start, in the file "
+             "or AUTH_SERVER_HOST, which is trimmed (OK)");
 
     /* An empty db_path refuses the start with SQLite, which would open a temporary
        database; a PostgreSQL configuration doesn't use it. Any other path is taken
