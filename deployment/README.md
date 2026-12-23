@@ -151,9 +151,13 @@ docker compose run --rm --no-deps nginx nginx -t
 docker compose restart nginx
 
 # Certificate renewal is automatic (certbot checks every 12h, nginx reloads to pick up new certs).
-# To force a manual renewal:
-docker compose run --rm certbot renew
+# To check for one now, and serve it. The entrypoint is named because the service's own is a
+# loop that never returns, and the webroot because the first certificate (step 3) was made
+# with certbot's own server, which needs port 80:
+docker compose run --rm --entrypoint certbot certbot renew --webroot -w /var/www/certbot
 docker compose exec nginx nginx -s reload
+# certbot renews a certificate near its end only. To replace one sooner, after a key leak
+# say, add --force-renewal to the first command.
 
 # A maintenance run (--drophistory, --rekey; sql/README.md) needs every instance stopped;
 # it refuses to run otherwise, and an instance won't start while it runs

@@ -94,6 +94,7 @@ services:
   certbot:
     image: certbot/certbot:latest
     container_name: auth-certbot
+    restart: unless-stopped
 
     volumes:
       - /etc/letsencrypt:/etc/letsencrypt
