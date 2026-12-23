@@ -90,7 +90,8 @@ class OAuthClient {
         this.clientId = config.clientId;
         this.redirectUri = config.redirectUri;
         this.scope = config.scope || 'openid';
-        this.refreshBufferSeconds = config.refreshBufferSeconds || 60;
+        /* 0 is a buffer like any other: no early refresh */
+        this.refreshBufferSeconds = config.refreshBufferSeconds == null ? 60 : config.refreshBufferSeconds;
         this.onSessionExpired = config.onSessionExpired || null;
         this.onTokenRefresh = config.onTokenRefresh || null;
         this._tokenStorage = config.tokenStorage === 'session' ? sessionStorage : localStorage;
