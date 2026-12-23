@@ -269,11 +269,14 @@ int user_get_emails(db_handle_t *db, long long user_account_pin,
 /*
  * Add email to user account
  *
- * Inserts a new unverified, non-primary email.
+ * Inserts a new unverified, non-primary email, up to USER_EMAILS_MAX of them. Nothing
+ * else limits what a user adds or takes unverified ones away, and the console shows one
+ * page of this many.
  * Caller should check user_email_exists() first.
  *
- * Returns: 0 on success, -1 on error
+ * Returns: 0 on success, 1 if the account has its most already, -1 on error
  */
+#define USER_EMAILS_MAX 20
 int user_add_email(db_handle_t *db, long long user_account_pin,
                    const char *email);
 

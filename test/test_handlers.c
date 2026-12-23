@@ -5603,6 +5603,18 @@ static int test_refusals(void) {
     if (!told_apart("an address nobody verified", refused, allowed)) return 1;
     printf("✓ an unverified address signs no one in, and gets no reset link\n");
 
+    /* 5b. Twenty addresses to an account: nothing takes an unverified one away but its user */
+    int held = 1;
+    for (added = 200; added == 200 && held < 30; ) {
+        snprintf(json, sizeof(json), "{\"email\":\"member%d@example.com\"}", held);
+        r = post_json("/api/user/emails", member, json);
+        added = r.status;
+        reply_free(&r);
+        if (added == 200) held++;
+    }
+    if (added != 409 || held != 20) FAIL("an account took %d addresses, then answered %d", held, added);
+    printf("✓ an account takes twenty addresses, and no more\n");
+
 #ifdef EMAIL_SUPPORT
     /* 6. A sign-in link's form posted from another site: login CSRF, the attacker's own
           link signing this browser in as them */

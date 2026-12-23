@@ -1041,7 +1041,9 @@ int user_add_email(db_handle_t *db, long long user_account_pin,
     const char *sql =
         "INSERT INTO " TBL_USER_EMAIL " "
         "(user_account_pin, email_address, email_hash) "
-        "VALUES (" P"1, " P"2, " P"3)";
+        "SELECT " P"1, " P"2, " P"3 "
+        "WHERE (SELECT COUNT(*) FROM " TBL_USER_EMAIL " WHERE user_account_pin = " P"1) < " P"4 "
+        "RETURNING pin";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -1052,11 +1054,13 @@ int user_add_email(db_handle_t *db, long long user_account_pin,
     db_bind_int64(stmt, 1, user_account_pin);
     db_bind_text(stmt, 2, encrypted_email, -1);
     db_bind_text(stmt, 3, email_hash, -1);
+    db_bind_int(stmt, 4, USER_EMAILS_MAX);
 
     int rc = db_step(stmt);
     db_finalize(stmt);
 
-    if (rc != DB_DONE) {
+    if (rc == DB_DONE) return 1;
+    if (rc != DB_ROW) {
         log_error("Failed to insert user_email");
         return -1;
     }

@@ -638,10 +638,16 @@ HttpResponse *add_email_handler(const HttpRequest *req) {
         goto cleanup;
     }
 
-    if (user_add_email(db, session.user_account_pin, email) != 0) {
-        resp = response_json_error(500, "Failed to add email");
-    } else {
+    int added = user_add_email(db, session.user_account_pin, email);
+    if (added == 0) {
         resp = response_json_ok("{\"message\":\"Email added\"}");
+    } else if (added == 1) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "An account has %d addresses at most: delete one first",
+                 USER_EMAILS_MAX);
+        resp = response_json_error(409, msg);
+    } else {
+        resp = response_json_error(500, "Failed to add email");
     }
 
 cleanup:
