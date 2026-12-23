@@ -174,6 +174,21 @@ async function renderOrgManagement(scrollTarget) {
     homeLink.classList.remove('hidden');
 }
 
+/* Each list is one page of at most 100: when the server holds more, say so, rather than
+ * end where the page does. rows is what the page shows. */
+function cutNote(data, rows) {
+    const total = data.pagination ? data.pagination.total : rows.length;
+    return total > rows.length
+        ? `<p class="text-muted text-sm">Showing ${rows.length} of ${total}. The API lists the rest.</p>` : '';
+}
+
+/* The same for a picker whose page holds nothing left to link */
+function noneToLink(data, rows, what) {
+    return data.pagination && data.pagination.total > rows.length
+        ? `The first ${rows.length} active ${what} are all linked. The API links the rest.`
+        : `No available ${what} to link.`;
+}
+
 async function renderOrgList(container) {
     const isActiveParam = orgMgmt.filter === 'all' ? '' :
                           orgMgmt.filter === 'active' ? '&is_active=true' : '&is_active=false';
@@ -196,6 +211,7 @@ async function renderOrgList(container) {
         </div>
     `;
 
+    html += cutNote(data, data.organizations);
     if (data.organizations.length === 0) {
         html += '<p>No organizations found.</p>';
     } else {
@@ -272,6 +288,7 @@ async function renderOrgDetail(container) {
             </div>
         </div>`;
 
+    html += cutNote(rsData, rsData.resource_servers);
     if (rsData.resource_servers.length === 0) {
         html += '<p class="text-muted">No resource servers configured.</p>';
     } else {
@@ -310,6 +327,7 @@ async function renderOrgDetail(container) {
             </div>
         </div>`;
 
+    html += cutNote(clientData, clientData.clients);
     if (clientData.clients.length === 0) {
         html += '<p class="text-muted">No clients configured.</p>';
     } else {
@@ -375,6 +393,7 @@ async function renderResourceServerDetail(container) {
     const rsKeysData = await apiGet(`/admin/resource-server-keys?resource_server_id=${orgMgmt.rsId}&limit=100&is_active=1`);
     html += `<button data-action="create-rs-key" data-rs-id="${orgMgmt.rsId}" class="btn-blue mb-md">+ Generate Key</button>`;
 
+    html += cutNote(rsKeysData, rsKeysData.keys);
     if (rsKeysData.keys.length === 0) {
         html += '<p class="text-muted">No keys configured.</p>';
     } else {
@@ -403,6 +422,7 @@ async function renderResourceServerDetail(container) {
     const linkData = await apiGet(`/admin/resource-server-clients?resource_server_id=${orgMgmt.rsId}&limit=100`);
     html += `<button data-action="link-rs-to-client" data-rs-id="${orgMgmt.rsId}" class="btn-blue mb-md">+ Link Client</button>`;
 
+    html += cutNote(linkData, linkData.links);
     if (linkData.links.length === 0) {
         html += '<p class="text-muted">No clients linked to this resource server.</p>';
     } else {
@@ -476,6 +496,7 @@ async function renderClientDetail(container) {
         const clientKeysData = await apiGet(`/admin/client-keys?client_id=${orgMgmt.clientId}&limit=100&is_active=1`);
         html += `<button data-action="create-client-key" data-client-id="${orgMgmt.clientId}" class="btn-blue mb-md">+ Generate Key</button>`;
 
+        html += cutNote(clientKeysData, clientKeysData.keys);
         if (clientKeysData.keys.length === 0) {
             html += '<p class="text-muted">No keys configured.</p>';
         } else {
@@ -506,6 +527,7 @@ async function renderClientDetail(container) {
         const uriData = await apiGet(`/admin/client-redirect-uris?client_id=${orgMgmt.clientId}&limit=100`);
         html += `<button data-action="add-redirect-uri" data-client-id="${orgMgmt.clientId}" class="btn-blue mb-md">+ Add Redirect URI</button>`;
 
+        html += cutNote(uriData, uriData.redirect_uris);
         if (uriData.redirect_uris.length === 0) {
             html += '<p class="text-muted">No redirect URIs configured.</p>';
         } else {
@@ -528,6 +550,7 @@ async function renderClientDetail(container) {
     const linkData = await apiGet(`/admin/client-resource-servers?client_id=${orgMgmt.clientId}&limit=100`);
     html += `<button data-action="link-client-to-rs" data-client-id="${orgMgmt.clientId}" class="btn-blue mb-md">+ Link Resource Server</button>`;
 
+    html += cutNote(linkData, linkData.links);
     if (linkData.links.length === 0) {
         html += '<p class="text-muted">No resource servers linked.</p>';
     } else {
@@ -810,11 +833,11 @@ async function deleteRedirectURI(clientId, redirectUri) {
 }
 
 async function linkClientToRS(clientId) {
-    const rsData = await apiGet(`/admin/resource-servers?organization_id=${orgMgmt.orgId}&limit=100`);
+    const rsData = await apiGet(`/admin/resource-servers?organization_id=${orgMgmt.orgId}&is_active=true&limit=100`);
     const currentLinks = await apiGet(`/admin/client-resource-servers?client_id=${clientId}&limit=100`);
     const linkedIds = new Set(currentLinks.links.map(l => l.resource_server_id));
-    const availableRS = rsData.resource_servers.filter(rs => !linkedIds.has(rs.id) && rs.is_active);
-    if (availableRS.length === 0) { showAlert('No available resource servers to link.'); return; }
+    const availableRS = rsData.resource_servers.filter(rs => !linkedIds.has(rs.id));
+    if (availableRS.length === 0) { showAlert(noneToLink(rsData, rsData.resource_servers, 'resource servers')); return; }
     const options = availableRS.map(rs => ({ value: rs.id, label: `${rs.display_name} (${rs.code_name})` }));
     const { modal, close } = showModal('Link Resource Server', `
         <form id="linkRSForm">
@@ -835,11 +858,11 @@ async function linkClientToRS(clientId) {
 }
 
 async function linkRSToClient(rsId) {
-    const clientData = await apiGet(`/admin/clients?organization_id=${orgMgmt.orgId}&limit=100`);
+    const clientData = await apiGet(`/admin/clients?organization_id=${orgMgmt.orgId}&is_active=true&limit=100`);
     const currentLinks = await apiGet(`/admin/resource-server-clients?resource_server_id=${rsId}&limit=100`);
     const linkedIds = new Set(currentLinks.links.map(l => l.client_id));
-    const availableClients = clientData.clients.filter(c => !linkedIds.has(c.id) && c.is_active);
-    if (availableClients.length === 0) { showAlert('No available clients to link.'); return; }
+    const availableClients = clientData.clients.filter(c => !linkedIds.has(c.id));
+    if (availableClients.length === 0) { showAlert(noneToLink(clientData, clientData.clients, 'clients')); return; }
     const options = availableClients.map(c => ({ value: c.id, label: `${c.display_name} (${c.code_name})` }));
     const { modal, close } = showModal('Link Client', `
         <form id="linkClientForm">
