@@ -4556,6 +4556,67 @@ static int invited(const Reply *r, const char *email, char *token, size_t size) 
 #endif
 }
 
+/* A resource server's calls about a user of this client: link, or unlink */
+static int client_user(const char *method, const char *client, const char *user) {
+    char json[sizeof(g_rs_auth) + 160];
+    snprintf(json, sizeof(json), "{%s,\"client_id\":\"%s\",\"user_id\":\"%s\"}",
+             g_rs_auth, client, user);
+    Reply r = request(method, "/api/rs/client-users", NULL, NULL, "application/json", json);
+    int status = r.status;
+    reply_free(&r);
+    return status;
+}
+
+/*
+ * Unlinking a user from a client ends what they hold through it, and linking them
+ * again brings none of it back: a code they took before the unlink doesn't exchange
+ * after. With the resource server and key test_provisioning made.
+ */
+static int test_unlinked_code(void) {
+    printf("\n=== A code outlives no unlink ===\n");
+
+    char json[512], rs[33], client[33], user[33], cookie[256], code[2048], redirect[256];
+    if (sscanf(g_rs_auth, "\"resource_server_id\":\"%32[0-9a-f]\"", rs) != 1) {
+        FAIL("no resource server to call as");
+    }
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"unlinking\","
+             "\"display_name\":\"Unlinking\",\"client_type\":\"public\","
+             "\"grant_type\":\"authorization_code\",\"access_token_ttl_seconds\":600,"
+             "\"issue_refresh_tokens\":true}", g_org_id);
+    if (admin_create("/api/admin/clients", json, "id", client, sizeof(client)) != 0) return 1;
+    snprintf(redirect, sizeof(redirect), "%s/callback", g_config->public_base_url);
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"redirect_uri\":\"%s\"}", client, redirect);
+    Reply r = post_json("/api/admin/client-redirect-uris", g_admin_cookie, json);
+    int uri = r.status;
+    reply_free(&r);
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"resource_server_id\":\"%s\"}", client, rs);
+    r = post_json("/api/admin/client-resource-servers", g_admin_cookie, json);
+    int linked = r.status;
+    reply_free(&r);
+    r = admin_port("POST", "/api/admin/users", NULL,
+                   "{\"username\":\"unlinked\",\"password\":\"an unlinked password\"}");
+    int made = r.status == 200 && field(&r, "user_id", user, sizeof(user)) == 0;
+    reply_free(&r);
+    if (uri != 200 || linked != 200 || !made ||
+        login("unlinked", "an unlinked password", cookie, sizeof(cookie)) != 0 ||
+        client_user("POST", client, user) != 200 ||
+        code_from(cookie, client, PKCE_CHALLENGE, code, sizeof(code)) != 0) {
+        FAIL("could not set up a client, a user linked to it, and a code (%d, %d)", uri, linked);
+    }
+
+    int off = client_user("DELETE", client, user);
+    int on = client_user("POST", client, user);
+    r = exchange_as(client, code, PKCE_VERIFIER);
+    int status = r.status;
+    reply_free(&r);
+    if (off != 200 || on != 200 || status != 400) {
+        FAIL("unlinking answered %d, linking again %d, and the code taken before then %d",
+             off, on, status);
+    }
+    printf("✓ a code taken before an unlink doesn't exchange once the user is linked again\n");
+    return 0;
+}
+
 /*
  * Provisioning an address twice makes one account, not two. With email support
  * one still pending is invited again, to the mailbox, up to five times an hour,
@@ -4959,7 +5020,7 @@ int main(void) {
 #ifdef EMAIL_SUPPORT
                  test_email_links() ||
 #endif
-                 test_provisioning();
+                 test_provisioning() || test_unlinked_code();
 
     router_destroy(g_router);
     db_pool_shutdown();

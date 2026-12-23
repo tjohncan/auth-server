@@ -1230,14 +1230,22 @@ int rs_client_user_unlink(db_handle_t *db, long long client_pin,
 
     /* Unlinking withdraws the user's access through this client. The use-time
      * checks read the link, but linking the user again would bring back every
-     * token the pair still held, so the pair's refresh and access tokens are
-     * revoked as the link goes. On every call, the link there or not, so calling
+     * token the pair still held, and let a code they hold still be exchanged, so
+     * the pair's codes are spent and their refresh and access tokens revoked as
+     * the link goes. On every call, the link there or not, so calling
      * it again sweeps up a token issued while an unlink ran. A universal client
      * needs no link to sign anyone in, so unlinking from one withdraws nothing
      * and revokes nothing. Sessions stay: they are the user's, not the client's. */
     const char *steps[] = {
         "DELETE FROM " TBL_CLIENT_USER " "
         "WHERE client_pin = " P"1 AND user_account_pin = " P"2",
+
+        /* Before the tokens, so that on PostgreSQL an exchange under way, which holds
+         * its code's row, is waited for, and the tokens it made are revoked with the rest */
+        "UPDATE " TBL_AUTHORIZATION_CODE " "
+        "SET is_exchanged = " BOOL_TRUE ", exchanged_at = " NOW ", updated_at = " NOW " "
+        "WHERE client_pin = " P"1 AND user_account_pin = " P"2 AND is_exchanged = " BOOL_FALSE " "
+        "AND expected_expiry > " NOW,
 
         "UPDATE " TBL_REFRESH_TOKEN " "
         "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
