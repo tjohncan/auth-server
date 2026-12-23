@@ -1196,11 +1196,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Register static files from ./static/ directory */
-    register_static_files(router, config);
-
-    /* Load templates from ./templates/ directory: every one this build renders */
-    if (template_init("./templates") != 0 || missing_templates("./templates") != 0) {
+    /* Register static files from ./static/ directory, then load templates from
+       ./templates/: every one this build renders, linking to the static files' versions */
+    if (register_static_files(router, config) != 0 ||
+        template_init("./templates") != 0 || missing_templates("./templates") != 0 ||
+        template_rewrite(static_version_links) != 0) {
         router_destroy(router);
         db_pool_shutdown();
         encrypt_cleanup();

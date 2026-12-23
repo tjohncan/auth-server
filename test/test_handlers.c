@@ -73,6 +73,7 @@ typedef struct {
     char *location;
     char *cookie;      /* "__Host-session=..." from Set-Cookie, if any */
     char *challenge;   /* WWW-Authenticate, if any */
+    char *caching;     /* Cache-Control, if any */
     char *body;
 } Reply;
 
@@ -80,6 +81,7 @@ static void reply_free(Reply *r) {
     free(r->location);
     free(r->cookie);
     free(r->challenge);
+    free(r->caching);
     free(r->body);
     memset(r, 0, sizeof(*r));
 }
@@ -113,6 +115,9 @@ static Reply send_raw(const char *raw) {
         }
         if (!r.challenge && strcasecmp(name, "WWW-Authenticate") == 0) {
             r.challenge = str_dup(value);
+        }
+        if (!r.caching && strcasecmp(name, "Cache-Control") == 0) {
+            r.caching = str_dup(value);
         }
     }
     r.body = resp->body ? strndup(resp->body, resp->body_length) : str_dup("");
@@ -311,6 +316,85 @@ static int setup(void) {
                    g_org_id, sizeof(g_org_id)) != 0) {
         FAIL("no bootstrap organization");
     }
+    return 0;
+}
+
+/* ============================================================================
+ * Page files
+ * ============================================================================ */
+
+/* The script and stylesheet links of a page, and how many of them name a version; the
+   first script's, version and all, into script */
+static int versioned_links(const char *page, int *versioned, char *script, size_t size) {
+    static const char *const dirs[] = { "=\"/js/", "=\"/css/", "=\"/library/" };
+    int links = 0;
+    *versioned = 0;
+    script[0] = '\0';
+    for (int d = 0; d < 3; d++) {
+        for (const char *p = page; (p = strstr(p, dirs[d])) != NULL; p++) {
+            size_t path = strcspn(p + 2, "?\""), whole = strcspn(p + 2, "\"");
+            links++;
+            if (whole == path + strlen("?v=") + 12) (*versioned)++;
+            if (d == 0 && !script[0]) snprintf(script, size, "%.*s", (int)whole, p + 2);
+        }
+    }
+    return links;
+}
+
+/*
+ * A page asks for each of its files by a version made from the file's content, and only a
+ * file asked for by the version it has is kept for good. So after an upgrade no browser
+ * runs one release's script beside another's, as when a sign-in page from its cache lacked
+ * a function the server's scripts call.
+ */
+static int test_page_files(void) {
+    printf("\n=== Page files ===\n");
+
+    Router *api = g_router;
+    g_router = router_create();
+    char script[128], other[160], bare[128];
+    int versioned = 0;
+    if (register_static_files(g_router, g_config) != 0) FAIL("the static files weren't registered");
+    Reply r = request("GET", "/login", NULL, NULL, NULL, NULL);
+    int links = versioned_links(r.body, &versioned, script, sizeof(script));
+    int page = r.status == 200 && r.caching && strcmp(r.caching, "no-cache") == 0;
+    reply_free(&r);
+    if (!page || links < 4 || versioned != links) {
+        FAIL("the sign-in page may be kept (%d), or names versions for %d of its %d files",
+             !page, versioned, links);
+    }
+
+    size_t path = strcspn(script, "?");
+    snprintf(bare, sizeof(bare), "%.*s", (int)path, script);
+    snprintf(other, sizeof(other), "%s?v=0123456789ab", bare);
+    const char *const targets[] = { script, other, bare };
+    static const char *const kept[] = {
+        "public, max-age=31536000, immutable", "no-store", "public, max-age=3600" };
+    for (int i = 0; i < 3; i++) {
+        r = request("GET", targets[i], NULL, NULL, NULL, NULL);
+        int as_said = r.status == 200 && r.caching && strcmp(r.caching, kept[i]) == 0;
+        if (!as_said) {
+            FAIL("%s answered %d, Cache-Control: %s, not %s", targets[i], r.status,
+                 r.caching ? r.caching : "(none)", kept[i]);
+        }
+        reply_free(&r);
+    }
+
+    /* The pages made from templates too */
+    int rewritten = template_rewrite(static_version_links);
+    router_destroy(g_router);
+    g_router = api;
+    r = request("GET", "/accept-invitation?token=nosuch", NULL, NULL, NULL, NULL);
+    links = versioned_links(r.body, &versioned, script, sizeof(script));
+    int made = r.status == 400;
+    reply_free(&r);
+    static_files_cleanup();
+    template_cleanup();
+    template_init("./templates");
+    if (rewritten != 0 || !made || links < 2 || versioned != links) {
+        FAIL("a page made from a template names versions for %d of its %d files", versioned, links);
+    }
+    printf("✓ pages name their files' versions, and a file is kept for good only by the one it has\n");
     return 0;
 }
 
@@ -5538,7 +5622,7 @@ int main(void) {
     g_router = router_create();
     register_routes(g_router);
 
-    int failed = setup() || test_logout() || test_authorization_code_flow() ||
+    int failed = setup() || test_page_files() || test_logout() || test_authorization_code_flow() ||
                  test_redirect_uris() || test_issuer() ||
                  test_client_credentials() || test_field_kinds() ||
                  test_active_clashes() ||

@@ -518,8 +518,14 @@ HttpResponse *index_handler(const HttpRequest *req);
 /* GET /static/... - Serves static files from ./static/ directory */
 HttpResponse *static_file_handler(const HttpRequest *req);
 
-/* Register all static files from ./static/ directory as routes */
-void register_static_files(Router *router, const config_t *config);
+/* Register all static files from ./static/ directory as routes. Returns 0, or -1 (logged) */
+int register_static_files(Router *router, const config_t *config);
+
+/* html with each link to a static file (href="/css/base.css") naming the version it has
+ * (href="/css/base.css?v=<hash>"), which is what lets a browser keep the file for good.
+ * After register_static_files, for the pages rendered from templates; the static ones have
+ * theirs. The caller frees it; NULL (logged) if out of memory. */
+char *static_version_links(const char *html);
 
 /* Register every API endpoint (routes.c). main.c and test-handlers both use it,
  * so the tests dispatch through the server's own route table. */
