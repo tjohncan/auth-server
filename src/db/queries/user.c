@@ -735,9 +735,11 @@ int user_get_management_ui_setups(db_handle_t *db, long long user_account_pin,
         "  C.id, C.code_name, C.display_name, "
         "  F.address "
         "FROM " TBL_USER_ACCOUNT " A "
-        "LEFT JOIN " TBL_CLIENT_USER " B ON A.pin = B.user_account_pin "
-        "JOIN " TBL_CLIENT " C ON B.client_pin = C.pin "
-        "  OR C.is_universal = " BOOL_TRUE " "
+        /* Asked by the pair, which client_user's index is on: joined by the user alone,
+           it was read whole */
+        "JOIN " TBL_CLIENT " C ON C.is_universal = " BOOL_TRUE " "
+        "  OR EXISTS (SELECT 1 FROM " TBL_CLIENT_USER " B "
+        "             WHERE B.client_pin = C.pin AND B.user_account_pin = A.pin) "
         "JOIN " TBL_ORGANIZATION " D ON C.organization_pin = D.pin "
         "JOIN " TBL_CLIENT_RESOURCE_SERVER " E ON C.pin = E.client_pin "
         "JOIN " TBL_RESOURCE_SERVER " F ON E.resource_server_pin = F.pin "
