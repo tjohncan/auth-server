@@ -382,6 +382,12 @@ create unique index uix_user_email_verified
   on security.user_email(email_hash)
   where is_verified = true;
 
+-- An address in any state, which the unique index above leaves out when it isn't
+-- verified: a pending account provisioned again, the cleanup of other accounts' copies
+-- when its owner verifies it, and the hourly mail caps
+create index idx_user_email_hash
+  on security.user_email(email_hash);
+
 create unique index uix_user_email_user_primary
   on security.user_email(user_account_pin)
   where is_primary = true;
@@ -883,6 +889,11 @@ create index idx_access_token_client_resource_server
 
 create index idx_invitation_token_user
   on session.invitation_token(user_account_pin);
+
+-- By address: the hourly cap, and the cleanup and the foreign key's check when an
+-- address goes
+create index idx_invitation_token_user_email
+  on session.invitation_token(user_email_pin, issued_at);
 
 -- A set's codes, found by their set: listing them, counting the unused ones,
 -- spending one, and the cleaner's check that a revoked set is empty. A foreign
