@@ -142,6 +142,29 @@ static char *form_get_param(const char *body, const char *key) {
  *
  * Returns NULL on success, or an error response for the caller to return.
  */
+/*
+ * invalid_client for a client that didn't authenticate at /token or /revoke: 401, with
+ * the challenge every 401 must carry (RFC 9110 Section 15.5.2), naming HTTP Basic, which
+ * both take beside the form's client_secret (RFC 6749 Section 5.2).
+ */
+static HttpResponse *client_unauthenticated(const char *description) {
+    HttpResponse *resp = response_oauth_error(401, "invalid_client", description);
+    if (resp) http_response_set_header(resp, "WWW-Authenticate", "Basic realm=\"auth\"");
+    return resp;
+}
+
+/*
+ * No such client, at /token or /revoke. 400 for one named in the form alone; 401 with the
+ * challenge for one whose credentials came by HTTP Basic, as RFC 6749 Section 5.2 requires.
+ */
+static HttpResponse *client_not_found(const HttpRequest *req) {
+    const char *auth = http_request_get_header(req, "Authorization");
+    if (auth && strncasecmp(auth, "Basic ", 6) == 0) {
+        return client_unauthenticated("Client not found");
+    }
+    return response_oauth_error(400, "invalid_client", "Client not found");
+}
+
 static HttpResponse *authenticate_token_client(db_handle_t *db,
                                                 const HttpRequest *req,
                                                 const unsigned char *client_id,
@@ -186,7 +209,7 @@ static HttpResponse *authenticate_token_client(db_handle_t *db,
     }
     if (lookup == 0 && uuid_refused && registered[0]) {
         log_info("An agent's client UUID at %s: an agent uses its URL", operation);
-        return response_oauth_error(400, "invalid_client", "Client not found");
+        return client_not_found(req);
     }
     if (lookup == -2) {
         /* The database failed — do not blame the caller for it. Telling a client with a
@@ -197,7 +220,7 @@ static HttpResponse *authenticate_token_client(db_handle_t *db,
     }
     if (lookup != 0) {
         log_info("Unknown client at %s", operation);
-        return response_oauth_error(400, "invalid_client", "Client not found");
+        return client_not_found(req);
     }
 
     if (out_client) *out_client = client;
@@ -211,14 +234,14 @@ static HttpResponse *authenticate_token_client(db_handle_t *db,
      * client that failed to authenticate. */
     if (!client_key_id_str || !client_secret) {
         log_info("Confidential client without a key at %s", operation);
-        return response_oauth_error(401, "invalid_client",
+        return client_unauthenticated(
             "client_key_id and client_secret required for confidential clients");
     }
 
     unsigned char client_key_id[16];
     if (hex_to_bytes(client_key_id_str, client_key_id, 16) != 0) {
         log_info("Malformed client_key_id at %s", operation);
-        return response_oauth_error(401, "invalid_client", "Invalid client_key_id format");
+        return client_unauthenticated("Invalid client_key_id format");
     }
 
     long long client_pin, key_pin;
@@ -229,7 +252,7 @@ static HttpResponse *authenticate_token_client(db_handle_t *db,
     }
     if (authenticated != 1) {
         log_warn("Client key refused at %s", operation);
-        return response_oauth_error(401, "invalid_client", "Client authentication failed");
+        return client_unauthenticated("Client authentication failed");
     }
 
     log_key_usage(db, KEY_USAGE_CLIENT, key_pin, operation,
@@ -325,7 +348,7 @@ static HttpResponse *client_credentials(const HttpRequest *req, const char *body
                     id = secret = NULL;
                 }
             } else {
-                refused = response_oauth_error(401, "invalid_client", "Malformed Basic credentials");
+                refused = client_unauthenticated("Malformed Basic credentials");
             }
             free(id);
             /* By its size: a failed decode can leave it partly written, or not written */
@@ -334,7 +357,7 @@ static HttpResponse *client_credentials(const HttpRequest *req, const char *body
                 free(secret);
             }
         } else if (!refused) {
-            refused = response_oauth_error(401, "invalid_client", "Malformed Basic credentials");
+            refused = client_unauthenticated("Malformed Basic credentials");
         }
         OPENSSL_cleanse(raw, sizeof(raw));
         OPENSSL_cleanse(url64, sizeof(url64));
@@ -372,7 +395,7 @@ static HttpResponse *url_client_refused(const HttpRequest *req, const char *body
     /* Longer than any registered URL can be: no client */
     int allowed = revoking ? client_documents_live() : g_config->client_id_documents;
     if (!allowed || strlen(url) > CLIENT_DOCUMENT_URL_MAX) {
-        return response_oauth_error(400, "invalid_client", "Client not found");
+        return client_not_found(req);
     }
     /* Any client authentication: a secret, a key ID, an Authorization header, or an
        assertion (RFC 7523, as private_key_jwt sends it) */
@@ -388,7 +411,7 @@ static HttpResponse *url_client_refused(const HttpRequest *req, const char *body
     free(assertion_type);
     if (authenticates) {
         log_info("A URL client sent client authentication");
-        return response_oauth_error(401, "invalid_client",
+        return client_unauthenticated(
                                     "A client identified by its URL sends no client authentication");
     }
     return NULL;
@@ -728,7 +751,7 @@ HttpResponse *token_handler(const HttpRequest *req) {
             /* invalid_client, matching authenticate_token_client() — absent credentials
              * are a failure to authenticate, not a malformed request (RFC 6749 §5.2).
              * All three grants must answer the same way to the same mistake. */
-            return response_oauth_error(401, "invalid_client",
+            return client_unauthenticated(
                                          "client_key_id and client_secret required for client_credentials grant");
         }
 
@@ -752,7 +775,7 @@ HttpResponse *token_handler(const HttpRequest *req) {
             free(client_secret);
             free(scope);
             free(resource);
-            return response_oauth_error(401, "invalid_client", "Invalid client_key_id format");
+            return client_unauthenticated("Invalid client_key_id format");
         }
         free(client_key_id_str);
 
@@ -773,7 +796,7 @@ HttpResponse *token_handler(const HttpRequest *req) {
         if (rc != 0) {
             free(grant_type);
             HttpResponse *other = grant_not_credential(rc);
-            return other ? other : response_oauth_error(401, "invalid_client", "Client authentication failed");
+            return other ? other : client_unauthenticated("Client authentication failed");
         }
 
         /* Build JSON response */

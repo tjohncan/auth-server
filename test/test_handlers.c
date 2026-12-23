@@ -70,12 +70,14 @@ typedef struct {
     int status;
     char *location;
     char *cookie;      /* "__Host-session=..." from Set-Cookie, if any */
+    char *challenge;   /* WWW-Authenticate, if any */
     char *body;
 } Reply;
 
 static void reply_free(Reply *r) {
     free(r->location);
     free(r->cookie);
+    free(r->challenge);
     free(r->body);
     memset(r, 0, sizeof(*r));
 }
@@ -106,6 +108,9 @@ static Reply send_raw(const char *raw) {
         if (!r.cookie && strcasecmp(name, "Set-Cookie") == 0) {
             const char *semi = strchr(value, ';');
             r.cookie = semi ? strndup(value, (size_t)(semi - value)) : str_dup(value);
+        }
+        if (!r.challenge && strcasecmp(name, "WWW-Authenticate") == 0) {
+            r.challenge = str_dup(value);
         }
     }
     r.body = resp->body ? strndup(resp->body, resp->body_length) : str_dup("");
@@ -1231,18 +1236,28 @@ static int test_client_credentials(void) {
     basic_header(svc, encoded, header, sizeof(header));
     r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded", "grant_type=client_credentials");
     int wrong = r.status, wrong_client = r.body && strstr(r.body, "invalid_client") != NULL;
+    int challenged = r.challenge && strncmp(r.challenge, "Basic realm=", 12) == 0;
+    reply_free(&r);
+    /* A client the server doesn't know: 401 and the challenge too, by Basic */
+    basic_header("00000000000000000000000000000000", "x", header, sizeof(header));
+    r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded",
+                "grant_type=refresh_token&refresh_token=x");
+    int unknown = r.status;
+    challenged = challenged && r.challenge && strncmp(r.challenge, "Basic realm=", 12) == 0;
     reply_free(&r);
     r = request("GET", "/.well-known/oauth-authorization-server", NULL, NULL, NULL, NULL);
     int listed = r.body && strstr(r.body, "\"client_secret_basic\",\"client_secret_post\"]") &&
                  strstr(r.body, "\"refresh_token\",\"client_credentials\"]");
     reply_free(&r);
     if (post != 200 || basic != 200 || basic_decoded != 200 || two_methods != 400 ||
-        wrong != 401 || !wrong_client || !listed) {
+        wrong != 401 || !wrong_client || unknown != 401 || !challenged || !listed) {
         FAIL("client_secret_post answered %d, client_secret_basic %d, with its parts URL-encoded "
-             "%d, both at once %d, a wrong secret %d, and the metadata lists them: %d",
-             post, basic, basic_decoded, two_methods, wrong, listed);
+             "%d, both at once %d, a wrong secret %d, an unknown client %d (challenged: %d), and "
+             "the metadata lists them: %d", post, basic, basic_decoded, two_methods, wrong,
+             unknown, challenged, listed);
     }
-    printf("✓ client_secret_basic and client_secret_post work with a generated secret alone\n");
+    printf("✓ client_secret_basic and client_secret_post work with a generated secret alone, "
+           "and a refusal carries the challenge\n");
 
     /* Basic credentials that don't decode are malformed: %00 in the ID or in the secret,
        or a NUL byte among the decoded bytes, which mustn't leave a prefix of what was sent

@@ -1550,7 +1550,9 @@ A generated secret ([`POST /api/admin/client-keys`](#client-keys)) begins with i
 `<key id>.<random>`, so the two standard methods find the key from the secret alone. A secret
 the caller chose has no such prefix, and needs `client_key_id`. Basic credentials alongside a
 `client_secret` in the form are `invalid_request`; ones that don't decode, or don't match, are
-`invalid_client` (401).
+`invalid_client` (401). Every `401` here and at `/revoke` carries
+`WWW-Authenticate: Basic realm="auth"`. A client the server doesn't know is `invalid_client`
+too: `401` when it's named by Basic credentials, `400` when by the form.
 
 **Token Format**:
 - **Access tokens**: ES256-signed JWTs (JSON Web Tokens) with cryptographic signatures
