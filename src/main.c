@@ -3,6 +3,9 @@
 
 #include "util/log.h"
 #include "util/config.h"
+#ifdef EMAIL_SUPPORT
+#include "util/email.h"
+#endif
 #include "db/db.h"
 #include "db/db_pool.h"
 #include "db/cleaner.h"
@@ -1013,6 +1016,12 @@ int main(int argc, char **argv) {
         config_free(config);
         return 1;
     }
+#ifdef EMAIL_SUPPORT
+    if (!email_configured(config)) {
+        log_warn("email_command isn't set, so this server sends no email: addresses can't be "
+                 "verified, and requests for a password reset or sign-in link are refused");
+    }
+#endif
     /* The field keys themselves are derived once the database is open: how the
        key is stretched is recorded there (init_field_keys) */
 

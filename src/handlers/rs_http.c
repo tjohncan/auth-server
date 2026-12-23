@@ -190,7 +190,7 @@ HttpResponse *rs_provision_user_handler(const HttpRequest *req) {
      * configured can't email, and is treated as a build without email support. */
     int by_email = 0;
 #ifdef EMAIL_SUPPORT
-    by_email = email && g_config->email_command && g_config->email_command[0];
+    by_email = email && email_configured(g_config);
 #endif
 
     rs_user_info_t info = {0};

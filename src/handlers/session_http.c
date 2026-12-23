@@ -875,6 +875,14 @@ static HttpResponse *response_template(int status, const char *name, ...) {
 
 #ifdef EMAIL_SUPPORT
 
+/* The answer to anyone who asks for an emailed link, for any address, from a server with
+ * nothing to send it with; NULL if it can. Asked before a link is made, which would count
+ * against the hourly caps. */
+static HttpResponse *email_not_configured(void) {
+    return email_configured(g_config) ? NULL
+        : response_json_error(503, "This server isn't set up to send email");
+}
+
 /* ============================================================================
  * Email Verification Handlers
  * ========================================================================== */
@@ -917,16 +925,22 @@ HttpResponse *create_email_verification_token_handler(const HttpRequest *req) {
         return response_json_error(400, validation_error);
     }
 
-    char token[44];
+    HttpResponse *no_email = email_not_configured();
+    if (no_email) {
+        free(email);
+        return no_email;
+    }
+
+    char token[44], address[USER_EMAIL_SIZE];
     int result = user_create_email_verification_token(
         db, session.user_account_pin, email,
         g_config->email_verification_token_ttl_seconds,
         http_request_get_client_ip(req),
-        token);
+        token, address);
+    free(email);
 
     if (result != 0) {
         OPENSSL_cleanse(token, sizeof(token));
-        free(email);
         if (result == 1) {
             return response_json_error(400, "Unable to send verification email");
         }
@@ -944,13 +958,13 @@ HttpResponse *create_email_verification_token_handler(const HttpRequest *req) {
     char *body_html = template_render("emails/verify.html", "URL", verify_url, NULL);
     OPENSSL_cleanse(verify_url, sizeof(verify_url));
 
-    if (body_text && body_html)
-        email_send(g_config, email, "Verify your email address", body_text, body_html);
+    int sent = body_text && body_html &&
+               email_send(g_config, address, "Verify your email address", body_text, body_html) == 0;
 
     cleanse_free(body_text);
     cleanse_free(body_html);
 
-    free(email);
+    if (!sent) return response_json_error(500, EMAIL_NOT_SENT);  /* logged */
     return response_json_ok("{\"message\":\"Verification email sent\"}");
 }
 
@@ -1092,6 +1106,8 @@ HttpResponse *request_password_reset_page_handler(const HttpRequest *req) {
 HttpResponse *request_password_reset_handler(const HttpRequest *req) {
     HttpResponse *ct_err = require_content_type(req, "application/json");
     if (ct_err) return ct_err;
+    HttpResponse *no_email = email_not_configured();
+    if (no_email) return no_email;
 
     db_handle_t *db = db_pool_get_connection();
     if (!db) {
@@ -1114,12 +1130,12 @@ HttpResponse *request_password_reset_handler(const HttpRequest *req) {
         return response_json_error(400, validation_error);
     }
 
-    char token[44];
+    char token[44], address[USER_EMAIL_SIZE];
     int result = user_create_password_reset_token(
         db, email,
         g_config->password_reset_token_ttl_seconds,
         http_request_get_client_ip(req),
-        token);
+        token, address);
 
     if (result == 0) {
         /* Token created — send email */
@@ -1133,7 +1149,7 @@ HttpResponse *request_password_reset_handler(const HttpRequest *req) {
         OPENSSL_cleanse(reset_url, sizeof(reset_url));
 
         if (body_text && body_html)
-            email_send(g_config, email, "Password Reset", body_text, body_html);
+            email_send(g_config, address, "Password Reset", body_text, body_html);
 
         cleanse_free(body_text);
         cleanse_free(body_html);
@@ -1519,6 +1535,8 @@ HttpResponse *request_passwordless_login_page_handler(const HttpRequest *req) {
 HttpResponse *request_passwordless_login_handler(const HttpRequest *req) {
     HttpResponse *ct_err = require_content_type(req, "application/json");
     if (ct_err) return ct_err;
+    HttpResponse *no_email = email_not_configured();
+    if (no_email) return no_email;
 
     db_handle_t *db = db_pool_get_connection();
     if (!db) {
@@ -1562,12 +1580,12 @@ HttpResponse *request_passwordless_login_handler(const HttpRequest *req) {
                  return_hash, g_config->passwordless_login_token_ttl_seconds);
     }
 
-    char token[44];
+    char token[44], address[USER_EMAIL_SIZE];
     int result = user_create_passwordless_login_token(
         db, email,
         g_config->passwordless_login_token_ttl_seconds,
         http_request_get_client_ip(req),
-        return_to, token);
+        return_to, token, address);
 
     if (result == 0) {
         char login_url[512];
@@ -1580,7 +1598,7 @@ HttpResponse *request_passwordless_login_handler(const HttpRequest *req) {
         OPENSSL_cleanse(login_url, sizeof(login_url));
 
         if (body_text && body_html)
-            email_send(g_config, email, "Temporary Access Link", body_text, body_html);
+            email_send(g_config, address, "Temporary Access Link", body_text, body_html);
 
         cleanse_free(body_text);
         cleanse_free(body_html);

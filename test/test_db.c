@@ -1770,7 +1770,7 @@ static int test_rekey(const config_t *config) {
     encrypt_params_t params, params_salt, params_c, stored;
     signing_key_t *es = NULL, *hmac = NULL, *es_after = NULL, *hmac_after = NULL;
     unsigned char user_id[16], method_id[16];
-    char token[64], sealed_totp[256], before[512], after[512];
+    char token[64], mailed_to[USER_EMAIL_SIZE], sealed_totp[256], before[512], after[512];
     char code[SHA256_HEX_LENGTH], code_after[SHA256_HEX_LENGTH];
     rekey_report_t report;
     const char *totp = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
@@ -1845,7 +1845,7 @@ static int test_rekey(const config_t *config) {
                                "verified_at = " NOW) != 0 ||
         user_update_allow_passwordless_login(sdb, 2, 1) != 0 ||
         user_create_passwordless_login_token(sdb, "bob@example.com", 600, NULL, NULL,
-                                             token) != 0 ||
+                                             token, mailed_to) != 0 ||
         encrypt_field(totp, sealed_totp, sizeof(sealed_totp)) != 0 ||
         mfa_method_create(sdb, 1, "TOTP", "phone", sealed_totp, method_id) != 0 ||
         signing_key_get_or_rotate(sdb, SIGNING_KEY_ACCESS_TOKEN, &es) != 0 ||
@@ -3698,7 +3698,7 @@ static int test_single_use(const config_t *config) {
 
     /* 2b. An email-verification link, the same: good, revoked, expired, and one
            more good one for when the account is inactive */
-    char verify[4][64];
+    char verify[4][64], mailed_to[USER_EMAIL_SIZE];
     email_verification_result_t verified;
     if (user_add_email(sdb, 1, "single@example.com") != 0) {
         log_error("Single-use: could not add an address");
@@ -3707,7 +3707,7 @@ static int test_single_use(const config_t *config) {
     for (int i = 0; i < 4; i++) {
         char verify_hash[SHA256_HEX_LENGTH];
         if (user_create_email_verification_token(sdb, 1, "single@example.com", 3600, NULL,
-                                                 verify[i]) != 0 ||
+                                                 verify[i], mailed_to) != 0 ||
             crypto_sha256_hex(verify[i], strlen(verify[i]), verify_hash, sizeof(verify_hash)) != 0) {
             log_error("Single-use: could not create a verification link");
             goto done;

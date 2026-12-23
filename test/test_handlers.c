@@ -4656,10 +4656,14 @@ static int test_email_links(void) {
     r = post_form("/verify-email", form);
     if (r.status != 200) FAIL("the verification link answered %d", r.status);
     reply_free(&r);
-    r = post_json("/request-password-reset", NULL, "{\"email\":\"mailer@example.com\"}");
+    /* Asked for in another case, which finds the account, it goes to the address that was
+       verified: at a host that tells the two apart, the other is another mailbox */
+    r = post_json("/request-password-reset", NULL, "{\"email\":\"Mailer@Example.com\"}");
     if (r.status != 200) FAIL("requesting a reset answered %d", r.status);
     reply_free(&r);
-    if (mail_token("mailer@example.com", token, sizeof(token)) != 0) FAIL("no reset mail");
+    if (mail_token("mailer@example.com", token, sizeof(token)) != 0) {
+        FAIL("no reset mail to the verified address");
+    }
     snprintf(form, sizeof(form), "token=%s&password=the+reset+password", token);
     r = post_form("/reset-password", form);
     if (r.status != 200) FAIL("the reset link answered %d", r.status);
@@ -4669,6 +4673,28 @@ static int test_email_links(void) {
         FAIL("after the reset, the new password doesn't sign in, or the old one does");
     }
     printf("✓ an address verifies by its mailed link, and a reset link to it sets the password\n");
+
+    /* 1b. With no command to send email with: 503, for any address, and no link made, which
+           would count against the hour's five */
+    char *command = g_config->email_command;
+    ((config_t *)g_config)->email_command = NULL;
+    static const char *const asked[] = {
+        "/email-verification-token", "/request-password-reset", "/request-passwordless-login" };
+    int unsent[3];
+    for (int i = 0; i < 3; i++) {
+        r = post_json(asked[i], cookie, "{\"email\":\"mailer@example.com\"}");
+        unsent[i] = r.status;
+        reply_free(&r);
+    }
+    ((config_t *)g_config)->email_command = command;
+    char links[8];
+    if (unsent[0] != 503 || unsent[1] != 503 || unsent[2] != 503 ||
+        query_text("SELECT COUNT(*) FROM " TBL_EMAIL_VERIFICATION_TOKEN, links, sizeof(links)) != 0 ||
+        strcmp(links, "1") != 0) {
+        FAIL("with no email command, a verification answered %d, a reset %d and a sign-in link %d, "
+             "with %s verification links made", unsent[0], unsent[1], unsent[2], links);
+    }
+    printf("✓ a server with nothing to send email with says so, and makes no link\n");
 
     /* 2. A verification link outstanding at deactivation is void after
           reactivation */

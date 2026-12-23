@@ -427,17 +427,21 @@ int user_change_username(db_handle_t *db, long long user_account_pin,
  *   ttl_seconds       - Token lifetime in seconds
  *   source_ip         - Client IP for audit trail (can be NULL)
  *   out_token         - Output: token string (caller-provided buffer, >= 44 bytes)
+ *   out_email         - Output: the address as the account has it, for the link to go
+ *                       to: email finds it whatever its case
  *
  * Returns: 0 on success (token created),
  *          1 on failure (rate limited or email not found),
  *          -1 on error
  */
+#define USER_EMAIL_SIZE 256
 int user_create_email_verification_token(db_handle_t *db,
                                           long long user_account_pin,
                                           const char *email,
                                           int ttl_seconds,
                                           const char *source_ip,
-                                          char *out_token);
+                                          char *out_token,
+                                          char out_email[USER_EMAIL_SIZE]);
 
 /* Verification result data (returned by lookup/verify token functions) */
 typedef struct {
@@ -488,13 +492,14 @@ int user_verify_email_token(db_handle_t *db, const char *token,
  *
  * Looks up user by verified email, generates token, inserts into
  * password_reset_token. Rate-limited: fails if >= 5 tokens issued
- * in last hour for this user.
+ * in last hour for this user. out_email is the address as the account has it, for the
+ * link to go to.
  *
  * Returns: 0 on success, 1 on failure (not found/rate limited), -1 on error
  */
 int user_create_password_reset_token(db_handle_t *db, const char *email,
                                       int ttl_seconds, const char *source_ip,
-                                      char *out_token);
+                                      char *out_token, char out_email[USER_EMAIL_SIZE]);
 
 /*
  * Look up password reset token (read-only)
@@ -531,12 +536,14 @@ int user_consume_password_reset_token(db_handle_t *db, const char *token,
  *
  * Parameters:
  *   return_to  - OAuth authorize query string to redirect after login (can be NULL)
+ *   out_email  - Output: the address as the account has it, for the link to go to
  *
  * Returns: 0 on success, 1 on failure (not found/not allowed/rate limited), -1 on error
  */
 int user_create_passwordless_login_token(db_handle_t *db, const char *email,
                                           int ttl_seconds, const char *source_ip,
-                                          const char *return_to, char *out_token);
+                                          const char *return_to, char *out_token,
+                                          char out_email[USER_EMAIL_SIZE]);
 
 /* Passwordless login lookup result */
 typedef struct {

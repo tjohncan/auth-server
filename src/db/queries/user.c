@@ -1704,13 +1704,39 @@ int user_change_username(db_handle_t *db, long long user_account_pin,
     return -1;
 }
 
+/*
+ * The outcome of the INSERT behind an emailed link, whose RETURNING gives the account's own
+ * address, sealed. That's where the link goes, and not to the address as the request spelled
+ * it: accounts are found whatever the case, but the part before the @ has one, and a host
+ * that keeps to it can have another person's mailbox at the other spelling.
+ *
+ * Returns: 0 with the address, 1 if nothing was inserted, -1 on error. Finalizes stmt.
+ */
+static int link_inserted(db_stmt_t *stmt, char out_email[USER_EMAIL_SIZE]) {
+    int rc = db_step(stmt);
+    const char *sealed = rc == DB_ROW ? db_column_text(stmt, 0) : NULL;
+    int opened = sealed ? decrypt_field(sealed, out_email, USER_EMAIL_SIZE) : -1;
+    db_finalize(stmt);
+    if (rc == DB_DONE) return 1;
+    if (rc != DB_ROW) {
+        log_error("Failed to insert an emailed link's token");
+        return -1;
+    }
+    if (opened != 0) {
+        log_error("Failed to read the address to email a link to");
+        return -1;
+    }
+    return 0;
+}
+
 int user_create_email_verification_token(db_handle_t *db,
                                           long long user_account_pin,
                                           const char *email,
                                           int ttl_seconds,
                                           const char *source_ip,
-                                          char *out_token) {
-    if (!db || !email || !out_token) {
+                                          char *out_token,
+                                          char out_email[USER_EMAIL_SIZE]) {
+    if (!db || !email || !out_token || !out_email) {
         log_error("Invalid arguments to user_create_email_verification_token");
         return -1;
     }
@@ -1770,7 +1796,7 @@ int user_create_email_verification_token(db_handle_t *db,
             "AND T.issued_at > " SECONDS_AGO("3600") " "
             "LIMIT 1 OFFSET 4"
         ") "
-        "RETURNING id";
+        "RETURNING (SELECT E.email_address FROM " TBL_USER_EMAIL " E WHERE E.pin = user_email_pin)";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -1795,25 +1821,12 @@ int user_create_email_verification_token(db_handle_t *db,
     db_bind_int64(stmt, 5, user_account_pin);
     db_bind_text(stmt, 6, email_hash, -1);
 
-    int rc = db_step(stmt);
-    db_finalize(stmt);
-
-    if (rc == DB_ROW) {
-        /* Token created — return plaintext to caller (hash stored in DB) */
-        memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
-        OPENSSL_cleanse(token, sizeof(token));
-        return 0;
-    }
-
+    /* No row inserted: email not found or rate limited */
+    int result = link_inserted(stmt, out_email);
+    /* Token created — return plaintext to caller (hash stored in DB) */
+    if (result == 0) memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
     OPENSSL_cleanse(token, sizeof(token));
-
-    if (rc == DB_DONE) {
-        /* No row inserted: email not found or rate limited */
-        return 1;
-    }
-
-    log_error("Failed to insert verification token");
-    return -1;
+    return result;
 }
 
 int user_email_verification_sent_recently(db_handle_t *db, long long user_account_pin,
@@ -2180,8 +2193,8 @@ int user_verify_email_token(db_handle_t *db, const char *token,
 
 int user_create_password_reset_token(db_handle_t *db, const char *email,
                                       int ttl_seconds, const char *source_ip,
-                                      char *out_token) {
-    if (!db || !email || !out_token) {
+                                      char *out_token, char out_email[USER_EMAIL_SIZE]) {
+    if (!db || !email || !out_token || !out_email) {
         log_error("Invalid arguments to user_create_password_reset_token");
         return -1;
     }
@@ -2222,7 +2235,8 @@ int user_create_password_reset_token(db_handle_t *db, const char *email,
             "AND T.issued_at > " SECONDS_AGO("3600") " "
             "LIMIT 1 OFFSET 4"
         ") "
-        "RETURNING id";
+        "RETURNING (SELECT E.email_address FROM " TBL_USER_EMAIL " E "
+        "WHERE E.email_hash = " P"5 AND E.is_verified = " BOOL_TRUE ")";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -2245,23 +2259,10 @@ int user_create_password_reset_token(db_handle_t *db, const char *email,
     db_bind_text_or_null(stmt, 4, source_ip);
     db_bind_text(stmt, 5, email_hash, -1);
 
-    int rc = db_step(stmt);
-    db_finalize(stmt);
-
-    if (rc == DB_ROW) {
-        memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
-        OPENSSL_cleanse(token, sizeof(token));
-        return 0;
-    }
-
+    int result = link_inserted(stmt, out_email);  /* 1: not found or rate limited */
+    if (result == 0) memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
     OPENSSL_cleanse(token, sizeof(token));
-
-    if (rc == DB_DONE) {
-        return 1;  /* Not found or rate limited */
-    }
-
-    log_error("Failed to insert password reset token");
-    return -1;
+    return result;
 }
 
 int user_lookup_password_reset_token(db_handle_t *db, const char *token) {
@@ -2471,8 +2472,9 @@ int user_consume_password_reset_token(db_handle_t *db, const char *token,
 
 int user_create_passwordless_login_token(db_handle_t *db, const char *email,
                                           int ttl_seconds, const char *source_ip,
-                                          const char *return_to, char *out_token) {
-    if (!db || !email || !out_token) {
+                                          const char *return_to, char *out_token,
+                                          char out_email[USER_EMAIL_SIZE]) {
+    if (!db || !email || !out_token || !out_email) {
         log_error("Invalid arguments to user_create_passwordless_login_token");
         return -1;
     }
@@ -2497,22 +2499,15 @@ int user_create_passwordless_login_token(db_handle_t *db, const char *email,
         return -1;
     }
 
-    /* Encrypt plaintext email for storage */
-    char encrypted_email[512];
-    if (encrypt_field(email, encrypted_email, sizeof(encrypted_email)) != 0) {
-        log_error("Failed to encrypt email for passwordless login token");
-        OPENSSL_cleanse(token, sizeof(token));
-        return -1;
-    }
-
+    /* The address its confirmation page names is the account's, sealed as it's stored */
     const char *sql =
         "INSERT INTO " TBL_PASSWORDLESS_LOGIN_TOKEN " "
         "(id, user_account_pin, email_address, token, issued_at, expected_expiry, source_ip, return_to) "
-        "SELECT " P"1" ", U.pin, " P"2" ", " P"3" ", "
-        NOW ", " INTERVAL_SECONDS(P"4") ", " P"5" ", " P"6 "
+        "SELECT " P"1, U.pin, E.email_address, " P"2, "
+        NOW ", " INTERVAL_SECONDS(P"3") ", " P"4, " P"5 "
         "FROM " TBL_USER_EMAIL " E "
         "JOIN " TBL_USER_ACCOUNT " U ON U.pin = E.user_account_pin "
-        "WHERE E.email_hash = " P"7 AND E.is_verified = " BOOL_TRUE " "
+        "WHERE E.email_hash = " P"6 AND E.is_verified = " BOOL_TRUE " "
         "AND U.is_active = " BOOL_TRUE " "
         "AND U.allow_passwordless_login = " BOOL_TRUE " "
         "AND NOT EXISTS ("
@@ -2521,7 +2516,7 @@ int user_create_passwordless_login_token(db_handle_t *db, const char *email,
             "AND T.issued_at > " SECONDS_AGO("3600") " "
             "LIMIT 1 OFFSET 4"
         ") "
-        "RETURNING id";
+        "RETURNING email_address";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -2539,34 +2534,20 @@ int user_create_passwordless_login_token(db_handle_t *db, const char *email,
     }
 
     db_bind_blob(stmt, 1, id, sizeof(id));
-    db_bind_text(stmt, 2, encrypted_email, -1);
-    db_bind_text(stmt, 3, token_hash, -1);
-    db_bind_int(stmt, 4, ttl_seconds);
-    db_bind_text_or_null(stmt, 5, source_ip);
+    db_bind_text(stmt, 2, token_hash, -1);
+    db_bind_int(stmt, 3, ttl_seconds);
+    db_bind_text_or_null(stmt, 4, source_ip);
     if (return_to && return_to[0]) {
-        db_bind_text(stmt, 6, return_to, -1);
+        db_bind_text(stmt, 5, return_to, -1);
     } else {
-        db_bind_null(stmt, 6);
+        db_bind_null(stmt, 5);
     }
-    db_bind_text(stmt, 7, email_hash, -1);
+    db_bind_text(stmt, 6, email_hash, -1);
 
-    int rc = db_step(stmt);
-    db_finalize(stmt);
-
-    if (rc == DB_ROW) {
-        memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
-        OPENSSL_cleanse(token, sizeof(token));
-        return 0;
-    }
-
+    int result = link_inserted(stmt, out_email);
+    if (result == 0) memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
     OPENSSL_cleanse(token, sizeof(token));
-
-    if (rc == DB_DONE) {
-        return 1;
-    }
-
-    log_error("Failed to insert passwordless login token");
-    return -1;
+    return result;
 }
 
 int user_lookup_passwordless_login_token(db_handle_t *db, const char *token,

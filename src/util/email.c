@@ -45,13 +45,17 @@ static void sub_log(const char *msg) {
         _exit(1);
 }
 
+int email_configured(const config_t *config) {
+    return config && config->email_command && config->email_command[0];
+}
+
 int email_send(const config_t *config,
                const char *to,
                const char *subject,
                const char *body_text,
                const char *body_html) {
 
-    if (!config || !config->email_command || !config->email_command[0]) {
+    if (!email_configured(config)) {
         log_error("Email command not configured");
         return -1;
     }
