@@ -3348,6 +3348,13 @@ static int client_documents_checks(void) {
     status = register_status(query, with_jwks, body, sizeof(body));
     if (status != 200) FAIL("a document with public keys only was answered %d: %s", status, body);
     snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s", rs);
+    /* A 0-second session limit, under which no sign-in through it could finish */
+    char zero_session[512];
+    snprintf(zero_session, sizeof(zero_session), "%s&any_user=true&maximum_session_seconds=0", query);
+    status = register_status(zero_session, doc, body, sizeof(body));
+    if (status != 400 || !strstr(body, "maximum_session_seconds")) {
+        FAIL("registering with a 0-second session limit was answered %d: %s", status, body);
+    }
     int no_any_user = register_status(query, doc, NULL, 0);
     int unknown_rs = register_status("url=" CLAUDE_DOC_URL "&resource_server_id="
                                      "0123456789abcdef0123456789abcdef&any_user=true", doc, NULL, 0);

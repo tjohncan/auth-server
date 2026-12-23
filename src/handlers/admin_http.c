@@ -736,10 +736,14 @@ HttpResponse *admin_register_client_document_handler(const HttpRequest *req) {
     int rc_access = query_seconds(req, "access_token_ttl_seconds", 0, &access_ttl);
     int rc_refresh = query_seconds(req, "refresh_token_ttl_seconds", -1, &refresh_ttl);
     int rc_session = query_seconds(req, "maximum_session_seconds", -1, &session_max);
-    if (rc_mfa < 0 || rc_access < 0 || rc_refresh < 0 || rc_session < 0) {
+    /* A session a second old is over a 0-second limit, and every agent sign-in stops at
+       the consent page first, so with 0 none could finish. As for any client, then, the
+       limit is 1 or more, or none (CLIENT_DURATIONS, admin_org_http.c) */
+    if (rc_mfa < 0 || rc_access < 0 || rc_refresh < 0 || rc_session < 0 ||
+        (rc_session == 0 && session_max == 0)) {
         return response_json_error(400, "require_mfa is true or false; access_token_ttl_seconds "
-                                        "0 or more; refresh_token_ttl_seconds and "
-                                        "maximum_session_seconds -1 (no limit) or more");
+                                        "0 or more; refresh_token_ttl_seconds -1 (no limit) or "
+                                        "more; maximum_session_seconds -1 (no limit), or 1 or more");
     }
     if (rc_access == 0 && access_ttl > g_config->max_access_token_ttl_seconds) {
         return response_json_error(400, "access_token_ttl_seconds is over max_access_token_ttl_seconds");

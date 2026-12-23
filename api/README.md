@@ -553,8 +553,8 @@ deactivated stays deactivated.
 | `any_user` | Yes | `true`: any user may sign in through the agent. `false`: only users linked to its client |
 | `require_mfa` | No | `true` or `false` (default) |
 | `access_token_ttl_seconds` | No | Default 3600, at most `max_access_token_ttl_seconds` |
-| `refresh_token_ttl_seconds` | No | Default -1, no limit |
-| `maximum_session_seconds` | No | Default -1, no limit |
+| `refresh_token_ttl_seconds` | No | 0 or more, or -1 (default): no limit |
+| `maximum_session_seconds` | No | 1 or more, or -1 (default): no limit |
 
 **Request Body**: the document, as fetched from its URL. It must be:
 - one well-formed JSON object of at most 5 KB, each name in it once;
