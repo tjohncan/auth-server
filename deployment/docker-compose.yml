@@ -36,6 +36,9 @@ services:
       - AUTH_DB_NAME=${POSTGRES_DB:-}
       - AUTH_DB_USER=${POSTGRES_USER:-}
       - AUTH_DB_PASSWORD=${POSTGRES_PASSWORD:-}
+      # Read by libpq itself. The default is libpq's own, prefer: an empty one is refused.
+      - PGSSLMODE=${PGSSLMODE:-prefer}
+      - PGSSLROOTCERT=${PGSSLROOTCERT:-}
 
     volumes:
       - ../auth.conf:/app/auth.conf:ro

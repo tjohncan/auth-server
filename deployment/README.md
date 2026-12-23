@@ -291,10 +291,18 @@ SQLite, which would otherwise open a temporary database.
 | `AUTH_EMAIL_FROM`     | `email_from`     | Sender address           | —              |
 | `AUTH_EMAIL_FROM_NAME`| `email_from_name`| Sender display name      | —              |
 
-Each of these except the history, cleaner and retention ones can have its variable renamed by
-a `<key>_env` setting in `auth.conf` (e.g., `db_password_env = MY_SECRET`), to match your
-infrastructure's naming conventions; those three groups keep the names above. See `auth.conf.example` for the full list of
-configuration options including password policy, session TTL, token limits, and cleaner settings.
+Each of these except `AUTH_CLIENT_ID_DOCUMENTS` and the history, cleaner and retention ones can
+have its variable renamed by a `<key>_env` setting in `auth.conf` (e.g., `db_password_env = MY_SECRET`),
+to match your infrastructure's naming conventions; the rest keep the names above. See
+`auth.conf.example` for the full list of configuration options including password policy, session
+TTL, token limits, and cleaner settings.
+
+**A PostgreSQL database on another host should prove it's yours.** By default libpq takes any
+certificate, or none, so whatever answers at `db_host` receives the password. libpq reads the
+fix from the environment: `PGSSLMODE=verify-full`, and `PGSSLROOTCERT` naming a file with the CA
+that signed the database's certificate (a cloud provider publishes its own). `db_host` must be the
+name the certificate is for. Under compose, set both in `deployment/.env` and put the file in
+`data/`, which the container sees as `/app/data`.
 
 ## Email Delivery (Optional)
 
