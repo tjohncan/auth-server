@@ -1613,6 +1613,25 @@ static int pg_quote_append(char *dst, size_t dst_size, size_t pos, const char *v
     return (int)(i - pos);
 }
 
+int config_check_password_hashing(const config_t *config) {
+    if (config->secret_hashing_algorithm != PASSWORD_HASH_PBKDF2_SHA256 ||
+        config->secret_hash_min_iterations >= STRICT_PBKDF2_MIN_ITERATIONS) {
+        return 0;
+    }
+    /* argon2id's counts, 4 by default, left in place for pbkdf2-sha256 make passwords, and
+     * the encryption key's stretch, nearly as cheap to guess as an unhashed one */
+    const char *advice = "set secret_hash_min_iterations and secret_hash_max_iterations to "
+                         "600000 or more for pbkdf2-sha256";
+    if (config->strict) {
+        log_error("strict: passwords are hashed with pbkdf2-sha256 at %d iterations: %s",
+                  config->secret_hash_min_iterations, advice);
+        return -1;
+    }
+    log_warn("Passwords are hashed with pbkdf2-sha256 at %d iterations: %s",
+             config->secret_hash_min_iterations, advice);
+    return 0;
+}
+
 int config_check_weak_defaults(const config_t *config) {
     int weak = 0;
     if (strcmp(config->encryption_key, "customize_me") == 0) {
@@ -1625,21 +1644,7 @@ int config_check_weak_defaults(const config_t *config) {
                      "AUTH_ENCRYPTION_KEY env");
         }
     }
-    /* argon2id's counts, 4 by default, left in place for pbkdf2-sha256 make passwords, and
-     * the encryption key's stretch, nearly as cheap to guess as an unhashed one */
-    if (config->secret_hashing_algorithm == PASSWORD_HASH_PBKDF2_SHA256 &&
-        config->secret_hash_min_iterations < STRICT_PBKDF2_MIN_ITERATIONS) {
-        weak = 1;
-        const char *advice = "set secret_hash_min_iterations and secret_hash_max_iterations to "
-                             "600000 or more for pbkdf2-sha256";
-        if (config->strict) {
-            log_error("strict: passwords are hashed with pbkdf2-sha256 at %d iterations: %s",
-                      config->secret_hash_min_iterations, advice);
-        } else {
-            log_warn("Passwords are hashed with pbkdf2-sha256 at %d iterations: %s",
-                     config->secret_hash_min_iterations, advice);
-        }
-    }
+    if (config_check_password_hashing(config) != 0) weak = 1;
     if (config->strict && config->password_min_length < STRICT_PASSWORD_MIN_LENGTH) {
         weak = 1;
         log_error("strict: password_min_length is %d, under %d", config->password_min_length,

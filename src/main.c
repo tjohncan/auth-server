@@ -292,6 +292,7 @@ static int run_rekey(const config_t *config, const char *connection_string) {
         log_warn("encryption_key is the shipped default: this re-seals everything under a "
                  "published key");
     }
+    if (config_check_password_hashing(config) != 0) return 1;  /* logged */
 
     db_handle_t *db;
     int lock_fd;
@@ -588,6 +589,14 @@ static int init_field_keys(db_handle_t *db, const config_t *config) {
     if (have == 0) {
         log_info("Field encryption initialized (encryption_key stretched with %s, %d iterations)",
                  params.method, params.iterations);
+        /* Set when the database was made or last re-keyed, whatever the settings say since */
+        if (strcmp(params.method, "pbkdf2-sha256") == 0 &&
+            params.iterations < STRICT_PBKDF2_MIN_ITERATIONS) {
+            log_warn("The encryption key's stretch stays at %d pbkdf2-sha256 iterations, under %d, "
+                     "until a re-key: raise secret_hash_max_iterations and, with every instance "
+                     "stopped, run ./auth-server --rekey (sql/README.md)",
+                     params.iterations, STRICT_PBKDF2_MIN_ITERATIONS);
+        }
     } else {
         log_warn("encryption_key is used without stretching (no encryption_params row): with "
                  "every instance stopped, ./auth-server --rekey adds it (sql/README.md)");

@@ -205,12 +205,22 @@ void config_unset_secret_env(const config_t *config);
 #define PASSWORD_MIN_LENGTH_CAP 43
 
 /*
+ * config_check_password_hashing - pbkdf2-sha256 for passwords at fewer than
+ * STRICT_PBKDF2_MIN_ITERATIONS, which also stretch the encryption key when a
+ * database is made or re-keyed. A warning; with strict, an error.
+ *
+ * Returns: 0, or -1 if strict is set and the count is too low
+ */
+int config_check_password_hashing(const config_t *config);
+
+/*
  * config_check_weak_defaults - The shipped defaults fit only for trying the
  * server out: encryption_key left at customize_me, which anyone can read, and
- * password_min_length under STRICT_PASSWORD_MIN_LENGTH. Without strict, the key
- * is a warning and the length nothing; with strict, each is an error.
+ * password_min_length under STRICT_PASSWORD_MIN_LENGTH; and
+ * config_check_password_hashing. Without strict, the key is a warning and the
+ * length nothing; with strict, each is an error.
  *
- * Returns: 0, or -1 if strict is set and either is in use
+ * Returns: 0, or -1 if strict is set and any is in use
  */
 int config_check_weak_defaults(const config_t *config);
 
