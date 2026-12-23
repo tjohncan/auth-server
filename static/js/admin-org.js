@@ -119,39 +119,48 @@ async function loadOrganizations() {
             isOrgAdmin = true;
             document.getElementById('tabBar').style.display = 'block';
             document.getElementById('profileHeading').style.display = 'none';
-            await renderOrgManagement();
             switchTab('profile');
         }
     } catch (error) {
         console.error('Failed to check org admin status:', error);
+        document.getElementById('homeLink').insertAdjacentHTML('beforebegin',
+            `<p class="text-error">Error loading your organizations: ${escapeHtml(error.message)}</p>`);
     }
 }
 
 // ===== Rendering =====
 
+/* Each view's page, as HTML: what it shows is asked for all at once */
+const ORG_VIEWS = {
+    'org-list': orgListPage,
+    'org-detail': orgDetailPage,
+    'rs-detail': resourceServerPage,
+    'client-detail': clientPage,
+};
+let renders = 0;
+
 async function renderOrgManagement(scrollTarget) {
     const content = document.getElementById('orgsContent');
     const homeLink = document.getElementById('homeLink');
     const upLink = document.getElementById('upLink');
+    const mine = ++renders;
 
     homeLink.classList.add('hidden');
     upLink.classList.add('hidden');
 
     try {
-        if (orgMgmt.view === 'org-list') {
-            await renderOrgList(content);
-        } else if (orgMgmt.view === 'org-detail') {
-            await renderOrgDetail(content);
-        } else if (orgMgmt.view === 'rs-detail') {
-            await renderResourceServerDetail(content);
-        } else if (orgMgmt.view === 'client-detail') {
-            await renderClientDetail(content);
-        }
+        const html = await ORG_VIEWS[orgMgmt.view]();
+        if (mine !== renders) return;  /* another page was asked for meanwhile */
+        content.innerHTML = html;
+        content.querySelectorAll('.copy-btn-placeholder').forEach(placeholder => {
+            placeholder.appendChild(createCopyButton(placeholder.getAttribute('data-copy-text')));
+        });
 
         if (scrollTarget) {
             document.getElementById(scrollTarget)?.scrollIntoView({ behavior: 'instant' });
         }
     } catch (error) {
+        if (mine !== renders) return;
         console.error('Render error:', error);
         content.innerHTML = `
             <p class="text-error">Error: ${escapeHtml(error.message)}</p>
@@ -189,7 +198,7 @@ function noneToLink(data, rows, what) {
         : `No available ${what} to link.`;
 }
 
-async function renderOrgList(container) {
+async function orgListPage() {
     const isActiveParam = orgMgmt.filter === 'all' ? '' :
                           orgMgmt.filter === 'active' ? '&is_active=true' : '&is_active=false';
     const data = await apiGet(`/admin/organizations?limit=100${isActiveParam}`);
@@ -239,15 +248,23 @@ async function renderOrgList(container) {
         });
     }
 
-    container.innerHTML = html;
+    return html;
 }
 
-async function renderOrgDetail(container) {
+async function orgDetailPage() {
+    const rsActiveParam = orgMgmt.rsFilter === 'all' ? '' :
+                          orgMgmt.rsFilter === 'active' ? '&is_active=true' : '&is_active=false';
+    const clientActiveParam = orgMgmt.clientFilter === 'all' ? '' :
+                              orgMgmt.clientFilter === 'active' ? '&is_active=true' : '&is_active=false';
+    const [org, rsData, clientData] = await Promise.all([
+        apiGet(`/admin/organizations?id=${orgMgmt.orgId}`),
+        apiGet(`/admin/resource-servers?organization_id=${orgMgmt.orgId}&limit=100${rsActiveParam}`),
+        apiGet(`/admin/clients?organization_id=${orgMgmt.orgId}&limit=100${clientActiveParam}`),
+    ]);
+
     let html = '<div class="breadcrumb">';
     html += '<a href="#" data-action="navigate-org-list" class="link-nav">\u2190 Organizations</a>';
     html += '</div>';
-
-    const org = await apiGet(`/admin/organizations?id=${orgMgmt.orgId}`);
 
     const statusBadge = org.is_active
         ? '<span class="badge-active">\u25CF Active</span>'
@@ -274,10 +291,6 @@ async function renderOrgDetail(container) {
 
     // Resource Servers section
     html += '<h3 class="section-heading">Resource Servers</h3>';
-    const rsActiveParam = orgMgmt.rsFilter === 'all' ? '' :
-                          orgMgmt.rsFilter === 'active' ? '&is_active=true' : '&is_active=false';
-    const rsData = await apiGet(`/admin/resource-servers?organization_id=${orgMgmt.orgId}&limit=100${rsActiveParam}`);
-
     html += `
         <div class="flex-between mb-md">
             <button data-action="create-resource-server" data-org-id="${orgMgmt.orgId}" class="btn-blue mr-md">+ Create Resource Server</button>
@@ -313,10 +326,6 @@ async function renderOrgDetail(container) {
 
     // Clients section
     html += '<h3 class="section-heading">Clients</h3>';
-    const clientActiveParam = orgMgmt.clientFilter === 'all' ? '' :
-                              orgMgmt.clientFilter === 'active' ? '&is_active=true' : '&is_active=false';
-    const clientData = await apiGet(`/admin/clients?organization_id=${orgMgmt.orgId}&limit=100${clientActiveParam}`);
-
     html += `
         <div class="flex-between mb-md">
             <button data-action="create-client" data-org-id="${orgMgmt.orgId}" class="btn-blue">+ Create Client</button>
@@ -350,15 +359,16 @@ async function renderOrgDetail(container) {
         });
     }
 
-    container.innerHTML = html;
-    container.querySelectorAll('.copy-btn-placeholder').forEach(placeholder => {
-        placeholder.appendChild(createCopyButton(placeholder.getAttribute('data-copy-text')));
-    });
+    return html;
 }
 
-async function renderResourceServerDetail(container) {
-    const rs = await apiGet(`/admin/resource-servers?id=${orgMgmt.rsId}`);
-    const org = await apiGet(`/admin/organizations?id=${orgMgmt.orgId}`);
+async function resourceServerPage() {
+    const [rs, org, rsKeysData, linkData] = await Promise.all([
+        apiGet(`/admin/resource-servers?id=${orgMgmt.rsId}`),
+        apiGet(`/admin/organizations?id=${orgMgmt.orgId}`),
+        apiGet(`/admin/resource-server-keys?resource_server_id=${orgMgmt.rsId}&limit=100&is_active=1`),
+        apiGet(`/admin/resource-server-clients?resource_server_id=${orgMgmt.rsId}&limit=100`),
+    ]);
 
     let html = '<div class="breadcrumb">';
     html += '<a href="#" data-action="navigate-org-list" class="link-nav">Organizations</a> / ';
@@ -390,7 +400,6 @@ async function renderResourceServerDetail(container) {
 
     // Keys
     html += '<h3 class="section-heading">Resource Server Keys</h3>';
-    const rsKeysData = await apiGet(`/admin/resource-server-keys?resource_server_id=${orgMgmt.rsId}&limit=100&is_active=1`);
     html += `<button data-action="create-rs-key" data-rs-id="${orgMgmt.rsId}" class="btn-blue mb-md">+ Generate Key</button>`;
 
     html += cutNote(rsKeysData, rsKeysData.keys);
@@ -419,7 +428,6 @@ async function renderResourceServerDetail(container) {
 
     // Linked Clients
     html += '<h3 class="section-heading">Linked Clients</h3>';
-    const linkData = await apiGet(`/admin/resource-server-clients?resource_server_id=${orgMgmt.rsId}&limit=100`);
     html += `<button data-action="link-rs-to-client" data-rs-id="${orgMgmt.rsId}" class="btn-blue mb-md">+ Link Client</button>`;
 
     html += cutNote(linkData, linkData.links);
@@ -442,15 +450,23 @@ async function renderResourceServerDetail(container) {
         });
     }
 
-    container.innerHTML = html;
-    container.querySelectorAll('.copy-btn-placeholder').forEach(placeholder => {
-        placeholder.appendChild(createCopyButton(placeholder.getAttribute('data-copy-text')));
-    });
+    return html;
 }
 
-async function renderClientDetail(container) {
-    const client = await apiGet(`/admin/clients?id=${orgMgmt.clientId}`);
-    const org = await apiGet(`/admin/organizations?id=${orgMgmt.orgId}`);
+async function clientPage() {
+    /* What it has besides its links goes by its kind: keys, redirect URIs, or both */
+    const { orgId, clientId } = orgMgmt;
+    const [client, org, linkData] = await Promise.all([
+        apiGet(`/admin/clients?id=${clientId}`),
+        apiGet(`/admin/organizations?id=${orgId}`),
+        apiGet(`/admin/client-resource-servers?client_id=${clientId}&limit=100`),
+    ]);
+    const [clientKeysData, uriData] = await Promise.all([
+        client.client_type === 'confidential' &&
+            apiGet(`/admin/client-keys?client_id=${clientId}&limit=100&is_active=1`),
+        client.grant_type === 'authorization_code' &&
+            apiGet(`/admin/client-redirect-uris?client_id=${clientId}&limit=100`),
+    ]);
 
     let html = '<div class="breadcrumb">';
     html += '<a href="#" data-action="navigate-org-list" class="link-nav">Organizations</a> / ';
@@ -493,7 +509,6 @@ async function renderClientDetail(container) {
     // Client Keys (confidential only)
     if (client.client_type === 'confidential') {
         html += '<h3 class="section-heading">Client Keys</h3>';
-        const clientKeysData = await apiGet(`/admin/client-keys?client_id=${orgMgmt.clientId}&limit=100&is_active=1`);
         html += `<button data-action="create-client-key" data-client-id="${orgMgmt.clientId}" class="btn-blue mb-md">+ Generate Key</button>`;
 
         html += cutNote(clientKeysData, clientKeysData.keys);
@@ -524,7 +539,6 @@ async function renderClientDetail(container) {
     // Redirect URIs (authorization_code only)
     if (client.grant_type === 'authorization_code') {
         html += '<h3 class="section-heading">Redirect URIs</h3>';
-        const uriData = await apiGet(`/admin/client-redirect-uris?client_id=${orgMgmt.clientId}&limit=100`);
         html += `<button data-action="add-redirect-uri" data-client-id="${orgMgmt.clientId}" class="btn-blue mb-md">+ Add Redirect URI</button>`;
 
         html += cutNote(uriData, uriData.redirect_uris);
@@ -547,7 +561,6 @@ async function renderClientDetail(container) {
 
     // Linked Resource Servers
     html += '<h3 class="section-heading">Linked Resource Servers</h3>';
-    const linkData = await apiGet(`/admin/client-resource-servers?client_id=${orgMgmt.clientId}&limit=100`);
     html += `<button data-action="link-client-to-rs" data-client-id="${orgMgmt.clientId}" class="btn-blue mb-md">+ Link Resource Server</button>`;
 
     html += cutNote(linkData, linkData.links);
@@ -570,10 +583,7 @@ async function renderClientDetail(container) {
         });
     }
 
-    container.innerHTML = html;
-    container.querySelectorAll('.copy-btn-placeholder').forEach(placeholder => {
-        placeholder.appendChild(createCopyButton(placeholder.getAttribute('data-copy-text')));
-    });
+    return html;
 }
 
 // ===== CRUD Operations =====
@@ -841,8 +851,10 @@ async function deleteRedirectURI(clientId, redirectUri) {
 }
 
 async function linkClientToRS(clientId) {
-    const rsData = await apiGet(`/admin/resource-servers?organization_id=${orgMgmt.orgId}&is_active=true&limit=100`);
-    const currentLinks = await apiGet(`/admin/client-resource-servers?client_id=${clientId}&limit=100`);
+    const [rsData, currentLinks] = await Promise.all([
+        apiGet(`/admin/resource-servers?organization_id=${orgMgmt.orgId}&is_active=true&limit=100`),
+        apiGet(`/admin/client-resource-servers?client_id=${clientId}&limit=100`),
+    ]);
     const linkedIds = new Set(currentLinks.links.map(l => l.resource_server_id));
     const availableRS = rsData.resource_servers.filter(rs => !linkedIds.has(rs.id));
     if (availableRS.length === 0) { showAlert(noneToLink(rsData, rsData.resource_servers, 'resource servers')); return; }
@@ -866,8 +878,10 @@ async function linkClientToRS(clientId) {
 }
 
 async function linkRSToClient(rsId) {
-    const clientData = await apiGet(`/admin/clients?organization_id=${orgMgmt.orgId}&is_active=true&limit=100`);
-    const currentLinks = await apiGet(`/admin/resource-server-clients?resource_server_id=${rsId}&limit=100`);
+    const [clientData, currentLinks] = await Promise.all([
+        apiGet(`/admin/clients?organization_id=${orgMgmt.orgId}&is_active=true&limit=100`),
+        apiGet(`/admin/resource-server-clients?resource_server_id=${rsId}&limit=100`),
+    ]);
     const linkedIds = new Set(currentLinks.links.map(l => l.client_id));
     const availableClients = clientData.clients.filter(c => !linkedIds.has(c.id));
     if (availableClients.length === 0) { showAlert(noneToLink(clientData, clientData.clients, 'clients')); return; }

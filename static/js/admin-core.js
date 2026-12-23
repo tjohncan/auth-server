@@ -448,6 +448,7 @@ function selectSetup(clientId) {
 
 let activeTab = 'profile';
 let isOrgAdmin = false;
+let orgsAsked = false;
 
 function switchTab(tab) {
     activeTab = tab;
@@ -470,6 +471,11 @@ function switchTab(tab) {
         adminHeading.style.display = 'none';
         tabAdmin.classList.add('active');
         tabProfile.classList.remove('active');
+        /* The organizations are asked for when their tab is first opened */
+        if (!orgsAsked) {
+            orgsAsked = true;
+            renderOrgManagement();
+        }
     }
 }
 
@@ -514,22 +520,20 @@ async function logout() {
 }
 
 async function showDashboard(clientId) {
-    document.getElementById('pickerOverlay').style.display = 'none';
     const normalizedId = normalizeUUID(clientId);
     document.getElementById('clientInfo').textContent = normalizedId ? formatUUID(normalizedId) : clientId;
 
-    const profile = await loadProfile();
+    /* Side by side: none needs another's answer, and each shows its own failure */
+    const [profile] = await Promise.all([loadProfile(), loadEmails(), loadOrganizations()]);
     if (profile) {
         document.getElementById('userInfo').textContent = formatUUID(profile.user_id);
     }
-    /* EMAIL_LOAD_START */ await loadEmails(); /* EMAIL_LOAD_END */
     /* Connected apps only where agents sign in, and only when asked for: the page costs a
        server without them nothing, and one with them nothing until the user looks */
     const connectedApps = document.getElementById('connectedAppsSection');
     if (connectedApps && profile && profile.client_id_documents === true) {
         connectedApps.hidden = false;
     }
-    await loadOrganizations();
 
     document.getElementById('dashboard').style.display = 'block';
 }

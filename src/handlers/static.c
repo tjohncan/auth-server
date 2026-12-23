@@ -394,9 +394,6 @@ static void apply_templates(const config_t *config) {
         template_remove_section(admin,
             "<!-- EMAIL_SECTION_START -->",
             "<!-- EMAIL_SECTION_END -->");
-        template_remove_section(admin,
-            "/* EMAIL_LOAD_START */",
-            "/* EMAIL_LOAD_END */");
     }
 #endif
 
