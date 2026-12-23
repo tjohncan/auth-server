@@ -89,6 +89,7 @@ enable_history_tables = true
 # what the database already holds. To change it, stop every instance and run
 # ./auth-server --rekey, with the key in use now as encryption_key_previous and the new one
 # as encryption_key; then remove encryption_key_previous (sql/README.md, --rekey).
+# Whoever reads this file has the key: chmod 600, owned by the user the server runs as.
 # The passphrase is stretched with the password hashing settings below, as they are at the
 # first start; the database records that, and a later change reaches it at the next --rekey.
 encryption_key = customize_me

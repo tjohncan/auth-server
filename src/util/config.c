@@ -41,6 +41,7 @@
 #define DEFAULT_MAX_ACCESS_TOKEN_TTL_SECONDS (59 * 24 * 3600)
 #define DEFAULT_JWT_CLOCK_SKEW_SECONDS 0  /* Strict validation by default */
 #define DEFAULT_LOG_LEVEL "info"  /* Log level: debug, info, warn, error */
+#define DEFAULT_ENCRYPTION_KEY "customize_me"  /* Published: auth.conf.example has it */
 
 /* Database cleaner defaults */
 #define DEFAULT_CLEANER_ENABLED 1  /* Enabled by default */
@@ -1356,7 +1357,7 @@ config_t *config_load(const char *config_file) {
     config->mothership_url = NULL;
 
     /* Encryption default */
-    config->encryption_key = str_dup("customize_me");
+    config->encryption_key = str_dup(DEFAULT_ENCRYPTION_KEY);
     if (!config->encryption_key) {
         log_error("Failed to allocate default encryption_key");
         config_free(config);
@@ -1535,6 +1536,10 @@ config_t *config_load(const char *config_file) {
             config_free(config);
             return NULL;
         }
+
+        config->secrets_in_file = strcmp(config->encryption_key, DEFAULT_ENCRYPTION_KEY) != 0 ||
+                                  config->encryption_key_previous ||
+                                  (config->db_password && config->db_password[0]);
     }
 
     /* Apply environment variable overrides */
@@ -1660,11 +1665,12 @@ int config_check_password_hashing(const config_t *config) {
 
 int config_check_weak_defaults(const config_t *config) {
     int weak = 0;
-    if (strcmp(config->encryption_key, "customize_me") == 0) {
+    if (strcmp(config->encryption_key, DEFAULT_ENCRYPTION_KEY) == 0) {
         weak = 1;
         if (config->strict) {
-            log_error("strict: encryption_key is the shipped default, customize_me, which anyone "
-                      "can read: set encryption_key in auth.conf, or AUTH_ENCRYPTION_KEY");
+            log_error("strict: encryption_key is the shipped default, " DEFAULT_ENCRYPTION_KEY
+                      ", which anyone can read: set encryption_key in auth.conf, or "
+                      "AUTH_ENCRYPTION_KEY");
         } else {
             log_warn("Using default encryption key: set encryption_key in auth.conf or "
                      "AUTH_ENCRYPTION_KEY env");

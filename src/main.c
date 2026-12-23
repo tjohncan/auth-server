@@ -36,6 +36,7 @@
 #include <stdatomic.h>
 #include <errno.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/socket.h>
@@ -862,8 +863,22 @@ static int run_admin_client(const config_t *config, const char *method, const ch
     return 0;
 }
 
+/* A warning when a file's mode lets every user on the host read it */
+static void warn_if_open_to_all(const char *path) {
+    struct stat st;
+    if (stat(path, &st) == 0 && (st.st_mode & S_IROTH)) {
+        log_warn("%s holds secrets, and its mode, %04o, lets every user on this host read them: "
+                 "chmod 600, owned by the user the server runs as", path,
+                 (unsigned)(st.st_mode & 07777));
+    }
+}
+
 int main(int argc, char **argv) {
     handle_stop_signals(stop_now);
+
+    /* A file made from here is its own user's alone: the SQLite database, which SQLite makes
+       0644 and gives its WAL the mode of, or what the email command writes, links in it */
+    umask(077);
 
     /* No arguments serves. One maintenance mode runs once and exits, and so does
        one admin call. */
@@ -1028,6 +1043,9 @@ int main(int argc, char **argv) {
         config_free(config);
         return 1;
     }
+    /* No refusal, strict or not: the mode is the host's, and some mounts make up their own */
+    if (config->secrets_in_file) warn_if_open_to_all("auth.conf");
+    if (config->db_type == DB_TYPE_SQLITE) warn_if_open_to_all(config->db_path);
 #ifdef EMAIL_SUPPORT
     if (!email_configured(config)) {
         log_warn("email_command isn't set, so this server sends no email: addresses can't be "

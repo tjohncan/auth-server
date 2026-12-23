@@ -119,6 +119,8 @@ typedef struct {
     /* Encryption */
     char *encryption_key;          /* Passphrase for encrypting sensitive data at rest (AES-256-GCM) */
     char *encryption_key_previous; /* --rekey only: the passphrase the data is sealed under now (NULL: unset) */
+    int secrets_in_file;           /* Whether the file itself gives an encryption key or db_password,
+                                      rather than the environment */
 
     /* Logging settings */
     LogLevel log_level;    /* Parsed log level enum (stored directly, no string) */

@@ -68,7 +68,7 @@ For multi-server deployments, use a load balancer with managed certificates inst
 
 ```bash
 cd deployment
-cp .env.example .env
+cp .env.example .env && chmod 600 .env    # it holds the database's password
 # Edit .env with your domain, database settings, etc. The compose file always passes
 # DB_BACKEND and POSTGRES_* to the server as AUTH_DB_TYPE, _HOST, _PORT, _NAME, _USER and
 # _PASSWORD, and AFFILIATE as AUTH_MOTHERSHIP_URL. It passes each whether .env sets it or not
@@ -88,10 +88,11 @@ cp .env.example .env
 #   strict = true                       (then the server refuses to start on the placeholder
 #                                        key, a password minimum under 8, or passwords hashed
 #                                        with too few PBKDF2 iterations)
-# auth.conf must be readable by uid 1000 (the container's user): the server refuses one it
-# can't read.
+# auth.conf holds the encryption key, and the server refuses one it can't read: so it's
+# uid 1000's (the container's user), and closed to everyone else, as data/ is.
 cp ../auth.conf.example ../auth.conf
-mkdir -p ../data && sudo chown 1000:1000 ../data    # the container runs as uid 1000
+mkdir -p ../data
+sudo chown 1000:1000 ../auth.conf ../data && sudo chmod 600 ../auth.conf && sudo chmod 700 ../data
 # The compose file mounts an email script too: the no-op one unless the server sends mail
 # (Email Delivery, below)
 cp email/send-email.sh.example-noop email/send-email.sh && chmod +x email/send-email.sh
@@ -213,7 +214,9 @@ last entry. (Putting nginx between the ALB and the server, with `real_ip` config
    URLs from `server_host`, and can't be re-run to change them. Set `password_min_length` (8 to
    43) and `strict = true`, so the server refuses to start on the placeholder key, a shorter
    password minimum, or passwords hashed with too few PBKDF2 iterations
-4. Set ownership: `chown -R authserver:authserver /opt/auth-server/data`
+4. Give `data/` and `auth.conf`, which hold the accounts and the encryption key, to the service
+   user and close them to everyone else, in `/opt/auth-server`:
+   `chown -R authserver:authserver data auth.conf && chmod 700 data && chmod 600 auth.conf`
 5. Create the systemd unit file at `/etc/systemd/system/auth-server.service`:
 
 ```ini
