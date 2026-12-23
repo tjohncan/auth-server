@@ -107,7 +107,6 @@ struct EventLoopPool {
     int num_workers;              /* Number of worker threads */
     pthread_t *worker_threads;    /* Array of worker thread handles */
     EventLoop **event_loops;      /* One EventLoop per worker */
-    atomic_bool running;          /* Set to false to stop all workers */
     atomic_bool failed;           /* A worker's loop couldn't run */
     int admin_fds[3];             /* The admin listener's sockets: a Unix one, and loopback
                                      TCP per family */
@@ -603,7 +602,7 @@ EventLoop *event_loop_create(void) {
         return NULL;
     }
 
-    loop->running = false;
+    loop->running = true;  /* from here, so a stop before event_loop_run holds */
     loop->connections_head = NULL;
     loop->connections_tail = NULL;
     loop->public_fd = -1;
@@ -1079,7 +1078,6 @@ int event_loop_run(EventLoop *loop, RequestHandler handler, void *context) {
 
     loop->config.handler = handler;
     loop->config.handler_context = context;
-    loop->running = true;
 
     /* Listening sockets, which the pool opened before the server said it was
      * ready: this worker's public one on every interface, then the admin
@@ -1326,7 +1324,6 @@ EventLoopPool *event_loop_pool_create(EventLoopConfig *config) {
         return NULL;
     }
 
-    pool->running = false;
     return pool;
 }
 
@@ -1335,8 +1332,6 @@ EventLoopPool *event_loop_pool_create(EventLoopConfig *config) {
  */
 int event_loop_pool_start(EventLoopPool *pool) {
     if (!pool) return -1;
-
-    pool->running = true;
 
     log_info("Starting %d worker threads...", pool->num_workers);
 
@@ -1347,7 +1342,6 @@ int event_loop_pool_start(EventLoopPool *pool) {
             log_error("Failed to create worker thread %d: %s", i, strerror(rc));
 
             /* Stop already-started threads */
-            pool->running = false;
             for (int j = 0; j < i; j++) {
                 event_loop_stop(pool->event_loops[j]);
             }
@@ -1380,8 +1374,6 @@ int event_loop_pool_start(EventLoopPool *pool) {
  */
 void event_loop_pool_stop_signal_safe(EventLoopPool *pool) {
     if (!pool) return;
-
-    pool->running = 0;
 
     /* Signal each event loop to stop */
     for (int i = 0; i < pool->num_workers; i++) {

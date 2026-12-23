@@ -388,9 +388,26 @@ static void signal_handler(int signum) {
 }
 
 /*
- * Install signal handlers for graceful shutdown
+ * The signals the server ignores. Not SIGINT or SIGTERM: until there's a pool to stop,
+ * the default action ends the process (handle_stop_signals).
  */
-static void setup_signal_handlers(void) {
+static void ignore_signals(void) {
+    /* Broken pipe on write */
+    signal(SIGPIPE, SIG_IGN);
+
+#ifdef EMAIL_SUPPORT
+    /* Auto-reap child processes (email delivery forks without waitpid) */
+    signal(SIGCHLD, SIG_IGN);
+#endif
+}
+
+/*
+ * Have SIGINT and SIGTERM stop the pool, draining what it serves. Installed once
+ * global_pool is set: a handler before that would have nothing to stop and swallow the
+ * signal, and the server would start and serve regardless. Until then they end the
+ * process: what start-up changes is a transaction, and the next start finishes it.
+ */
+static void handle_stop_signals(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = signal_handler;
@@ -404,14 +421,6 @@ static void setup_signal_handlers(void) {
     if (sigaction(SIGTERM, &sa, NULL) == -1) {
         log_warn("Failed to install SIGTERM handler");
     }
-
-    /* Ignore SIGPIPE (broken pipe on write) */
-    signal(SIGPIPE, SIG_IGN);
-
-#ifdef EMAIL_SUPPORT
-    /* Auto-reap child processes (email delivery forks without waitpid) */
-    signal(SIGCHLD, SIG_IGN);
-#endif
 }
 
 /*
@@ -884,11 +893,11 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    /* Serving only. A maintenance run above keeps the default dispositions, so
-       Ctrl-C or SIGTERM stops it: its changes are one transaction, and a run
-       stopped part way is finished by running it again (sql/README.md). */
-    setup_signal_handlers();
-    log_info("Signal handlers installed");
+    /* Serving only. A maintenance run above, and the start until there's a pool to
+       stop (handle_stop_signals), keep the default dispositions for SIGINT and
+       SIGTERM, so either stops them: a maintenance run's changes are one transaction,
+       and one stopped part way is finished by running it again (sql/README.md). */
+    ignore_signals();
 
     /* Only --rekey reads it: a server has no use for the old passphrase */
     if (config->encryption_key_previous) {
@@ -1222,8 +1231,9 @@ int main(int argc, char **argv) {
     log_info("Press Ctrl+C to stop");
     log_info("=======================================================");
 
-    /* Set global pool for signal handler */
+    /* From here, a stop signal drains the workers */
     global_pool = pool;
+    handle_stop_signals();
 
     /* Start event loop (blocks until shutdown signal) */
     int serve_rc = event_loop_pool_start(pool);
