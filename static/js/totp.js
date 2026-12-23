@@ -27,14 +27,22 @@ function setupDigitInputs(inputs) {
             spreadDigits(inputs, index, e.clipboardData.getData('text'));
         });
 
-        /* Text put in without a cancelable beforeinput: autofill sets the value, and an
-         * input method that composes text inserts it */
-        input.addEventListener('input', () => {
-            if (/^\d?$/.test(input.value)) return;
+        /* Text put in without a cancelable beforeinput: autofill sets the value, and a
+         * phone's keyboard, or an input method, may compose it. One digit stays where it
+         * is and the next box takes over; more are spread, once a composition is done */
+        const settle = () => {
+            if (/^\d?$/.test(input.value)) {
+                if (input.value && index < 5) inputs[index + 1].focus();
+                return;
+            }
             const text = input.value;
             input.value = '';
             spreadDigits(inputs, index, text);
+        };
+        input.addEventListener('input', (e) => {
+            if (!e.isComposing || input.value.length < 2) settle();
         });
+        input.addEventListener('compositionend', settle);
 
         input.addEventListener('beforeinput', (e) => {
             if (e.inputType === 'insertText') {
