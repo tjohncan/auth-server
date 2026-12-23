@@ -327,48 +327,55 @@ document.addEventListener('click', function(e) {
 
     if (target.tagName === 'A') e.preventDefault();
 
-    switch (action) {
-        case 'logout': logout(); break;
-        case 'switch-tab': switchTab(target.dataset.tab); break;
-        case 'show-change-username': showChangeUsername(); break;
-        case 'show-change-password': showChangePassword(); break;
-        case 'show-mfa-setup': showMFASetup(); break;
-        case 'mfa-add-device': showMFAAddDevice(); break;
-        case 'mfa-delete-method': mfaDeleteMethod(target.dataset.id); break;
-        case 'mfa-resume-confirm': showMFAResumeConfirm(target.dataset.id); break;
-        case 'mfa-regenerate-codes': mfaRegenerateCodes(); break;
-        case 'toggle-mfa-require': toggleMfaRequire(); break;
-        case 'toggle-passwordless': togglePasswordless(); break;
-        case 'add-email': addEmail(); break;
-        case 'delete-email': deleteEmail(target.dataset.email); break;
-        case 'set-primary-email': setPrimaryEmail(target.dataset.email); break;
-        case 'unset-primary-email': unsetPrimaryEmail(); break;
-        case 'verify-email': requestEmailVerification(target.dataset.email); break;
-        case 'show-connected-apps': loadConnectedApps(); break;
-        case 'disconnect-app': disconnectApp(target.dataset.clientId, target.dataset.host); break;
-        case 'select-setup': selectSetup(target.dataset.clientId); break;
-        case 'navigate-org-list': navigateToOrgList(); break;
-        case 'navigate-to-org': navigateToOrg(target.dataset.id); break;
-        case 'navigate-to-rs': navigateToResourceServer(target.dataset.id); break;
-        case 'navigate-to-client': navigateToClient(target.dataset.id); break;
-        case 'edit-organization': editOrganization(target.dataset.id); break;
-        case 'edit-resource-server': editResourceServer(target.dataset.id); break;
-        case 'edit-client': editClient(target.dataset.id); break;
-        case 'create-resource-server': createResourceServer(target.dataset.orgId); break;
-        case 'create-client': createClient(target.dataset.orgId); break;
-        case 'create-rs-key': createResourceServerKey(target.dataset.rsId); break;
-        case 'create-client-key': createClientKey(target.dataset.clientId); break;
-        case 'revoke-rs-key': revokeResourceServerKey(target.dataset.id); break;
-        case 'revoke-client-key': revokeClientKey(target.dataset.id); break;
-        case 'add-redirect-uri': addRedirectURI(target.dataset.clientId); break;
-        case 'delete-redirect-uri': deleteRedirectURI(target.dataset.clientId, target.dataset.uri); break;
-        case 'link-client-to-rs': linkClientToRS(target.dataset.clientId); break;
-        case 'link-rs-to-client': linkRSToClient(target.dataset.rsId); break;
-        case 'unlink-client-from-rs': unlinkClientFromRS(target.dataset.clientId, target.dataset.rsId); break;
-        case 'close-modal': { const m = target.closest('.modal'); if (m && m._close) m._close(); else if (m) m.remove(); break; }
-        case 'fetch-userinfo': fetchUserInfo(); break;
-    }
+    /* One that fails before a dialog of its own is up (a list it needs, once the session
+       has ended, say) tells the user, rather than leaving a button that does nothing */
+    runAction(action, target).catch(error => showAlert('Error: ' + error.message));
 });
+
+/* The action's promise, so that its failure reaches the caller */
+async function runAction(action, target) {
+    switch (action) {
+        case 'logout': return logout();
+        case 'switch-tab': return switchTab(target.dataset.tab);
+        case 'show-change-username': return showChangeUsername();
+        case 'show-change-password': return showChangePassword();
+        case 'show-mfa-setup': return showMFASetup();
+        case 'mfa-add-device': return showMFAAddDevice();
+        case 'mfa-delete-method': return mfaDeleteMethod(target.dataset.id);
+        case 'mfa-resume-confirm': return showMFAResumeConfirm(target.dataset.id);
+        case 'mfa-regenerate-codes': return mfaRegenerateCodes();
+        case 'toggle-mfa-require': return toggleMfaRequire();
+        case 'toggle-passwordless': return togglePasswordless();
+        case 'add-email': return addEmail();
+        case 'delete-email': return deleteEmail(target.dataset.email);
+        case 'set-primary-email': return setPrimaryEmail(target.dataset.email);
+        case 'unset-primary-email': return unsetPrimaryEmail();
+        case 'verify-email': return requestEmailVerification(target.dataset.email);
+        case 'show-connected-apps': return loadConnectedApps();
+        case 'disconnect-app': return disconnectApp(target.dataset.clientId, target.dataset.host);
+        case 'select-setup': return selectSetup(target.dataset.clientId);
+        case 'navigate-org-list': return navigateToOrgList();
+        case 'navigate-to-org': return navigateToOrg(target.dataset.id);
+        case 'navigate-to-rs': return navigateToResourceServer(target.dataset.id);
+        case 'navigate-to-client': return navigateToClient(target.dataset.id);
+        case 'edit-organization': return editOrganization(target.dataset.id);
+        case 'edit-resource-server': return editResourceServer(target.dataset.id);
+        case 'edit-client': return editClient(target.dataset.id);
+        case 'create-resource-server': return createResourceServer(target.dataset.orgId);
+        case 'create-client': return createClient(target.dataset.orgId);
+        case 'create-rs-key': return createResourceServerKey(target.dataset.rsId);
+        case 'create-client-key': return createClientKey(target.dataset.clientId);
+        case 'revoke-rs-key': return revokeResourceServerKey(target.dataset.id);
+        case 'revoke-client-key': return revokeClientKey(target.dataset.id);
+        case 'add-redirect-uri': return addRedirectURI(target.dataset.clientId);
+        case 'delete-redirect-uri': return deleteRedirectURI(target.dataset.clientId, target.dataset.uri);
+        case 'link-client-to-rs': return linkClientToRS(target.dataset.clientId);
+        case 'link-rs-to-client': return linkRSToClient(target.dataset.rsId);
+        case 'unlink-client-from-rs': return unlinkClientFromRS(target.dataset.clientId, target.dataset.rsId);
+        case 'close-modal': { const m = target.closest('.modal'); if (m && m._close) m._close(); else if (m) m.remove(); return; }
+        case 'fetch-userinfo': return fetchUserInfo();
+    }
+}
 
 document.addEventListener('change', function(e) {
     const target = e.target.closest('[data-action]');
