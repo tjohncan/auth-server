@@ -11,6 +11,16 @@
 #
 # =============================================================================
 
+# Docker keeps a container's log in one file that grows without limit unless told otherwise,
+# on the disk the database may be on: each container keeps its last 50 MB. Where the Docker
+# daemon has a log driver of its own set (journald, awslogs), this would replace it: leave
+# the logging: lines out there.
+x-logging: &capped_log
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   # ---------------------------------------------------------------------------
   # auth-server
@@ -59,6 +69,8 @@ services:
       retries: 3
       start_period: 10s
 
+    logging: *capped_log
+
   # ---------------------------------------------------------------------------
   # nginx — reverse proxy with TLS termination and rate limiting
   # ---------------------------------------------------------------------------
@@ -68,9 +80,13 @@ services:
     restart: unless-stopped
     command: /bin/sh -c 'while :; do sleep 12h; nginx -s reload; done & exec nginx -g "daemon off;"'
 
+    # On IPv4 alone, which is what auth-network speaks. On the host's IPv6 addresses too,
+    # Docker's own proxy would take the connections and pass every IPv6 client on from one
+    # address: one login limit for all of them, and that address as their source_ip. For
+    # IPv6, give the network a subnet (enable_ipv6), and publish on both.
     ports:
-      - "80:80"
-      - "443:443"
+      - "0.0.0.0:80:80"
+      - "0.0.0.0:443:443"
 
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
@@ -91,6 +107,8 @@ services:
       timeout: 5s
       retries: 3
 
+    logging: *capped_log
+
   # ---------------------------------------------------------------------------
   # certbot — Let's Encrypt certificate management
   # ---------------------------------------------------------------------------
@@ -104,6 +122,8 @@ services:
       - certbot-webroot:/var/www/certbot
 
     entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew --webroot -w /var/www/certbot; sleep 12h & wait $${!}; done;'"
+
+    logging: *capped_log
 
 networks:
   auth-network:

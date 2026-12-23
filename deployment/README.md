@@ -140,7 +140,8 @@ curl https://auth.yourdomain.com/health
 ### Maintenance
 
 ```bash
-# View logs
+# View logs (each container keeps its last 50 MB: logging, in docker-compose.yml. With
+# `docker run`, --log-opt max-size sets a limit; without one the log grows until the disk is full)
 docker compose logs -f auth-server --tail 10
 
 # View logs (filtered — hide health checks, static assets, routine 200s)
