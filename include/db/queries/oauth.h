@@ -367,7 +367,8 @@ int oauth_token_rotate_refresh(db_handle_t *db, const char *old_token,
  *   client_id     - Client UUID (16 bytes)
  *   client_key_id - Client key UUID (16 bytes, identifies which key)
  *   secret        - Client secret (plaintext, will be verified against hash)
- *   out_pin       - Output: Client PIN if authentication successful
+ *   out_client    - Output: The client, if authentication successful, as
+ *                   oauth_client_lookup reads it (NULL if the caller has it)
  *   out_key_pin   - Output: Client key PIN (for usage logging)
  *
  * Returns: 1 if authenticated, 0 if invalid credentials, -1 on error
@@ -376,7 +377,7 @@ int oauth_client_authenticate(db_handle_t *db,
                                const unsigned char *client_id,
                                const unsigned char *client_key_id,
                                const char *secret,
-                               long long *out_pin,
+                               oauth_client_info_t *out_client,
                                long long *out_key_pin);
 
 /*

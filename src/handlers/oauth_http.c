@@ -248,9 +248,9 @@ static HttpResponse *authenticate_token_client(db_handle_t *db,
         return client_unauthenticated(req, "Invalid client_key_id format");
     }
 
-    long long client_pin, key_pin;
+    long long key_pin;
     int authenticated = oauth_client_authenticate(db, client_id, client_key_id, client_secret,
-                                                  &client_pin, &key_pin);
+                                                  NULL, &key_pin);
     if (authenticated < 0) {
         return response_json_error(500, "Internal server error");  /* logged */
     }

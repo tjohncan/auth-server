@@ -1053,10 +1053,10 @@ int oauth_client_credentials(db_handle_t *db,
     memset(out_response, 0, sizeof(*out_response));
 
     /* Step 1: Authenticate client */
-    long long client_pin;
+    oauth_client_info_t client;
     long long key_pin = 0;
     int auth_result = oauth_client_authenticate(db, client_id, client_key_id,
-                                                 client_secret, &client_pin, &key_pin);
+                                                 client_secret, &client, &key_pin);
 
     if (auth_result != 1) {
         if (auth_result < 0) return -2;  /* logged */
@@ -1067,14 +1067,7 @@ int oauth_client_credentials(db_handle_t *db,
     log_key_usage(db, KEY_USAGE_CLIENT, key_pin, "client_credentials",
                   source_ip, user_agent);
 
-    /* Step 2: Look up client to validate grant type */
-    oauth_client_info_t client;
-    if (oauth_client_lookup(db, client_id, &client) != 0) {
-        log_error("Client not found after successful authentication");
-        return -2;
-    }
-
-    /* Validate grant type is client_credentials */
+    /* Step 2: Validate grant type is client_credentials */
     if (strcmp(client.grant_type, "client_credentials") != 0) {
         log_info("Client not configured for client_credentials grant");
         return -5;

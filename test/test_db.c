@@ -1575,7 +1575,7 @@ static int test_rehash(const config_t *config) {
         }
     }
     if (oauth_client_authenticate(sdb, FIXTURE_CLIENT_ID, key_id[0], "a machine secret",
-                                  &pin, &key_pin) != 1 ||
+                                  NULL, &key_pin) != 1 ||
         oauth_resource_server_authenticate(sdb, rs_id, key_id[1], "a machine secret",
                                            &pin, &key_pin) != 1 ||
         organization_key_verify(sdb, key_id[2], "a machine secret", &pin, &key_pin) != 0) {

@@ -12,16 +12,57 @@
 #include <string.h>
 #include <stdio.h>
 
+/* What an oauth_client_info_t holds, for read_client; first in its SELECT */
 #define CLIENT_LOOKUP_COLUMNS \
     "SELECT C.id, C.pin, C.organization_pin, C.code_name, C.client_type, C.grant_type, " \
     "C.require_mfa, C.access_token_ttl_seconds, C.issue_refresh_tokens, " \
     "C.refresh_token_ttl_seconds, C.maximum_session_seconds, C.secret_rotation_seconds, " \
     "C.is_universal"
+#define CLIENT_LOOKUP_COLUMN_COUNT 13
 #define CLIENT_LOOKUP_WHERE \
     "WHERE C.id = " P"1 " \
     "AND C.is_active = " BOOL_TRUE " " \
     "AND O.is_active = " BOOL_TRUE " " \
     "LIMIT 1"
+
+/* The client a row of CLIENT_LOOKUP_COLUMNS holds: 0, or -1 (logged) */
+static int read_client(db_stmt_t *stmt, oauth_client_info_t *out_client) {
+    const unsigned char *id_blob = db_column_blob(stmt, 0);
+    int blob_len = db_column_bytes(stmt, 0);
+    if (blob_len != 16) {
+        log_error("Invalid client ID length: %d", blob_len);
+        return -1;
+    }
+    memcpy(out_client->id, id_blob, 16);
+
+    out_client->pin = db_column_int64(stmt, 1);
+    out_client->organization_pin = db_column_int64(stmt, 2);
+
+    const char *code_name = (const char *)db_column_text(stmt, 3);
+    const char *client_type = (const char *)db_column_text(stmt, 4);
+    const char *grant_type = (const char *)db_column_text(stmt, 5);
+    if (!code_name || !client_type || !grant_type) {
+        log_error("NULL fields in client record");
+        return -1;
+    }
+    str_copy(out_client->code_name, sizeof(out_client->code_name), code_name);
+    str_copy(out_client->client_type, sizeof(out_client->client_type), client_type);
+    str_copy(out_client->grant_type, sizeof(out_client->grant_type), grant_type);
+
+    out_client->require_mfa = db_column_int(stmt, 6);
+    out_client->access_token_ttl_seconds = db_column_int(stmt, 7);
+    out_client->issue_refresh_tokens = db_column_int(stmt, 8);
+
+    /* NULL is no limit */
+    int *limits[] = { &out_client->refresh_token_ttl_seconds, &out_client->maximum_session_seconds,
+                      &out_client->secret_rotation_seconds };
+    for (int i = 0; i < 3; i++) {
+        *limits[i] = db_column_type(stmt, 9 + i) == DB_NULL ? -1 : db_column_int(stmt, 9 + i);
+    }
+
+    out_client->is_universal = db_column_int(stmt, 12);
+    return 0;
+}
 
 /* oauth_client_lookup, and with out_url its document's URL from the same row ("" for a
    client with no document), so a URL client's lookup is one query, as a hex client's is.
@@ -60,65 +101,15 @@ static int client_lookup(db_handle_t *db, const unsigned char *client_id,
     int rc = db_step(stmt);
 
     if (rc == DB_ROW) {
-        /* Extract id (blob) */
-        const unsigned char *id_blob = db_column_blob(stmt, 0);
-        int blob_len = db_column_bytes(stmt, 0);
-        if (blob_len != 16) {
-            log_error("Invalid client ID length: %d", blob_len);
+        if (read_client(stmt, out_client) != 0) {
             db_finalize(stmt);
             return -2;
         }
-        memcpy(out_client->id, id_blob, 16);
-
-        /* Extract scalar fields */
-        out_client->pin = db_column_int64(stmt, 1);
-        out_client->organization_pin = db_column_int64(stmt, 2);
-
-        /* Extract text fields */
-        const char *code_name = (const char *)db_column_text(stmt, 3);
-        const char *client_type = (const char *)db_column_text(stmt, 4);
-        const char *grant_type = (const char *)db_column_text(stmt, 5);
-
-        if (!code_name || !client_type || !grant_type) {
-            log_error("NULL fields in client record");
-            db_finalize(stmt);
-            return -2;
-        }
-
-        str_copy(out_client->code_name, sizeof(out_client->code_name), code_name);
-        str_copy(out_client->client_type, sizeof(out_client->client_type), client_type);
-        str_copy(out_client->grant_type, sizeof(out_client->grant_type), grant_type);
-
-        /* Extract boolean and integer fields */
-        out_client->require_mfa = db_column_int(stmt, 6);
-        out_client->access_token_ttl_seconds = db_column_int(stmt, 7);
-        out_client->issue_refresh_tokens = db_column_int(stmt, 8);
-
-        /* Handle nullable integer fields */
-        if (db_column_type(stmt, 9) == DB_NULL) {
-            out_client->refresh_token_ttl_seconds = -1;
-        } else {
-            out_client->refresh_token_ttl_seconds = db_column_int(stmt, 9);
-        }
-
-        if (db_column_type(stmt, 10) == DB_NULL) {
-            out_client->maximum_session_seconds = -1;
-        } else {
-            out_client->maximum_session_seconds = db_column_int(stmt, 10);
-        }
-
-        if (db_column_type(stmt, 11) == DB_NULL) {
-            out_client->secret_rotation_seconds = -1;
-        } else {
-            out_client->secret_rotation_seconds = db_column_int(stmt, 11);
-        }
-
-        out_client->is_universal = db_column_int(stmt, 12);
 
         if (out_url) {
-            const char *url = (const char *)db_column_text(stmt, 13);
+            const char *url = (const char *)db_column_text(stmt, CLIENT_LOOKUP_COLUMN_COUNT);
             str_copy(out_url, url_size, url ? url : "");
-            if (out_listed) *out_listed = db_column_int(stmt, 14);
+            if (out_listed) *out_listed = db_column_int(stmt, CLIENT_LOOKUP_COLUMN_COUNT + 1);
         }
 
         db_finalize(stmt);
@@ -1120,16 +1111,16 @@ int oauth_client_authenticate(db_handle_t *db,
                                const unsigned char *client_id,
                                const unsigned char *client_key_id,
                                const char *secret,
-                               long long *out_pin,
+                               oauth_client_info_t *out_client,
                                long long *out_key_pin) {
-    if (!db || !client_id || !client_key_id || !secret || !out_pin || !out_key_pin) {
+    if (!db || !client_id || !client_key_id || !secret || !out_key_pin) {
         log_error("Invalid arguments to oauth_client_authenticate");
         return -1;
     }
 
     const char *sql =
-        "SELECT CK.pin, CK.salt, CK.hash_iterations, CK.secret_hash, C.pin, "
-        "C.secret_rotation_seconds, " UNIX_TS("CK.generated_at") " "
+        CLIENT_LOOKUP_COLUMNS ", CK.pin, CK.salt, CK.hash_iterations, CK.secret_hash, "
+        UNIX_TS("CK.generated_at") " "
         "FROM " TBL_CLIENT_KEY " CK "
         "JOIN " TBL_CLIENT " C ON C.pin = CK.client_pin "
         "JOIN " TBL_ORGANIZATION " O ON O.pin = C.organization_pin "
@@ -1163,14 +1154,17 @@ int oauth_client_authenticate(db_handle_t *db,
         return 0;  /* Not found = invalid credentials */
     }
 
-    long long client_key_pin = db_column_int64(stmt, 0);
-    const char *salt_ptr = (const char *)db_column_text(stmt, 1);
-    int iterations = db_column_int(stmt, 2);
-    const char *hash_ptr = (const char *)db_column_text(stmt, 3);
-    long long client_pin = db_column_int64(stmt, 4);
-    int secret_rotation_seconds = (db_column_type(stmt, 5) == DB_NULL)
-        ? -1 : db_column_int(stmt, 5);
-    time_t key_generated_at = (time_t)db_column_int64(stmt, 6);
+    oauth_client_info_t client;
+    if (read_client(stmt, &client) != 0) {
+        db_finalize(stmt);
+        return -1;
+    }
+    enum { KEY = CLIENT_LOOKUP_COLUMN_COUNT };
+    long long client_key_pin = db_column_int64(stmt, KEY);
+    const char *salt_ptr = (const char *)db_column_text(stmt, KEY + 1);
+    int iterations = db_column_int(stmt, KEY + 2);
+    const char *hash_ptr = (const char *)db_column_text(stmt, KEY + 3);
+    time_t key_generated_at = (time_t)db_column_int64(stmt, KEY + 4);
 
     /* Defensive check - these fields are NOT NULL in schema, but verify anyway */
     if (!salt_ptr || !hash_ptr) {
@@ -1208,18 +1202,18 @@ int oauth_client_authenticate(db_handle_t *db,
     }
 
     /* Check key rotation expiry (-1, stored as NULL, is no limit) */
-    if (secret_rotation_seconds >= 0) {
+    if (client.secret_rotation_seconds >= 0) {
         time_t key_age = time(NULL) - key_generated_at;
-        if (key_age > secret_rotation_seconds) {
+        if (key_age > client.secret_rotation_seconds) {
             char client_id_hex[33];
             bytes_to_hex(client_id, 16, client_id_hex, sizeof(client_id_hex));
             log_warn("Client key expired by rotation policy for client_id=%s: age=%ld, max=%d",
-                     client_id_hex, (long)key_age, secret_rotation_seconds);
+                     client_id_hex, (long)key_age, client.secret_rotation_seconds);
             return 0;
         }
     }
 
-    *out_pin = client_pin;
+    if (out_client) *out_client = client;
     *out_key_pin = client_key_pin;
     char client_id_hex[33];
     bytes_to_hex(client_id, 16, client_id_hex, sizeof(client_id_hex));
