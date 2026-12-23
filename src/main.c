@@ -1,5 +1,5 @@
-/* Define POSIX features before including headers */
-#define _POSIX_C_SOURCE 200809L
+/* POSIX features, and pthread_timedjoin_np (glibc and musl) */
+#define _GNU_SOURCE
 
 #include "util/log.h"
 #include "util/config.h"
@@ -637,6 +637,9 @@ static const char *admin_socket_of(const config_t *config) {
 /* A worker's connections on the public port at most, where descriptors allow */
 #define CONNECTIONS_PER_WORKER 1024
 
+/* How long a stop waits for the cleaner */
+#define CLEANER_STOP_SECONDS 2
+
 /*
  * The connections each worker may hold on the public port, sized so that limit is
  * reached before the process runs out of descriptors. Past that, every listener's
@@ -1265,10 +1268,22 @@ int main(int argc, char **argv) {
     event_loop_pool_destroy(pool);
     router_destroy(router);
 
-    /* Stop cleaner thread (if it was started) */
+    int exit_code = (serve_rc != 0 || atomic_load(&g_lock_lost)) ? 1 : 0;
+
+    /* Stop cleaner thread (if it was started). It looks up between statements, and one can
+       last: a VACUUM of a big table, or a purge waiting on a lock someone else holds. The
+       port is closed by now, so that isn't waited out. Its connection goes with the
+       process, and what it was in is the database's to finish or undo whole. */
     if (cleaner_started) {
         cleaner_request_stop();
-        pthread_join(cleaner_thread, NULL);
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += CLEANER_STOP_SECONDS;
+        if (pthread_timedjoin_np(cleaner_thread, NULL, &deadline) != 0) {
+            log_warn("The cleaner is still in a statement: leaving it to the database");
+            log_info("=== Auth Server Stopped ===");
+            _exit(exit_code);
+        }
         log_info("Cleaner thread stopped");
     }
 
@@ -1282,5 +1297,5 @@ int main(int argc, char **argv) {
     config_free(config);
 
     log_info("=== Auth Server Stopped ===");
-    return (serve_rc != 0 || atomic_load(&g_lock_lost)) ? 1 : 0;
+    return exit_code;
 }
