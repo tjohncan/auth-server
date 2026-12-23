@@ -2013,6 +2013,69 @@ done:
  *
  * Returns 0 on success.
  */
+/*
+ * A write outside a transaction gives a row only once it's committed. SQLite's own
+ * RETURNING rows come before that, so a full disk would show after a caller had read its
+ * row and answered 200. A constraint checked at the commit stands for the disk here.
+ */
+static int test_write_outcome(const config_t *config) {
+    log_info("=== Write outcome tests");
+
+    db_handle_t *sdb = open_test_db(config);
+    if (!sdb) {
+        log_error("Write outcome: could not open a test database");
+        return 1;
+    }
+    int failed = 1;
+    db_stmt_t *stmt = NULL;
+    if (db_execute_direct(sdb, "CREATE TABLE zz_none (id INTEGER PRIMARY KEY); "
+                               "CREATE TABLE zz_later (n INTEGER, label TEXT, none INTEGER "
+                               "REFERENCES zz_none (id) DEFERRABLE INITIALLY DEFERRED)") != 0) {
+        log_error("Write outcome: could not make the tables");
+        goto done;
+    }
+
+    /* Refused at its commit: no row given, none kept */
+    if (db_prepare(sdb, &stmt, "INSERT INTO zz_later VALUES (1, 'x', 7) RETURNING n") != 0) goto done;
+    int refused = db_step(stmt);
+    db_finalize(stmt);
+    stmt = NULL;
+    if (db_prepare(sdb, &stmt, "SELECT COUNT(*) FROM zz_later") != 0) goto done;
+    int kept = db_step(stmt) == DB_ROW ? db_column_int(stmt, 0) : -1;
+    db_finalize(stmt);
+    stmt = NULL;
+    if (refused >= 0 || kept != 0) {
+        log_error("Write outcome: a write refused at its commit returned %d, and left %d rows",
+                  refused, kept);
+        goto done;
+    }
+
+    /* Allowed, its rows and columns as they were written */
+    if (db_prepare(sdb, &stmt, "INSERT INTO zz_later VALUES (1, 'one', NULL), (2, NULL, NULL) "
+                               "RETURNING n, label") != 0) goto done;
+    for (int i = 1; i <= 2; i++) {
+        const char *label = db_step(stmt) == DB_ROW ? db_column_text(stmt, 1) : "(no row)";
+        if (db_column_int(stmt, 0) != i || db_column_int64(stmt, 0) != i ||
+            (i == 1 ? !label || strcmp(label, "one") != 0 || db_column_bytes(stmt, 1) != 3
+                    : label != NULL || db_column_type(stmt, 1) != DB_NULL)) {
+            log_error("Write outcome: row %d came back as %d, '%s'", i, db_column_int(stmt, 0),
+                      label ? label : "NULL");
+            goto done;
+        }
+    }
+    if (db_step(stmt) != DB_DONE) {
+        log_error("Write outcome: two rows written, and a third came back");
+        goto done;
+    }
+    log_info("✓ a write gives its rows once it's committed, and an error if it isn't");
+    failed = 0;
+
+done:
+    db_finalize(stmt);
+    db_disconnect(sdb);
+    return failed;
+}
+
 static int test_blob_columns(const config_t *config) {
     log_info("=== Blob column tests");
 
@@ -4191,6 +4254,7 @@ static const struct {
     { test_short_id_blobs, 0 },
     { test_zero_row_writes, 0 },
     { test_blob_columns, 1 },
+    { test_write_outcome, 1 },
 #ifdef DB_BACKEND_POSTGRESQL
     { test_pg_params_race, 1 },
     { test_pg_revoke_race, 1 },

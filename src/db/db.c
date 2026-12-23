@@ -76,6 +76,13 @@ struct db_stmt_t {
     char error_msg[512];
     int param_count;  /* Total parameters in query */
     int bound_count;  /* Number of bind calls (assumes sequential, no re-binding) */
+#ifdef DB_BACKEND_SQLITE
+    /* A write's rows, once it has run to its end (sqlite_run_write): its columns read from
+       these copies, row after row */
+    int ran;
+    sqlite3_value **values;
+    int row, row_count, column_count;
+#endif
 #ifdef DB_BACKEND_POSTGRESQL
     char *pg_query;             /* SQL string (duped from prepare) */
     char **pg_param_values;     /* Parameter value strings */
@@ -457,11 +464,65 @@ static int sqlite_bind_null(db_stmt_t *stmt, int index) {
     return 0;
 }
 
+/* Let go of a write's rows, for the statement to run again or be done with */
+static void sqlite_free_rows(db_stmt_t *stmt) {
+    for (int i = 0; i < stmt->row_count * stmt->column_count; i++) {
+        sqlite3_value_free(stmt->values[i]);
+    }
+    free(stmt->values);
+    stmt->values = NULL;
+    stmt->ran = stmt->row = stmt->row_count = stmt->column_count = 0;
+}
+
+/*
+ * Run a write to its end, keeping the rows its RETURNING gives.
+ *
+ * SQLite gives them first. Outside a transaction it commits when the statement completes,
+ * so a full disk or an I/O error fails the write only then, and whoever reads one row and
+ * stops takes a write that was undone for one that was made. PostgreSQL's rows come with
+ * the commit done. So these are read to the end, each a few short columns, and the first
+ * db_step says whether the write took.
+ *
+ * Returns: SQLITE_DONE, or an error
+ */
+static int sqlite_run_write(db_stmt_t *stmt) {
+    sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
+    int columns = sqlite3_column_count(sqlite_stmt);
+    int capacity = 0, rc;
+
+    while ((rc = sqlite3_step(sqlite_stmt)) == SQLITE_ROW) {
+        if (stmt->row_count == capacity) {
+            int grown = capacity ? capacity * 2 : 1;
+            void *more = realloc(stmt->values, (size_t)grown * (size_t)columns * sizeof(*stmt->values));
+            if (!more) return SQLITE_NOMEM;
+            stmt->values = more;
+            capacity = grown;
+        }
+        sqlite3_value **row = stmt->values + stmt->row_count * columns;
+        int failed = 0;
+        for (int i = 0; i < columns; i++) {
+            row[i] = sqlite3_value_dup(sqlite3_column_value(sqlite_stmt, i));
+            if (!row[i]) failed = 1;
+        }
+        stmt->column_count = columns;
+        stmt->row_count++;
+        if (failed) return SQLITE_NOMEM;
+    }
+    return rc;
+}
+
+/* A column of a write's current row; NULL past the last */
+static sqlite3_value *sqlite_kept_value(const db_stmt_t *stmt, int col) {
+    return stmt->row < stmt->row_count && col >= 0 && col < stmt->column_count
+        ? stmt->values[stmt->row * stmt->column_count + col] : NULL;
+}
+
 /*
  * SQLite: Execute statement / fetch next row
  */
 static int sqlite_step(db_stmt_t *stmt) {
     sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
+    sqlite3 *conn = (sqlite3 *)stmt->db->connection;
 
     /* Validate all parameters are bound */
     if (stmt->bound_count < stmt->param_count) {
@@ -472,14 +533,28 @@ static int sqlite_step(db_stmt_t *stmt) {
         return -1;
     }
 
-    int rc = sqlite3_step(sqlite_stmt);
+    if (stmt->ran) {
+        if (stmt->row < stmt->row_count) stmt->row++;
+        return stmt->row < stmt->row_count ? DB_ROW : DB_DONE;
+    }
+
+    int rc;
+    if (sqlite3_column_count(sqlite_stmt) > 0 && !sqlite3_stmt_readonly(sqlite_stmt) &&
+        sqlite3_get_autocommit(conn)) {
+        rc = sqlite_run_write(stmt);
+        if (rc == SQLITE_DONE) {
+            stmt->ran = 1;
+            return stmt->row_count > 0 ? DB_ROW : DB_DONE;
+        }
+    } else {
+        rc = sqlite3_step(sqlite_stmt);
+    }
 
     if (rc == SQLITE_ROW) {
-        return 100;  /* DB_ROW */
+        return DB_ROW;
     } else if (rc == SQLITE_DONE) {
-        return 101;  /* DB_DONE */
+        return DB_DONE;
     } else {
-        sqlite3 *conn = (sqlite3 *)stmt->db->connection;
         snprintf(stmt->error_msg, sizeof(stmt->error_msg),
                 "SQLite step failed: %s", sqlite3_errmsg(conn));
         log_error("%s", stmt->error_msg);
@@ -493,6 +568,7 @@ static int sqlite_step(db_stmt_t *stmt) {
 static int sqlite_reset(db_stmt_t *stmt) {
     sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
 
+    sqlite_free_rows(stmt);
     int rc = sqlite3_reset(sqlite_stmt);
     if (rc != SQLITE_OK) {
         sqlite3 *conn = (sqlite3 *)stmt->db->connection;
@@ -512,48 +588,68 @@ static int sqlite_reset(db_stmt_t *stmt) {
  * SQLite: Get text column
  */
 static const char *sqlite_column_text(db_stmt_t *stmt, int col) {
-    sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
-    return (const char *)sqlite3_column_text(sqlite_stmt, col);
+    if (stmt->ran) {
+        sqlite3_value *v = sqlite_kept_value(stmt, col);
+        return v ? (const char *)sqlite3_value_text(v) : NULL;
+    }
+    return (const char *)sqlite3_column_text((sqlite3_stmt *)stmt->stmt, col);
 }
 
 /*
  * SQLite: Get int column
  */
 static int sqlite_column_int(db_stmt_t *stmt, int col) {
-    sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
-    return sqlite3_column_int(sqlite_stmt, col);
+    if (stmt->ran) {
+        sqlite3_value *v = sqlite_kept_value(stmt, col);
+        return v ? sqlite3_value_int(v) : 0;
+    }
+    return sqlite3_column_int((sqlite3_stmt *)stmt->stmt, col);
 }
 
 /*
  * SQLite: Get int64 column
  */
 static long long sqlite_column_int64(db_stmt_t *stmt, int col) {
-    sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
-    return sqlite3_column_int64(sqlite_stmt, col);
+    if (stmt->ran) {
+        sqlite3_value *v = sqlite_kept_value(stmt, col);
+        return v ? sqlite3_value_int64(v) : 0;
+    }
+    return sqlite3_column_int64((sqlite3_stmt *)stmt->stmt, col);
 }
 
 /*
  * SQLite: Get blob column
  */
 static const void *sqlite_column_blob(db_stmt_t *stmt, int col) {
-    sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
-    return sqlite3_column_blob(sqlite_stmt, col);
+    if (stmt->ran) {
+        sqlite3_value *v = sqlite_kept_value(stmt, col);
+        return v ? sqlite3_value_blob(v) : NULL;
+    }
+    return sqlite3_column_blob((sqlite3_stmt *)stmt->stmt, col);
 }
 
 /*
  * SQLite: Get column size in bytes
  */
 static int sqlite_column_bytes(db_stmt_t *stmt, int col) {
-    sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
-    return sqlite3_column_bytes(sqlite_stmt, col);
+    if (stmt->ran) {
+        sqlite3_value *v = sqlite_kept_value(stmt, col);
+        return v ? sqlite3_value_bytes(v) : 0;
+    }
+    return sqlite3_column_bytes((sqlite3_stmt *)stmt->stmt, col);
 }
 
 /*
  * SQLite: Get column type
  */
 static int sqlite_column_type(db_stmt_t *stmt, int col) {
-    sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
-    int sqlite_type = sqlite3_column_type(sqlite_stmt, col);
+    int sqlite_type;
+    if (stmt->ran) {
+        sqlite3_value *v = sqlite_kept_value(stmt, col);
+        sqlite_type = v ? sqlite3_value_type(v) : SQLITE_NULL;
+    } else {
+        sqlite_type = sqlite3_column_type((sqlite3_stmt *)stmt->stmt, col);
+    }
 
     /* Map SQLite types to our type constants */
     switch (sqlite_type) {
@@ -575,6 +671,7 @@ static int sqlite_finalize(db_stmt_t *stmt) {
     }
 
     sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
+    sqlite_free_rows(stmt);
     int rc = sqlite3_finalize(sqlite_stmt);
 
     if (rc != SQLITE_OK) {

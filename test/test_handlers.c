@@ -2620,6 +2620,25 @@ static int test_usernames(void) {
 #define ALLOW_UPDATES "DROP TRIGGER refuse_update"
 #endif
 
+/* A trigger that has a table's inserts or updates fail as they commit, and its removal: the
+   disk fills, or fails, once the statement itself is done. One at a time. */
+#define COMMIT_TABLES \
+    "CREATE TABLE zz_none (id INTEGER PRIMARY KEY); " \
+    "CREATE TABLE zz_later (none INTEGER REFERENCES zz_none (id) DEFERRABLE INITIALLY DEFERRED); "
+#ifdef DB_BACKEND_POSTGRESQL
+#define REFUSE_COMMIT(op, table) COMMIT_TABLES \
+    "CREATE FUNCTION refuse_commit() RETURNS trigger LANGUAGE plpgsql " \
+    "AS $$ BEGIN INSERT INTO zz_later VALUES (1); RETURN NULL; END $$; " \
+    "CREATE TRIGGER refuse_commit AFTER " op " ON " table " " \
+    "FOR EACH ROW EXECUTE FUNCTION refuse_commit()"
+#define ALLOW_COMMIT "DROP FUNCTION refuse_commit() CASCADE; DROP TABLE zz_later; DROP TABLE zz_none"
+#else
+#define REFUSE_COMMIT(op, table) COMMIT_TABLES \
+    "CREATE TRIGGER refuse_commit AFTER " op " ON " table " " \
+    "BEGIN INSERT INTO zz_later VALUES (1); END"
+#define ALLOW_COMMIT "DROP TRIGGER refuse_commit; DROP TABLE zz_later; DROP TABLE zz_none"
+#endif
+
 /*
  * A bootstrap that fails part-way makes nothing. With its last step, the
  * org-admin grant, refused, it answers 500 and leaves neither the organization
@@ -2803,6 +2822,31 @@ static int test_database_failures(void) {
         FAIL("the same password, once the database worked, didn't sign in");
     }
     printf("✓ a sign-in the database fails answers 500, not \"Invalid credentials\"\n");
+
+    /* The same when it's the commit that fails, after the write itself: a sign-in, and a
+       logout, which mustn't say the session is closed when it isn't */
+    if (db_execute_direct(conn, REFUSE_COMMIT("INSERT", TBL_BROWSER)) != 0) {
+        FAIL("could not make sessions' commits fail");
+    }
+    r = post_json("/login", NULL, "{\"username\":\"admin\",\"password\":\"correct horse battery\"}");
+    int signing_in = r.status, given = r.cookie != NULL;
+    reply_free(&r);
+    if (db_execute_direct(conn, ALLOW_COMMIT) != 0 ||
+        db_execute_direct(conn, REFUSE_COMMIT("UPDATE", TBL_BROWSER)) != 0) {
+        FAIL("could not move the failing commit");
+    }
+    r = request("POST", "/logout", cookie, NULL, NULL, "");
+    int logging_out = r.status;
+    reply_free(&r);
+    if (db_execute_direct(conn, ALLOW_COMMIT) != 0) FAIL("could not let sessions commit again");
+    r = request("GET", "/api/user/profile", cookie, NULL, NULL, NULL);
+    int still_open = r.status;
+    reply_free(&r);
+    if (signing_in != 500 || given || logging_out != 500 || still_open != 200) {
+        FAIL("with their commit failing, a sign-in answered %d%s and a logout %d, its session "
+             "then answering %d", signing_in, given ? " with a cookie" : "", logging_out, still_open);
+    }
+    printf("✓ a sign-in or logout whose commit fails answers 500, not success\n");
 
 #ifdef EMAIL_SUPPORT
     /* A sign-in link whose session can't be stored: 500, and the link still signs in.
