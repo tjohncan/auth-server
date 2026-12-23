@@ -2351,7 +2351,8 @@ HttpResponse *userinfo_handler(const HttpRequest *req) {
 
     /* Extract Bearer token from Authorization header */
     const char *auth_header = http_request_get_header(req, "Authorization");
-    if (!auth_header || strncmp(auth_header, "Bearer ", 7) != 0) {
+    /* The scheme has no case (RFC 9110 Section 11.1) */
+    if (!auth_header || strncasecmp(auth_header, "Bearer ", 7) != 0) {
         return response_bearer_error(NULL, "Bearer token required");
     }
     const char *token = auth_header + 7;

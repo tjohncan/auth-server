@@ -557,6 +557,24 @@ static int test_authorization_code_flow(void) {
     }
     reply_free(&r);
     if (userinfo_status(access) != 200) FAIL("a fresh access token is refused at /userinfo");
+    /* An authentication scheme and a media type have no case (RFC 9110), and a longer
+       type isn't the one it begins with */
+    char header[4096];
+    snprintf(header, sizeof(header), "Authorization: bearer %s\r\n", access);
+    r = request("GET", "/userinfo", NULL, header, NULL, NULL);
+    int lower = r.status;
+    reply_free(&r);
+    static const char *const types[] = { "Application/JSON; charset=utf-8", "application/jsonp" };
+    int typed[2];
+    for (int i = 0; i < 2; i++) {
+        r = request("POST", "/login", NULL, NULL, types[i], "{\"username\":\"nobody\"}");
+        typed[i] = r.status;
+        reply_free(&r);
+    }
+    if (lower != 200 || typed[0] == 415 || typed[1] != 415) {
+        FAIL("the scheme 'bearer' answered %d, %s %d and %s %d", lower, types[0], typed[0],
+             types[1], typed[1]);
+    }
     printf("✓ a code exchanges only with its PKCE verifier, 43 to 128 unreserved characters\n");
 
     /* 2. The same code again: refused, and the tokens it issued are revoked */
