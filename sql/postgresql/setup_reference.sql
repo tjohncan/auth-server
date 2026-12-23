@@ -96,10 +96,27 @@ create role auth_reader;
 
 grant connect on database auth to auth_reader;
 grant usage on schema security, session, lookup, logging to auth_reader;
-grant select on all tables in schema security to auth_reader;
-grant select on all tables in schema session to auth_reader;
-grant select on all tables in schema lookup to auth_reader;
-grant select on all tables in schema logging to auth_reader;
+
+-- Every column but those that hold a secret or its hash. With a password's hash and salt,
+-- anyone can guess it offline at their own speed, and a reporting login is handed to people
+-- and tools outside the server. So it can't "select *" here: name the columns. (The keys
+-- schema isn't granted at all.)
+do $$
+declare t record;
+begin
+  for t in
+    select table_schema, table_name,
+           string_agg(quote_ident(column_name), ', ' order by ordinal_position) as readable
+    from information_schema.columns
+    where table_schema in ('security', 'session', 'lookup', 'logging')
+      and column_name not in
+          ('salt', 'secret', 'secret_hash', 'token', 'code', 'session_token')
+    group by table_schema, table_name
+  loop
+    execute format('grant select (%s) on %I.%I to auth_reader',
+                   t.readable, t.table_schema, t.table_name);
+  end loop;
+end $$;
 
 */
 --
