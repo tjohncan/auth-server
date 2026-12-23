@@ -467,8 +467,17 @@ EOF
 Switch an organization off: its resource servers and clients stop working, and their tokens stop
 passing introspection and `/userinfo`, as when its own admins switch it off. It's the same
 `is_active`, so whoever still administers the organization, or holds one of its keys, can switch
-it back on (`PUT /api/admin/organizations`). Tenants manage their own organizations; to evict
-one, leave it nothing to manage with first:
+it back on (`PUT /api/admin/organizations`).
+
+Switching it off suspends what the tenant's own servers hold rather than revoking it: its
+resource-server and client keys, and its clients' refresh and access tokens, are refused while the
+organization is off and work again once it's on. That suits handing it back to the same tenant. To
+hand it to someone else, or for good, end them first. Mint yourself a key
+(`POST /api/admin/organization-keys`), and with it, on the organization's own endpoints, revoke
+each resource-server and client key, and deactivate each client and resource server, which stay
+off until someone switches each back on. The steps below then revoke that key with the rest.
+
+Tenants manage their own organizations; to evict one, leave it nothing to manage with first:
 
 1. List its admins (`GET /api/admin/org-admins`) and take each away
    (`DELETE /api/admin/org-admins`), those with a deactivated account included: reactivated,
@@ -513,7 +522,8 @@ Switch an organization back on, as its own admins can. The same body and answers
 `POST /api/admin/organizations/deactivate`, with `"message": "Organization activated"`.
 Idempotent. An organization switched off can't be given a key
 (`POST /api/admin/organization-keys` answers 404), so to hand one back to a tenant, activate it
-first.
+first. Activating brings back every key and token that wasn't revoked: see
+`POST /api/admin/organizations/deactivate` for ending the old tenant's before the switch.
 
 ---
 
