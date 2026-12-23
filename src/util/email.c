@@ -90,8 +90,9 @@ int email_send(const config_t *config,
 
     /* Fork a child process to handle delivery without blocking the worker.
      * Parent returns immediately. Child manages the email command lifecycle
-     * with a timeout to prevent runaway processes. SIGCHLD = SIG_IGN in
-     * main.c ensures the child is auto-reaped by the kernel. */
+     * with a timeout to prevent runaway processes, and exits 0 only if the
+     * command did, for a caller that waits for it (test_email.c). SIGCHLD =
+     * SIG_IGN in main.c ensures the child is auto-reaped by the kernel. */
     pid_t pid = fork();
     if (pid < 0) {
         log_error("Failed to fork for email command");
@@ -184,6 +185,7 @@ int email_send(const config_t *config,
         sub_log("[WARN] Email command timed out");
     } else if (result > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
         sub_log("[INFO] Email sent");
+        _exit(0);
     } else if (result > 0 && WIFEXITED(status)) {
         sub_log("[WARN] Email command exited with non-zero status");
     } else if (result > 0) {
@@ -192,5 +194,5 @@ int email_send(const config_t *config,
         sub_log("[WARN] Failed to wait for email command");
     }
 
-    _exit(0);
+    _exit(1);
 }

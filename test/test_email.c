@@ -2,6 +2,7 @@
 #include "util/email.h"
 #include "util/log.h"
 #include <stdio.h>
+#include <sys/wait.h>
 
 int main(int argc, char *argv[]) {
     const char *recipient = argc > 1 ? argv[1] : NULL;
@@ -34,10 +35,16 @@ int main(int argc, char *argv[]) {
         "This is a test email from the auth server email delivery system.",
         "<p>This is a <strong>test email</strong> from the auth server email delivery system.</p>");
 
+    /* email_send returns once the command is started; its child exits 0 only if the
+       command did, saying otherwise why on stderr */
+    int status = 0;
+    if (result == 0 && (wait(&status) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)) {
+        result = 1;
+    }
     if (result == 0) {
         printf("Success — email command exited 0\n");
     } else {
-        printf("Failed — email command returned non-zero or could not be executed\n");
+        printf("Failed — email command returned non-zero, timed out or could not be executed\n");
     }
 
     config_free(config);
