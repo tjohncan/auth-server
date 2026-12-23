@@ -578,6 +578,14 @@ async function renderClientDetail(container) {
 
 // ===== CRUD Operations =====
 
+/* Save what an edit form changed of the item it was opened with. Every field sent would
+ * write back what another admin changed meanwhile, and an agent's client, which is
+ * registered from its document, takes a change of is_active and of nothing else. */
+async function saveChanges(endpoint, item, fields) {
+    const changed = Object.entries(fields).filter(([name, value]) => value !== (item[name] ?? ''));
+    if (changed.length > 0) await apiPut(endpoint, Object.fromEntries(changed));
+}
+
 async function editOrganization(orgId) {
     const org = await apiGet(`/admin/organizations?id=${orgId}`);
     const { modal, close } = showModal('Edit Organization', `
@@ -595,7 +603,7 @@ async function editOrganization(orgId) {
         e.preventDefault();
         const formData = new FormData(e.target);
         try {
-            await apiPut(`/admin/organizations?id=${orgId}`, {
+            await saveChanges(`/admin/organizations?id=${orgId}`, org, {
                 display_name: formData.get('display_name'),
                 note: formData.get('note'),
                 is_active: formData.get('is_active') === 'on'
@@ -651,7 +659,7 @@ async function editResourceServer(rsId) {
         e.preventDefault();
         const formData = new FormData(e.target);
         try {
-            await apiPut(`/admin/resource-servers?id=${rsId}`, {
+            await saveChanges(`/admin/resource-servers?id=${rsId}`, rs, {
                 display_name: formData.get('display_name'), address: formData.get('address'),
                 note: formData.get('note'), is_active: formData.get('is_active') === 'on',
                 allow_user_provisioning: formData.get('allow_user_provisioning') === 'on'
@@ -775,7 +783,7 @@ async function editClient(clientId) {
             if (client.client_type === 'confidential') {
                 updateData.secret_rotation_seconds = optInt(formData, 'secret_rotation_seconds');
             }
-            await apiPut(`/admin/clients?id=${clientId}`, updateData);
+            await saveChanges(`/admin/clients?id=${clientId}`, client, updateData);
             close(); renderOrgManagement();
         } catch (error) { showAlert('Error: ' + error.message); }
     });
