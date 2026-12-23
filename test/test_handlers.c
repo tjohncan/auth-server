@@ -1238,6 +1238,13 @@ static int test_client_credentials(void) {
     int wrong = r.status, wrong_client = r.body && strstr(r.body, "invalid_client") != NULL;
     int challenged = r.challenge && strncmp(r.challenge, "Basic realm=", 12) == 0;
     reply_free(&r);
+    /* The same secret in the form: 401 without the challenge, which on a page of this
+       origin's would have the browser ask its user to sign in */
+    snprintf(form, sizeof(form), "grant_type=client_credentials&client_id=%s&client_secret=%s",
+             svc, encoded);
+    r = post_form("/token", form);
+    challenged = challenged && r.status == 401 && !r.challenge;
+    reply_free(&r);
     /* A client the server doesn't know: 401 and the challenge too, by Basic */
     basic_header("00000000000000000000000000000000", "x", header, sizeof(header));
     r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded",
