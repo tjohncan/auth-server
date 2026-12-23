@@ -1625,6 +1625,21 @@ int config_check_weak_defaults(const config_t *config) {
                      "AUTH_ENCRYPTION_KEY env");
         }
     }
+    /* argon2id's counts, 4 by default, left in place for pbkdf2-sha256 make passwords, and
+     * the encryption key's stretch, nearly as cheap to guess as an unhashed one */
+    if (config->secret_hashing_algorithm == PASSWORD_HASH_PBKDF2_SHA256 &&
+        config->secret_hash_min_iterations < STRICT_PBKDF2_MIN_ITERATIONS) {
+        weak = 1;
+        const char *advice = "set secret_hash_min_iterations and secret_hash_max_iterations to "
+                             "600000 or more for pbkdf2-sha256";
+        if (config->strict) {
+            log_error("strict: passwords are hashed with pbkdf2-sha256 at %d iterations: %s",
+                      config->secret_hash_min_iterations, advice);
+        } else {
+            log_warn("Passwords are hashed with pbkdf2-sha256 at %d iterations: %s",
+                     config->secret_hash_min_iterations, advice);
+        }
+    }
     if (config->strict && config->password_min_length < STRICT_PASSWORD_MIN_LENGTH) {
         weak = 1;
         log_error("strict: password_min_length is %d, under %d", config->password_min_length,

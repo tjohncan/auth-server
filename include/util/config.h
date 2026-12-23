@@ -187,6 +187,10 @@ int config_build_pg_connection_string(const config_t *config, char *out, size_t 
    for a password a person chooses */
 #define STRICT_PASSWORD_MIN_LENGTH 8
 
+/* The fewest PBKDF2 iterations strict accepts for passwords: OWASP's figure for
+   PBKDF2-HMAC-SHA256. argon2id's iterations are passes over 64 MiB, and few suit it. */
+#define STRICT_PBKDF2_MIN_ITERATIONS 600000
+
 /* The highest password_min_length the server starts with. The same minimum applies to
    machine secrets, and a generated key secret is 32 random bytes in base64url, 43
    characters, so any higher would refuse every key the server generates. */

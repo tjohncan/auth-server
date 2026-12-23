@@ -98,7 +98,9 @@ encryption_key = customize_me
 
 # Password hashing (argon2id or pbkdf2-sha256). Each stored hash names its method,
 # so these can change: a password hashed otherwise, or at an iteration count
-# outside [min, max], is hashed again with these at its next sign-in.
+# outside [min, max], is hashed again with these at its next sign-in. The counts are
+# argon2id's passes; pbkdf2-sha256 needs at least 600000 iterations (OWASP), and with
+# fewer the server warns, or refuses to start under strict.
 secret_hashing_algorithm = argon2id
 secret_hash_min_iterations = 4
 secret_hash_max_iterations = 4
@@ -120,8 +122,8 @@ machine_secret_hash_max_iterations = 777
 # password_min_length = 8
 
 # Refuse to start on the defaults fit only for trying the server out: encryption_key
-# left at customize_me, which anyone can read, or password_min_length under 8 (NIST's
-# minimum). Set it in production. Off, the server starts on them, warning about the key.
+# left at customize_me, which anyone can read, password_min_length under 8 (NIST's
+# minimum), or pbkdf2-sha256 passwords under 600000 iterations. Set it in production. Off, the server starts on them, warning about the key.
 # A value other than true/false or 1/0, here or in AUTH_STRICT, refuses the start too.
 # strict = true
 # Optional: Specify custom environment variable name for strict

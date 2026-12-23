@@ -1291,12 +1291,19 @@ static int test_config(void) {
         lax->strict = 1;
         lax->password_min_length = 8;
         ok_strict = ok_strict && config_check_weak_defaults(lax) == -1;
+
+        /* pbkdf2-sha256 left at argon2id's counts: refused, and at its own, not */
+        strict->password_min_length = 8;
+        strict->secret_hashing_algorithm = PASSWORD_HASH_PBKDF2_SHA256;
+        ok_strict = ok_strict && config_check_weak_defaults(strict) == -1;
+        strict->secret_hash_min_iterations = strict->secret_hash_max_iterations = 600000;
+        ok_strict = ok_strict && config_check_weak_defaults(strict) == 0;
     }
     config_free(lax);
     config_free(strict);
     if (!ok_strict) {
-        log_error("Config: strict didn't refuse the shipped key or a short password "
-                  "minimum, or refused what it shouldn't");
+        log_error("Config: strict didn't refuse the shipped key, a short password minimum or "
+                  "a weak PBKDF2 count, or refused what it shouldn't");
         return 1;
     }
 
