@@ -599,14 +599,7 @@ function showMFAConfirm(methodId, secret, qrUrl) {
         </details>
         <form id="mfaConfirmForm">
             <label class="form-label text-center">Enter 6-digit code from app</label>
-            <div class="totp-container">
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="0" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="1" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="2" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="3" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="4" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="5" required>
-            </div>
+            ${totpBoxes()}
             <div class="modal-actions">
                 <button type="submit" class="btn-green btn-modal">Confirm</button>
                 <button type="button" data-action="close-modal" class="btn-gray btn-modal">Cancel</button>
@@ -660,14 +653,7 @@ function showMFAResumeConfirm(methodId) {
         <p class="text-md mb-lg">Enter the 6-digit code from your authenticator app to finish registration.</p>
         <form id="mfaResumeConfirmForm">
             <label class="form-label text-center">Enter 6-digit code from app</label>
-            <div class="totp-container">
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="0" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="1" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="2" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="3" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="4" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="5" required>
-            </div>
+            ${totpBoxes()}
             <div class="modal-actions">
                 <button type="submit" class="btn-green btn-modal">Confirm</button>
                 <button type="button" data-action="close-modal" class="btn-gray btn-modal">Cancel</button>

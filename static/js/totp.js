@@ -1,27 +1,45 @@
-/* Shared TOTP digit input handler (used by login and admin) */
+/* The six boxes for an authenticator code (used by login and admin) */
+
+/* Named for a screen reader; the first is where a password manager or a phone fills the
+ * code, which it may put there whole */
+function totpBoxes() {
+    let boxes = '';
+    for (let i = 0; i < 6; i++) {
+        boxes += `<input type="text" class="totp-digit" inputmode="numeric" aria-label="Digit ${i + 1} of 6"
+                         autocomplete="${i === 0 ? 'one-time-code' : 'off'}" required>`;
+    }
+    return `<div class="totp-container" role="group" aria-label="6-digit code">${boxes}</div>`;
+}
+
+/* A digit for each box from this one on, however many come at once */
+function spreadDigits(inputs, index, text) {
+    const digits = text.replace(/\D/g, '');
+    for (let i = 0; i < digits.length && index < 6; i++, index++) {
+        inputs[index].value = digits[i];
+    }
+    inputs[Math.min(index, 5)].focus();
+}
 
 function setupDigitInputs(inputs) {
     inputs.forEach((input, index) => {
         input.addEventListener('paste', (e) => {
             e.preventDefault();
-            const pastedText = e.clipboardData.getData('text');
-            const digits = pastedText.replace(/\D/g, '').slice(0, 6);
-            let currentIndex = index;
-            for (let i = 0; i < digits.length && currentIndex < 6; i++, currentIndex++) {
-                inputs[currentIndex].value = digits[i];
-            }
-            if (currentIndex < 6) inputs[currentIndex].focus();
-            else inputs[5].focus();
+            spreadDigits(inputs, index, e.clipboardData.getData('text'));
+        });
+
+        /* Text put in without a cancelable beforeinput: autofill sets the value, and an
+         * input method that composes text inserts it */
+        input.addEventListener('input', () => {
+            if (/^\d?$/.test(input.value)) return;
+            const text = input.value;
+            input.value = '';
+            spreadDigits(inputs, index, text);
         });
 
         input.addEventListener('beforeinput', (e) => {
             if (e.inputType === 'insertText') {
                 e.preventDefault();
-                const char = e.data;
-                if (/^\d$/.test(char)) {
-                    input.value = char;
-                    if (index < 5) inputs[index + 1].focus();
-                }
+                if (/\d/.test(e.data || '')) spreadDigits(inputs, index, e.data);
             } else if (e.inputType === 'insertFromPaste') {
                 /* Handled by paste event above */
             } else if (e.inputType === 'deleteContentBackward') {
