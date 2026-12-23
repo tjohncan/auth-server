@@ -24,6 +24,20 @@
 /* Maximum SQL statement length after formatting */
 #define MAX_SQL_LENGTH 8192
 
+#ifdef DB_BACKEND_POSTGRESQL
+/* The most statements a PostgreSQL connection keeps prepared (pg_prepared_entry). SQL
+ * built at run time, an update naming only the columns it was sent, could otherwise add
+ * to them for as long as the server runs; past this, a statement is sent as text. */
+#define PG_PREPARED_MAX 512
+
+typedef struct {
+    char *sql;            /* NULL: a free slot */
+    unsigned int hash;
+    unsigned int serial;  /* its name on the server: s<serial> */
+    int ready;            /* 0: to be prepared again, under a name of its own */
+} pg_prepared_t;
+#endif
+
 /*
  * Database handle structure
  */
@@ -36,6 +50,11 @@ struct db_handle_t {
     db_session_hook_t session_hook;
     int session_ready;    /* the hook has held since the last (re)connect */
     int in_session_hook;  /* the hook's own statements run ungated */
+
+#ifdef DB_BACKEND_POSTGRESQL
+    pg_prepared_t pg_prepared[PG_PREPARED_MAX];
+    unsigned int pg_prepared_serial;  /* the last name given */
+#endif
 };
 
 /*
@@ -63,7 +82,7 @@ struct db_stmt_t {
     int *pg_param_lengths;      /* Parameter lengths */
     int *pg_param_formats;      /* Per param: 0 text, 1 binary (a blob's bytes) */
     char **pg_param_bufs;       /* Allocated buffers for int/blob conversions (to free) */
-    PGresult *pg_result;        /* Current result set from PQexecParams */
+    PGresult *pg_result;        /* Current result set */
     int pg_current_row;         /* Cursor position for step() emulation */
     int pg_total_rows;          /* PQntuples(result) */
     int pg_executed;            /* Has step() been called? */
@@ -650,11 +669,18 @@ static int pg_connect(db_handle_t *db, const char *connection_string) {
     return 0;
 }
 
+/* A new session has none of the statements this one prepared */
+static void pg_prepared_clear(db_handle_t *db) {
+    for (int i = 0; i < PG_PREPARED_MAX; i++) free(db->pg_prepared[i].sql);
+    memset(db->pg_prepared, 0, sizeof(db->pg_prepared));
+}
+
 /*
  * Disconnect from PostgreSQL database
  */
 static int pg_disconnect(db_handle_t *db) {
     PGconn *conn = (PGconn *)db->connection;
+    pg_prepared_clear(db);
     if (conn) {
         PQfinish(conn);
         db->connection = NULL;
@@ -703,6 +729,7 @@ static int pg_reconnect(db_handle_t *db) {
 
     /* A new session: the hook holds again before it runs anything else */
     db->session_ready = 0;
+    pg_prepared_clear(db);
 
     int connected = PQstatus(conn) == CONNECTION_OK;
     long long now = monotonic_ms();
@@ -1099,6 +1126,52 @@ static int pg_bind_null(db_stmt_t *stmt, int index) {
 }
 
 /*
+ * PostgreSQL plans a statement each time its text is sent, and for the lookups by key
+ * the server makes, planning takes longer than running. So each connection prepares a
+ * statement on the server the first time it runs, and sends its parameters alone from
+ * then on. Its name is a serial, never reused, so a statement forgotten (pg_step) can't
+ * meet its old one again.
+ *
+ * Returns the statement's entry, prepared; or NULL, with *failure the result saying why
+ * it couldn't be prepared, or NULL when the table has no room for it (sent as text).
+ */
+static pg_prepared_t *pg_prepared_entry(db_handle_t *db, const char *sql, PGresult **failure) {
+    *failure = NULL;
+
+    unsigned int hash = 2166136261u;  /* FNV-1a */
+    for (const unsigned char *c = (const unsigned char *)sql; *c; c++) {
+        hash = (hash ^ *c) * 16777619u;
+    }
+
+    pg_prepared_t *entry = NULL;
+    for (unsigned int i = 0; i < PG_PREPARED_MAX && !entry; i++) {
+        pg_prepared_t *at = &db->pg_prepared[(hash + i) % PG_PREPARED_MAX];
+        if (!at->sql || (at->hash == hash && strcmp(at->sql, sql) == 0)) entry = at;
+    }
+    if (!entry) return NULL;
+    if (entry->ready) return entry;
+
+    char *copy = entry->sql ? entry->sql : str_dup(sql);
+    if (!copy) return NULL;
+
+    char name[16];
+    snprintf(name, sizeof(name), "s%u", db->pg_prepared_serial + 1);
+    PGresult *result = PQprepare((PGconn *)db->connection, name, sql, 0, NULL);
+    if (PQresultStatus(result) != PGRES_COMMAND_OK) {
+        if (!entry->sql) free(copy);
+        *failure = result;
+        return NULL;
+    }
+    PQclear(result);
+
+    entry->sql = copy;
+    entry->hash = hash;
+    entry->serial = ++db->pg_prepared_serial;
+    entry->ready = 1;
+    return entry;
+}
+
+/*
  * Execute prepared statement / advance cursor
  */
 static int pg_step(db_stmt_t *stmt) {
@@ -1115,18 +1188,39 @@ static int pg_step(db_stmt_t *stmt) {
         if (pg_session_gate(stmt->db) != 0) return -1;
         PGconn *conn = (PGconn *)stmt->db->connection;
 
-        stmt->pg_result = PQexecParams(conn,
-            stmt->pg_query,
-            stmt->param_count,
-            NULL,                    /* Let server infer types */
-            (const char * const *)stmt->pg_param_values,
-            stmt->pg_param_lengths,
-            stmt->pg_param_formats,
-            0);                      /* Text format results */
+        PGresult *failure;
+        pg_prepared_t *prepared = pg_prepared_entry(stmt->db, stmt->pg_query, &failure);
+        if (prepared) {
+            char name[16];
+            snprintf(name, sizeof(name), "s%u", prepared->serial);
+            stmt->pg_result = PQexecPrepared(conn,
+                name,
+                stmt->param_count,
+                (const char * const *)stmt->pg_param_values,
+                stmt->pg_param_lengths,
+                stmt->pg_param_formats,
+                0);                  /* Text format results */
+        } else if (failure) {
+            stmt->pg_result = failure;
+        } else {
+            stmt->pg_result = PQexecParams(conn,
+                stmt->pg_query,
+                stmt->param_count,
+                NULL,                /* Let server infer types */
+                (const char * const *)stmt->pg_param_values,
+                stmt->pg_param_lengths,
+                stmt->pg_param_formats,
+                0);                  /* Text format results */
+        }
 
         ExecStatusType status = PQresultStatus(stmt->pg_result);
 
         if (status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK) {
+            /* "cached plan must not change result type": a column's type changed under it
+             * (DDL run by hand while the server serves). Prepared anew, it works again. */
+            const char *state = PQresultErrorField(stmt->pg_result, PG_DIAG_SQLSTATE);
+            if (prepared && state && strcmp(state, "0A000") == 0) prepared->ready = 0;
+
             char reason[384];
             pg_reason(stmt->pg_result, conn, reason, sizeof(reason));
             snprintf(stmt->error_msg, sizeof(stmt->error_msg),
