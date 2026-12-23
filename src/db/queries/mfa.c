@@ -784,7 +784,8 @@ int recovery_code_set_get_active(db_handle_t *db,
 int recovery_code_verify(db_handle_t *db,
                          long long user_account_pin,
                          const unsigned char *session_id,
-                         const char *code) {
+                         const char *code,
+                         const char *source_ip) {
     if (!db || !session_id || !code) {
         log_error("Invalid arguments to recovery_code_verify");
         return -1;
@@ -837,6 +838,7 @@ int recovery_code_verify(db_handle_t *db,
         "UPDATE " TBL_RECOVERY_CODE " "
         "SET is_used = " BOOL_TRUE ", "
         "    used_at = " NOW ", "
+        "    used_from_ip = " P"3, "
         "    updated_at = " NOW " "
         "WHERE recovery_code_set_pin = ("
         "    SELECT pin FROM " TBL_RECOVERY_CODE_SET " "
@@ -864,6 +866,7 @@ int recovery_code_verify(db_handle_t *db,
 
     db_bind_blob(use_stmt, 1, set.id, 16);
     db_bind_text(use_stmt, 2, hash_hex, -1);
+    db_bind_text_or_null(use_stmt, 3, source_ip);
     OPENSSL_cleanse(&set, sizeof(set));
 
     int rc = db_step(use_stmt);

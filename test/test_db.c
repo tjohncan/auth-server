@@ -1603,7 +1603,7 @@ static int test_rehash(const config_t *config) {
         read_stored_value(sdb, "SELECT group_concat(DISTINCT substr(secret_hash, 1, "
                                "instr(secret_hash, '$') - 1)) FROM recovery_code",
                           seen, sizeof(seen)) != 0 || strcmp(seen, "pbkdf2-sha256") != 0 ||
-        recovery_code_verify(sdb, 1, session_id, codes[0]) != 1) {
+        recovery_code_verify(sdb, 1, session_id, codes[0], NULL) != 1) {
         log_error("Re-hash: a new recovery code set isn't under the machine method (%s), "
                   "or its code didn't verify", seen);
         goto done;
@@ -1623,20 +1623,20 @@ static int test_rehash(const config_t *config) {
                                    "WHERE plaintext_last4 = '%s'", hash, codes[i] + 15);
         if (db_execute_direct(sdb, sql) != 0) goto done;
     }
-    if (recovery_code_verify(sdb, 1, session_id, codes[1]) != 1) {
+    if (recovery_code_verify(sdb, 1, session_id, codes[1], NULL) != 1) {
         log_error("Re-hash: a code of a set made under another method didn't verify");
         goto done;
     }
     if (db_execute_direct(sdb, "UPDATE recovery_code SET secret_hash = "
                                "substr(secret_hash, instr(secret_hash, '$') + 1)") != 0 ||
-        recovery_code_verify(sdb, 1, session_id, codes[2]) != -1 ||
+        recovery_code_verify(sdb, 1, session_id, codes[2], NULL) != -1 ||
         read_count(sdb, "SELECT count(*) FROM recovery_code WHERE is_used = 1") != 2) {
         log_error("Re-hash: a code with no label didn't fail, or was used");
         goto done;
     }
     /* Only an unused code can match, so with every code used the labels don't matter */
     if (db_execute_direct(sdb, "UPDATE recovery_code SET is_used = 1") != 0 ||
-        recovery_code_verify(sdb, 1, session_id, codes[2]) != 0) {
+        recovery_code_verify(sdb, 1, session_id, codes[2], NULL) != 0) {
         log_error("Re-hash: a set with every code used didn't answer no match");
         goto done;
     }
@@ -3802,22 +3802,22 @@ static int test_single_use(const config_t *config) {
         log_error("Single-use: could not create recovery codes and a session");
         goto done;
     }
-    if (recovery_code_verify(sdb, 1, session_id, codes[0]) != 1 ||
-        recovery_code_verify(sdb, 1, session_id, codes[0]) != 0 ||
-        recovery_code_verify(sdb, 1, session_id, "not-a-recovery-code") != 0) {
+    if (recovery_code_verify(sdb, 1, session_id, codes[0], NULL) != 1 ||
+        recovery_code_verify(sdb, 1, session_id, codes[0], NULL) != 0 ||
+        recovery_code_verify(sdb, 1, session_id, "not-a-recovery-code", NULL) != 0) {
         log_error("Single-use: a recovery code didn't work exactly once");
         goto done;
     }
     if (recovery_code_set_create(sdb, 1, new_codes, 1, set_id) != 0 ||
-        recovery_code_verify(sdb, 1, session_id, codes[1]) != 0 ||
-        recovery_code_verify(sdb, 1, session_id, new_codes[0]) != 1) {
+        recovery_code_verify(sdb, 1, session_id, codes[1], NULL) != 0 ||
+        recovery_code_verify(sdb, 1, session_id, new_codes[0], NULL) != 1) {
         log_error("Single-use: a replaced set's code was accepted, or the new set's refused");
         goto done;
     }
     /* Every code of the new set used, and the used ones purged as the cleaner
        purges them: the set is still active, with nothing left to match */
     if (db_execute_direct(sdb, "DELETE FROM recovery_code WHERE is_used = 1") != 0 ||
-        recovery_code_verify(sdb, 1, session_id, new_codes[0]) != 0) {
+        recovery_code_verify(sdb, 1, session_id, new_codes[0], NULL) != 0) {
         log_error("Single-use: a set with no codes left didn't answer no match");
         goto done;
     }

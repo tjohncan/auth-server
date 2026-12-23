@@ -3217,7 +3217,8 @@ static int test_failed_mfa_completion(void) {
     r = request("GET", "/api/user/mfa/recovery-codes", second, NULL, NULL, NULL);
     int gated = r.status;
     reply_free(&r);
-    r = post_json("/api/user/mfa/recover", second, recover);
+    r = request("POST", "/api/user/mfa/recover", second, "X-Real-IP: 203.0.113.9\r\n",
+                "application/json", recover);
     int valid = r.status == 200 && strstr(r.body, "\"valid\":true") != NULL;
     status = r.status;
     reply_free(&r);
@@ -3227,6 +3228,12 @@ static int test_failed_mfa_completion(void) {
     if (gated != 403 || !valid || opened != 200) {
         FAIL("after the failure the session got %d, the same code answered %d (valid: %d), and "
              "then the session got %d", gated, status, valid, opened);
+    }
+    /* The code that let someone past the factor keeps where from */
+    char from[64];
+    if (query_text("SELECT used_from_ip FROM " TBL_RECOVERY_CODE " WHERE is_used = " BOOL_TRUE " "
+                   "ORDER BY pin DESC LIMIT 1", from, sizeof(from)) != 0 || strcmp(from, "203.0.113.9") != 0) {
+        FAIL("the recovery code's use was kept as from '%s'", from);
     }
     printf("✓ a right code the session can't record answers 500, and a recovery code stays good\n");
 

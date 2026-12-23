@@ -351,7 +351,8 @@ HttpResponse *mfa_recover_handler(const HttpRequest *req) {
     }
 
     /* Verify recovery code: a valid one also completes MFA on this session */
-    int result = mfa_recover(db, session.user_account_pin, session.id, recovery_code);
+    int result = mfa_recover(db, session.user_account_pin, session.id, recovery_code,
+                             http_request_get_client_ip(req));
     OPENSSL_cleanse(recovery_code, strlen(recovery_code));
     free(recovery_code);
 

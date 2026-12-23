@@ -283,18 +283,19 @@ int mfa_verify(db_handle_t *db,
 int mfa_recover(db_handle_t *db,
                 long long user_account_pin,
                 const unsigned char *session_id,
-                const char *recovery_code) {
+                const char *recovery_code,
+                const char *source_ip) {
     if (!db || !session_id || !recovery_code) {
         log_error("Invalid arguments to mfa_recover");
         return -1;
     }
 
-    int result = recovery_code_verify(db, user_account_pin, session_id, recovery_code);
+    int result = recovery_code_verify(db, user_account_pin, session_id, recovery_code, source_ip);
 
     if (result == 1) {
         log_info("Recovery code used");
     } else if (result == 0) {
-        log_warn("Invalid recovery code");
+        log_warn("Invalid recovery code: user_pin=%lld", user_account_pin);
     }
 
     return result;

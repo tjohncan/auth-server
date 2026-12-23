@@ -110,12 +110,13 @@ int recovery_code_set_get_active(db_handle_t *db,
 /* Verify recovery code. A valid one is marked used and the session's MFA marked
  * complete in one transaction, so a failure leaves the code unused. Checking and
  * marking the code are one statement, so a code submitted twice at once is
- * accepted once.
+ * accepted once. source_ip (NULL if not known) is kept with the code it used.
  * Returns: 1 if valid, 0 if invalid, -1 on error */
 int recovery_code_verify(db_handle_t *db,
                          long long user_account_pin,
                          const unsigned char *session_id,
-                         const char *code);
+                         const char *code,
+                         const char *source_ip);
 
 /* Revoke recovery code set (set is_active = 0)
  * Returns: 0 on success, -1 on error */
