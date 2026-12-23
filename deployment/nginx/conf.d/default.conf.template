@@ -70,20 +70,21 @@ server {
     proxy_buffer_size 8k;
     proxy_buffers 8 4k;
 
-    # Rate limiting (10 req/s per IP, burst of 20)
-    limit_req zone=auth_limit burst=20 nodelay;
-    limit_conn conn_limit 10;
+    # Rate limiting (10 req/s per IP, burst of 100: see nginx.conf)
+    limit_req zone=auth_limit burst=100 nodelay;
+    limit_conn conn_limit 50;
 
     location /health {
         proxy_pass http://auth_backend/health;
     }
 
-    # The pages' own files: a wide budget of their own, so that a page's two dozen don't
-    # use up the general one for everyone behind the same address (see nginx.conf). A
-    # limit_req in a location REPLACES the server-level one, so these count against
-    # static_limit alone; no limit_conn is declared, so the server's is inherited.
+    # The pages' own files: wide limits of their own, so that a page's two dozen don't use
+    # up the general ones for everyone behind the same address (see nginx.conf). A limit_req
+    # or limit_conn in a location REPLACES the server-level one, so these count against
+    # static_limit and static_conn alone.
     location ~ ^/(css|js|library|favicon)/|^/favicon\.ico$ {
         limit_req zone=static_limit burst=200 nodelay;
+        limit_conn static_conn 100;
         proxy_pass http://auth_backend;
     }
 
@@ -101,7 +102,7 @@ server {
     # page, and counting page views against the password-guessing budget would lock out
     # everyone behind a shared IP while doing nothing to an attacker who only POSTs.
     location = /login {
-        limit_req zone=auth_limit burst=20 nodelay;
+        limit_req zone=auth_limit burst=100 nodelay;
         limit_req zone=login_limit burst=10 nodelay;
         proxy_pass http://auth_backend;
     }
@@ -111,7 +112,7 @@ server {
     # (README.md, "Rate limiting is the edge's job"): a code is 80 random bits, and a
     # per-user limit would let whoever holds the password lock the user out of recovery.
     location = /api/user/mfa/recover {
-        limit_req zone=auth_limit burst=20 nodelay;
+        limit_req zone=auth_limit burst=100 nodelay;
         limit_req zone=login_limit burst=10 nodelay;
         proxy_pass http://auth_backend;
     }
@@ -120,7 +121,7 @@ server {
     # could guess the account's password here, and with new_password set to the guess, a
     # right one changes nothing the owner would notice. The same limit and budget as /login.
     location = /api/user/password {
-        limit_req zone=auth_limit burst=20 nodelay;
+        limit_req zone=auth_limit burst=100 nodelay;
         limit_req zone=login_limit burst=10 nodelay;
         proxy_pass http://auth_backend;
     }
@@ -130,12 +131,12 @@ server {
     # Tradeoffs"). The same limit and budget as /login keep one source from asking about a
     # list of addresses.
     location = /request-password-reset {
-        limit_req zone=auth_limit burst=20 nodelay;
+        limit_req zone=auth_limit burst=100 nodelay;
         limit_req zone=login_limit burst=10 nodelay;
         proxy_pass http://auth_backend;
     }
     location = /request-passwordless-login {
-        limit_req zone=auth_limit burst=20 nodelay;
+        limit_req zone=auth_limit burst=100 nodelay;
         limit_req zone=login_limit burst=10 nodelay;
         proxy_pass http://auth_backend;
     }
@@ -144,7 +145,7 @@ server {
     # unauthenticated write path. Harmless (you need the token itself to revoke it), but
     # rate-limited so it cannot be hammered. See nginx.conf.
     location = /revoke {
-        limit_req zone=auth_limit burst=20 nodelay;
+        limit_req zone=auth_limit burst=100 nodelay;
         limit_req zone=revoke_limit burst=10 nodelay;
         proxy_pass http://auth_backend;
     }
