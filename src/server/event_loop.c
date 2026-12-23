@@ -996,7 +996,9 @@ static void handle_connection_event(EventLoop *loop, Connection *conn, uint32_t 
             conn->bytes_written = 0;
             conn->state = CONN_STATE_WRITING_RESPONSE;
 
-            /* Modify epoll to watch for writes */
+            /* Modify epoll to watch for writes. It could be sent here, a pass sooner, but
+               with many requests at once that served a sixth fewer of them: sent in a pass
+               of their own, the responses' network work is done together. */
             struct epoll_event ev;
             ev.events = EPOLLOUT | EPOLLET;
             ev.data.ptr = conn;
@@ -1159,6 +1161,17 @@ int event_loop_run(EventLoop *loop, RequestHandler handler, void *context) {
         if (now - last_timeout_check >= 5) {
             close_idle_connections(loop);
             last_timeout_check = now;
+        }
+    }
+
+    /* Stopped with responses still to go out, for requests already handled: what they did is
+     * done, and a client that never hears so tries again. A refresh it repeats is a replay by
+     * then, which revokes the grant and signs the user out. One send that doesn't block is
+     * enough: the socket's buffer takes a response whole, and the kernel delivers what it
+     * holds after the close. */
+    for (Connection *conn = loop->connections_head; conn; conn = conn->next) {
+        if (conn->state == CONN_STATE_WRITING_RESPONSE) {
+            handle_write(conn);
         }
     }
 
