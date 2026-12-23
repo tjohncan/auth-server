@@ -361,7 +361,9 @@ Set `EMAIL_SUPPORT=1` in `deployment/.env`. If your email script needs additiona
 
 The default setup loads database credentials from `.env` into container environment variables.
 This is standard for single-server deployments. For higher-security environments, be aware that
-environment variables are visible via `docker inspect` and `/proc/1/environ` inside the container.
+environment variables are visible via `docker inspect`. (Not in the running server's
+`/proc/1/environ`: it wipes the database password and the encryption keys there once it has read
+them.)
 Alternatives include Docker Swarm secrets or mounting a credentials file as a read-only volume.
 
 ### Resource Limits

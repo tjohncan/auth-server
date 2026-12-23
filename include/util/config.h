@@ -186,7 +186,7 @@ int config_build_pg_connection_string(const config_t *config, char *out, size_t 
 /*
  * Take the secrets config_load read from the environment (the database password and
  * both encryption keys, under their configured names) out of it, so that no command
- * the server runs inherits them. Call it once they're read, before any thread starts:
+ * the server runs inherits them, or reads them from the server's /proc/<pid>/environ. Call it once they're read, before any thread starts:
  * unsetenv isn't safe once other threads read the environment.
  */
 void config_unset_secret_env(const config_t *config);
