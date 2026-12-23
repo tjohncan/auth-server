@@ -27,8 +27,10 @@
 #include "db/init/db_history.h"
 #include "db/queries/user.h"
 #include "crypto/encrypt.h"
+#include "crypto/hmac.h"
 #include "crypto/password.h"
 #include "crypto/random.h"
+#include "crypto/signing_keys.h"
 #include "crypto/sha256.h"
 #include "crypto/totp.h"
 #include <stdio.h>
@@ -2035,6 +2037,35 @@ static int test_mfa_daily_cap(void) {
     }
     printf("✓ an attempt with an ill-formed User-Agent is recorded, the header cleaned\n");
 
+    /* 6. Five failures within a minute refuse a right code too; the same five, two minutes
+          old, don't */
+    int limited[2];
+    if (totp_now(secret, code, sizeof(code)) != 0) FAIL("could not make a TOTP code");
+    snprintf(json, sizeof(json), "{\"method_id\":\"%s\",\"code\":\"%s\"}", method, code);
+    for (int old = 0; old < 2; old++) {
+        if (db_execute_trusted(conn, "DELETE FROM " TBL_USER_MFA_USAGE " WHERE user_mfa_pin = "
+                                     "(SELECT pin FROM " TBL_USER_MFA " WHERE id = " ID_FROM_HEX("%s") ")",
+                               method) != 0) {
+            FAIL("could not clear the attempts");
+        }
+        for (int i = 0; i < 5; i++) {
+            if (db_execute_trusted(conn, "INSERT INTO " TBL_USER_MFA_USAGE " (user_mfa_pin, submitted_at, "
+                                         "success) SELECT pin, %s, " BOOL_FALSE " FROM " TBL_USER_MFA " "
+                                         "WHERE id = " ID_FROM_HEX("%s"),
+                                   old ? SECONDS_AGO("120") : NOW, method) != 0) {
+                FAIL("could not plant failures");
+            }
+        }
+        r = post_json("/api/user/mfa/verify", cookie, json);
+        limited[old] = r.status;
+        reply_free(&r);
+    }
+    if (limited[0] != 429 || limited[1] != 200) {
+        FAIL("a right code after five failures answered %d within the minute, %d after it",
+             limited[0], limited[1]);
+    }
+    printf("✓ five failed codes within a minute refuse a right one\n");
+
     return 0;
 }
 
@@ -2078,7 +2109,8 @@ static int test_admin_socket_caller(void) {
  * public one they're refused however local the request looks. And a browser
  * that can reach the admin port over loopback is not the operator: a web page
  * rebinding its own name to 127.0.0.1 sends its name as Host, and Origin and
- * Sec-Fetch-* besides. Any one of them is refused; curl's requests pass.
+ * Sec-Fetch-* besides. Any one of them is refused, as is a request a proxy forwarded;
+ * curl's requests pass.
  */
 static int test_localhost_only(void) {
     printf("\n=== Localhost only ===\n");
@@ -2138,10 +2170,12 @@ static int test_localhost_only(void) {
         "Host: rebind.attacker.example:8080\r\n",
         "Host: localhost:8080\r\nOrigin: http://localhost:3000\r\n",
         "Host: localhost:8080\r\nSec-Fetch-Mode: navigate\r\n",
+        "Host: localhost:8080\r\nX-Forwarded-For: 203.0.113.9\r\n",
+        "Host: localhost:8080\r\nX-Real-IP: 203.0.113.9\r\n",
     };
     for (size_t i = 0; i < sizeof(browser) / sizeof(browser[0]); i++) {
         int status = list_orgs_status(browser[i]);
-        if (status != 403) FAIL("a browser-made request (case %zu) answered %d", i + 1, status);
+        if (status != 403) FAIL("a browser-made or proxied request (case %zu) answered %d", i + 1, status);
     }
     Reply r = admin_port("POST", "/api/admin/users/set-password", browser[0],
                          "{\"user_id\":\"ffffffffffffffffffffffffffffffff\","
@@ -2149,7 +2183,7 @@ static int test_localhost_only(void) {
     int status = r.status;
     reply_free(&r);
     if (status != 403) FAIL("a rebound set-password answered %d", status);
-    printf("✓ a foreign Host, an Origin or a Sec-Fetch-* header is refused (403)\n");
+    printf("✓ a foreign Host, an Origin, a Sec-Fetch-* or a proxy's header is refused (403)\n");
 
     static const char *const local[] = {
         NULL, "Host: localhost:8080\r\n", "Host: LOCALHOST\r\n",
@@ -3693,6 +3727,34 @@ static int test_client_documents(void) {
                      "&code_challenge=" PKCE_CHALLENGE "&code_challenge_method=S256" \
                      "&scope=read&resource=%s"
 
+/* A consent page's Allow link for this session, as one made age seconds ago reads: its
+   token signed with the server's own key, over what consent_mac (oauth_http.c) signs */
+static int allow_link_aged(const char *link, const char *cookie, int age, char *out, size_t size) {
+    const char *query = strchr(link, '?'), *end = strstr(link, "&consent=");
+    const char *session = strchr(cookie, '=');
+    signing_key_t *key = NULL;
+    if (!query || !end || !session ||
+        signing_key_get_or_rotate(db_pool_get_connection(), SIGNING_KEY_AUTH_REQUEST, &key) != 0) {
+        return -1;
+    }
+    unsigned char secret_bytes[256], mac[HMAC_SHA256_LENGTH];
+    int secret_len = crypto_base64url_decode(key->current_secret, strlen(key->current_secret),
+                                             secret_bytes, sizeof(secret_bytes));
+    signing_key_free(key);
+    char data[4096], mac_b64[64];
+    long long when = (long long)time(NULL) - age;
+    int n = snprintf(data, sizeof(data), "consent\n%s\n%lld\nallow\n%.*s", session + 1, when,
+                     (int)(end - query - 1), query + 1);
+    if (secret_len <= 0 || n < 0 || (size_t)n >= sizeof(data) ||
+        crypto_hmac_sha256(secret_bytes, (size_t)secret_len, (const unsigned char *)data, (size_t)n,
+                           mac, sizeof(mac)) != 0 ||
+        crypto_base64url_encode(mac, sizeof(mac), mac_b64, sizeof(mac_b64)) == 0) {
+        return -1;
+    }
+    snprintf(out, size, "%.*s&consent=allow.%lld.%s", (int)(end - link), link, when, mac_b64);
+    return 0;
+}
+
 static int url_sign_in_checks(void) {
     char json[1024], rs[33], target[2048], link[4096], body[4096], form[4096];
 
@@ -3852,6 +3914,21 @@ static int url_sign_in_checks(void) {
                   strstr(r.location, "&state=s1") && strstr(r.location, "&iss=");
     reply_free(&r);
     if (!allowed) FAIL("Allow didn't answer a code with state and iss");
+
+    /* 4b. Ten minutes, and no longer */
+    int aged_status[2];
+    for (int i = 0; i < 2; i++) {
+        char aged[4200];
+        if (allow_link_aged(link, g_admin_cookie, i ? 700 : 500, aged, sizeof(aged)) != 0) {
+            FAIL("could not make an older Allow link");
+        }
+        r = request("GET", aged, g_admin_cookie, CLICKED, NULL, NULL);
+        aged_status[i] = r.status;
+        reply_free(&r);
+    }
+    if (aged_status[0] != 302 || aged_status[1] != 400) {
+        FAIL("an Allow link 500 s old answered %d, and one 700 s old %d", aged_status[0], aged_status[1]);
+    }
 
     /* 5. The code under another URL is refused, and under its own exchanges; the refresh
           token then rotates without resource, and revoked, refreshes no more. A URL client
@@ -5076,6 +5153,311 @@ static int test_provisioning(void) {
 }
 
 /* ============================================================================
+ * Refusals
+ * ============================================================================ */
+
+/* An account of this name, its password "<name> password", signed in: its ID and cookie */
+static int make_user(const char *name, char *user_id, char *cookie, size_t size) {
+    char json[160], password[64];
+    snprintf(password, sizeof(password), "%s password", name);
+    snprintf(json, sizeof(json), "{\"username\":\"%s\",\"password\":\"%s\"}", name, password);
+    Reply r = admin_port("POST", "/api/admin/users", NULL, json);
+    int made = r.status == 200 && field(&r, "user_id", user_id, 33) == 0;
+    reply_free(&r);
+    return made ? login(name, password, cookie, size) : -1;
+}
+
+/* A refusal, and the same request once it has what it lacked, so it can't have been
+   refused for another reason */
+static int told_apart(const char *what, int refused, int allowed) {
+    if (!refused) {
+        printf("✗ %s was let through\n", what);
+    } else if (!allowed) {
+        printf("✗ %s was refused, and so was the request beside it that should work\n", what);
+    }
+    return refused && allowed;
+}
+
+/*
+ * The checks no flow above meets: those sign in as the bootstrap admin, through the
+ * console's client, which is public, universal and asks for no MFA. Here a confidential
+ * client that needs a link, a user it's linked to and one it isn't, and another
+ * organization's admin. With the resource server and key test_provisioning made.
+ */
+static int test_refusals(void) {
+    printf("\n=== Refusals ===\n");
+
+    db_handle_t *db = db_pool_get_connection();
+    char json[768], client[33], key[33], secret[128], member_id[33], other_id[33];
+    char rs[33], rs_key[33], rs_secret[128];
+    char member[256], stranger[256], rival[256], another[256];
+    char C[24], U[24], R[24];  /* the client's, the member's and the resource server's pins */
+    if (sscanf(g_rs_auth, "\"resource_server_id\":\"%32[0-9a-f]\",\"resource_server_key_id\":"
+               "\"%32[0-9a-f]\",\"resource_server_secret\":\"%127[^\"]\"", rs, rs_key, rs_secret) != 3) {
+        FAIL("no resource server to call as");
+    }
+    if (make_user("member", member_id, member, sizeof(member)) != 0 ||
+        make_user("stranger", other_id, stranger, sizeof(stranger)) != 0 ||
+        make_user("rival", other_id, rival, sizeof(rival)) != 0 ||
+        post_status("/api/admin/organizations",
+                    "{\"code_name\":\"rivals\",\"display_name\":\"Rivals\"}") != 200 ||
+        post_status("/api/admin/org-admins",
+                    "{\"username\":\"rival\",\"org_code_name\":\"rivals\"}") != 200) {
+        FAIL("could not make the users, or the second organization");
+    }
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"vault\","
+             "\"display_name\":\"Vault\",\"client_type\":\"confidential\","
+             "\"grant_type\":\"authorization_code\",\"access_token_ttl_seconds\":600,"
+             "\"issue_refresh_tokens\":true}", g_org_id);
+    if (admin_create("/api/admin/clients", json, "id", client, sizeof(client)) != 0) return 1;
+    char uris[2][320];
+    snprintf(uris[0], sizeof(uris[0]), "%s/callback", g_config->public_base_url);
+    snprintf(uris[1], sizeof(uris[1]), "https://vault.example/callback");
+    for (int i = 0; i < 3; i++) {
+        if (i < 2) {
+            snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"redirect_uri\":\"%s\"}", client, uris[i]);
+        } else {
+            snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"resource_server_id\":\"%s\"}", client, rs);
+        }
+        Reply set = post_json(i < 2 ? "/api/admin/client-redirect-uris"
+                                    : "/api/admin/client-resource-servers", g_admin_cookie, json);
+        int status = set.status;
+        reply_free(&set);
+        if (status != 200) FAIL("setting up the client answered %d", status);
+    }
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\"}", client);
+    Reply r = post_json("/api/admin/client-keys", g_admin_cookie, json);
+    int keyed = field(&r, "key_id", key, sizeof(key)) == 0 &&
+                field(&r, "secret", secret, sizeof(secret)) == 0;
+    reply_free(&r);
+    char sql[256];
+    snprintf(sql, sizeof(sql), "SELECT pin FROM " TBL_USER_ACCOUNT " WHERE id = " ID_FROM_HEX("%s"),
+             member_id);
+    int pinned = query_text(sql, U, sizeof(U)) == 0 &&
+                 query_text("SELECT pin FROM " TBL_CLIENT " WHERE code_name = 'vault'", C, sizeof(C)) == 0;
+    snprintf(sql, sizeof(sql), "SELECT pin FROM " TBL_RESOURCE_SERVER " WHERE id = " ID_FROM_HEX("%s"), rs);
+    pinned = pinned && query_text(sql, R, sizeof(R)) == 0;
+    if (!keyed || !pinned || client_user("POST", client, member_id) != 200) {
+        FAIL("could not make the client's key, or link its user");
+    }
+
+    /* 1. /authorize: the user's link to the client, MFA by the user's choice or by the
+          client's alone, and the client's limit on a session's age */
+    char code[2048];
+    int refused = code_from(stranger, client, PKCE_CHALLENGE, code, sizeof(code)) != 0;
+    int allowed = code_from(member, client, PKCE_CHALLENGE, code, sizeof(code)) == 0;
+    if (!told_apart("a user the client isn't linked to", refused, allowed)) return 1;
+    for (int i = 0; i < 2; i++) {
+        /* A user requires MFA only once enrolled, which a check on the row holds to */
+        const char *asks = i ? "UPDATE " TBL_CLIENT " SET require_mfa = %s WHERE pin = %s"
+                             : "UPDATE " TBL_USER_ACCOUNT " SET has_mfa = " BOOL_TRUE ", "
+                               "require_mfa = %s WHERE pin = %s";
+        const char *pin = i ? C : U;
+        int set = db_execute_trusted(db, asks, BOOL_TRUE, pin);
+        refused = code_from(member, client, PKCE_CHALLENGE, code, sizeof(code)) != 0;
+        set |= db_execute_trusted(db, "UPDATE " TBL_BROWSER " SET mfa_completed = " BOOL_TRUE " "
+                                      "WHERE user_account_pin = %s", U);
+        allowed = code_from(member, client, PKCE_CHALLENGE, code, sizeof(code)) == 0;
+        set |= db_execute_trusted(db, "UPDATE " TBL_BROWSER " SET mfa_completed = " BOOL_FALSE " "
+                                      "WHERE user_account_pin = %s", U);
+        set |= db_execute_trusted(db, asks, BOOL_FALSE, pin);
+        if (set != 0) FAIL("could not require MFA");
+        if (!told_apart(i ? "a password alone, where the client requires MFA"
+                          : "a password alone, for a user who requires MFA", refused, allowed)) return 1;
+    }
+    int aged = db_execute_trusted(db, "UPDATE " TBL_CLIENT " SET maximum_session_seconds = 60 "
+                                      "WHERE pin = %s", C);
+    aged |= db_execute_trusted(db, "UPDATE " TBL_BROWSER " SET started_at = " SECONDS_AGO("120") " "
+                                   "WHERE user_account_pin = %s", U);
+    refused = code_from(member, client, PKCE_CHALLENGE, code, sizeof(code)) != 0;
+    aged |= db_execute_trusted(db, "UPDATE " TBL_BROWSER " SET started_at = " NOW " "
+                                   "WHERE user_account_pin = %s", U);
+    allowed = code_from(member, client, PKCE_CHALLENGE, code, sizeof(code)) == 0;
+    aged |= db_execute_trusted(db, "UPDATE " TBL_CLIENT " SET maximum_session_seconds = NULL "
+                                   "WHERE pin = %s", C);
+    if (aged != 0) FAIL("could not age the session");
+    if (!told_apart("a session older than the client takes", refused, allowed)) return 1;
+    printf("✓ /authorize wants the user's link, MFA where either asks for it, and a session "
+           "young enough\n");
+
+    /* 2. /token: the redirect URI the code went to, the client's own key at a refresh as at
+          the exchange, and a key no older than the client allows */
+    char form[4096], credentials[256], access[2048], rt[256];
+    snprintf(credentials, sizeof(credentials), "client_id=%s&client_key_id=%s&client_secret=%s",
+             client, key, secret);
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&%s&code_verifier=" PKCE_VERIFIER
+             "&redirect_uri=https%%3A%%2F%%2Fvault.example%%2Fcallback", code, credentials);
+    refused = token_form("/token", form, NULL, 0) == 400;
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&%s&code_verifier=" PKCE_VERIFIER
+             "&redirect_uri=%s", code, credentials, g_redirect_enc);
+    r = post_form("/token", form);
+    allowed = r.status == 200 && field(&r, "refresh_token", rt, sizeof(rt)) == 0;
+    reply_free(&r);
+    if (!told_apart("a code presented with another redirect URI", refused, allowed)) return 1;
+    for (int i = 0; i < 2; i++) {
+        int dated = 0;
+        if (i == 0) {
+            snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+                     rt, client);
+        } else {
+            dated = db_execute_trusted(db, "UPDATE " TBL_CLIENT " SET secret_rotation_seconds = 3600 "
+                                           "WHERE pin = %s", C);
+            dated |= db_execute_trusted(db, "UPDATE " TBL_CLIENT_KEY " SET generated_at = "
+                                            SECONDS_AGO("7200") " WHERE client_pin = %s", C);
+            snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&%s", rt, credentials);
+        }
+        refused = token_form("/token", form, NULL, 0) == 401;
+        if (i == 1) {
+            dated |= db_execute_trusted(db, "UPDATE " TBL_CLIENT_KEY " SET generated_at = " NOW " "
+                                            "WHERE client_pin = %s", C);
+        }
+        snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&%s", rt, credentials);
+        r = post_form("/token", form);
+        allowed = r.status == 200 && field(&r, "refresh_token", rt, sizeof(rt)) == 0 &&
+                  field(&r, "access_token", access, sizeof(access)) == 0;
+        reply_free(&r);
+        if (dated != 0) FAIL("could not age the client's key");
+        if (!told_apart(i ? "a client key older than its client allows"
+                          : "a confidential client without its secret", refused, allowed)) return 1;
+    }
+    printf("✓ /token wants the code's redirect URI, and a confidential client's key, not aged out\n");
+
+    /* 3. What a live access token rests on, each taken away and given back: /introspect and
+          /userinfo both read it at every use */
+    char fits[8][2][256];
+    static const char *const without[8] = {
+        "a deactivated client's token", "a deactivated user's token",
+        "a deactivated organization's token", "a deactivated resource server's token",
+        "an unlinked user's token", "a token for a resource server its client was unlinked from",
+        "a token of a grant whose first refresh token is revoked", "an expired token",
+    };
+    for (int on = 0; on < 2; on++) {
+        const char *flag = on ? BOOL_TRUE : BOOL_FALSE;
+        snprintf(fits[0][on], 256, "UPDATE " TBL_CLIENT " SET is_active = %s WHERE pin = %s", flag, C);
+        snprintf(fits[1][on], 256, "UPDATE " TBL_USER_ACCOUNT " SET is_active = %s WHERE pin = %s", flag, U);
+        snprintf(fits[2][on], 256, "UPDATE " TBL_ORGANIZATION " SET is_active = %s "
+                 "WHERE code_name = 'system'", flag);
+        snprintf(fits[3][on], 256, "UPDATE " TBL_RESOURCE_SERVER " SET is_active = %s WHERE pin = %s", flag, R);
+        snprintf(fits[4][on], 256, on ? "INSERT INTO " TBL_CLIENT_USER " (client_pin, user_account_pin) "
+                 "VALUES (%s, %s)" : "DELETE FROM " TBL_CLIENT_USER " WHERE client_pin = %s "
+                 "AND user_account_pin = %s", C, U);
+        snprintf(fits[5][on], 256, on ? "INSERT INTO " TBL_CLIENT_RESOURCE_SERVER
+                 " (organization_pin, client_pin, resource_server_pin) SELECT organization_pin, %s, pin "
+                 "FROM " TBL_RESOURCE_SERVER " WHERE pin = %s" : "DELETE FROM "
+                 TBL_CLIENT_RESOURCE_SERVER " WHERE client_pin = %s AND resource_server_pin = %s", C, R);
+        snprintf(fits[6][on], 256, "UPDATE " TBL_REFRESH_TOKEN " SET is_revoked = %s WHERE client_pin = %s "
+                 "AND origin_refresh_token_id IS NULL", on ? BOOL_FALSE : BOOL_TRUE, C);
+        snprintf(fits[7][on], 256, "UPDATE " TBL_ACCESS_TOKEN " SET expected_expiry = %s WHERE client_pin = %s",
+                 on ? INTERVAL_SECONDS("600") : SECONDS_AGO("1"), C);
+    }
+    for (int i = 0; i < 8; i++) {
+        int seen[2], answered[2];
+        for (int on = 0; on < 2; on++) {
+            if (db_execute_direct(db, fits[i][on]) != 0) FAIL("could not make %s", without[i]);
+            seen[on] = introspect_active(access, rs, rs_key, rs_secret);
+            answered[on] = userinfo_status(access);
+        }
+        if (!told_apart(without[i], seen[0] != 1 && answered[0] == 401,
+                        seen[1] == 1 && answered[1] == 200)) return 1;
+    }
+    printf("✓ an access token ends with its client, user, organization, resource server, either "
+           "link, its grant, or its time\n");
+
+    /* 4. /revoke takes a client's own tokens alone: another's stay as they were */
+    snprintf(form, sizeof(form), "token=%s&client_id=%s", access, g_ui_client);
+    int answered = token_form("/revoke", form, NULL, 0);
+    refused = answered == 200 && userinfo_status(access) == 200;
+    snprintf(form, sizeof(form), "token=%s&%s", access, credentials);
+    allowed = token_form("/revoke", form, NULL, 0) == 200 && userinfo_status(access) == 401;
+    if (!told_apart("another client's revocation of a token", refused, allowed)) return 1;
+    printf("✓ a client revokes its own tokens alone\n");
+
+    /* 5. An address is good for signing in, or a reset link, once verified */
+    r = post_json("/api/user/emails", member, "{\"email\":\"member@example.com\"}");
+    int added = r.status;
+    reply_free(&r);
+    if (added != 200) FAIL("adding an address answered %d", added);
+    refused = login("member@example.com", "member password", another, sizeof(another)) != 0;
+#ifdef EMAIL_SUPPORT
+    char token[128];
+    r = post_json("/request-password-reset", NULL, "{\"email\":\"member@example.com\"}");
+    refused = refused && r.status == 200 && mail_none();
+    reply_free(&r);
+#endif
+    if (db_execute_trusted(db, "UPDATE " TBL_USER_EMAIL " SET is_verified = " BOOL_TRUE ", "
+                               "verified_at = " NOW " WHERE user_account_pin = %s", U) != 0) {
+        FAIL("could not verify the address");
+    }
+    allowed = login("member@example.com", "member password", another, sizeof(another)) == 0;
+#ifdef EMAIL_SUPPORT
+    r = post_json("/request-password-reset", NULL, "{\"email\":\"member@example.com\"}");
+    allowed = allowed && r.status == 200 &&
+              mail_token("member@example.com", token, sizeof(token)) == 0;
+    reply_free(&r);
+#endif
+    if (!told_apart("an address nobody verified", refused, allowed)) return 1;
+    printf("✓ an unverified address signs no one in, and gets no reset link\n");
+
+#ifdef EMAIL_SUPPORT
+    /* 6. A sign-in link's form posted from another site: login CSRF, the attacker's own
+          link signing this browser in as them */
+    char link_hash[SHA256_HEX_LENGTH];
+    if (crypto_sha256_hex("another-site", 12, link_hash, sizeof(link_hash)) != 0 ||
+        db_execute_trusted(db, "UPDATE " TBL_USER_ACCOUNT " SET allow_passwordless_login = "
+                               BOOL_TRUE " WHERE pin = %s", U) != 0 ||
+        db_execute_trusted(db, "INSERT INTO " TBL_PASSWORDLESS_LOGIN_TOKEN " (id, user_account_pin, "
+                               "token, email_address, issued_at, expected_expiry) VALUES (" NEW_ID
+                               ", %s, '%s', 'member@example.com', " NOW ", " INTERVAL_SECONDS("600") ")",
+                               U, link_hash) != 0) {
+        FAIL("could not plant a sign-in link");
+    }
+    r = request("POST", "/passwordless-login", NULL,
+                "Sec-Fetch-Site: cross-site\r\nOrigin: https://evil.example\r\n",
+                "application/x-www-form-urlencoded", "token=another-site");
+    refused = r.status == 403 && !r.cookie;
+    reply_free(&r);
+    r = post_form("/passwordless-login", "token=another-site");
+    allowed = r.status == 200 && r.cookie;
+    reply_free(&r);
+    if (!told_apart("a sign-in link's form, from another site", refused, allowed)) return 1;
+    printf("✓ a sign-in link's form is refused from another site\n");
+#endif
+
+    /* 7. Provisioning needs the resource server's switch */
+    snprintf(json, sizeof(json), "{%s,\"username\":\"member\"}", g_rs_auth);
+    int looked[2];
+    for (int on = 0; on < 2; on++) {
+        if (db_execute_trusted(db, "UPDATE " TBL_RESOURCE_SERVER " SET allow_user_provisioning = %s "
+                                   "WHERE pin = %s", on ? BOOL_TRUE : BOOL_FALSE, R) != 0) {
+            FAIL("could not switch provisioning");
+        }
+        r = post_json("/api/rs/users/lookup", NULL, json);
+        looked[on] = r.status;
+        reply_free(&r);
+    }
+    if (!told_apart("a resource server that may not provision", looked[0] == 403, looked[1] == 200)) return 1;
+    printf("✓ provisioning needs its switch on\n");
+
+    /* 8. An organization's keys are its own admins' to revoke */
+    const char *const kinds[2][2] = { { "client-keys", key }, { "resource-server-keys", rs_key } };
+    for (int i = 0; i < 2; i++) {
+        char target[96];
+        snprintf(target, sizeof(target), "/api/admin/%s?id=%s", kinds[i][0], kinds[i][1]);
+        r = request("DELETE", target, rival, NULL, NULL, NULL);
+        refused = r.status == 404;
+        reply_free(&r);
+        r = request("DELETE", target, g_admin_cookie, NULL, NULL, NULL);
+        allowed = r.status == 200;
+        reply_free(&r);
+        if (!told_apart(i ? "another organization's admin, revoking a resource server's key"
+                          : "another organization's admin, revoking a client's key", refused, allowed)) return 1;
+    }
+    printf("✓ another organization's admin can't revoke its keys\n");
+
+    return 0;
+}
+
+/* ============================================================================
  * Main
  * ============================================================================ */
 
@@ -5173,7 +5555,7 @@ int main(void) {
 #ifdef EMAIL_SUPPORT
                  test_email_links() ||
 #endif
-                 test_provisioning() || test_unlinked_code();
+                 test_provisioning() || test_unlinked_code() || test_refusals();
 
     router_destroy(g_router);
     db_pool_shutdown();
