@@ -634,10 +634,22 @@ void test_validation_patterns(void) {
     printf("A bad pattern is refused; secrets have no default pattern OK\n");
 }
 
+/* The write system calls this process has made, or -1 where /proc doesn't say */
+static long long write_calls(void) {
+    FILE *io = fopen("/proc/self/io", "r");
+    if (!io) return -1;
+    char line[64];
+    long long calls = -1;
+    while (fgets(line, sizeof(line), io)) sscanf(line, "syscw: %lld", &calls);
+    fclose(io);
+    return calls;
+}
+
 /*
  * A log record is one line of printable ASCII whatever its message holds: a line
  * feed from a request (decoded from %0A, say) would otherwise start a forged
- * record, and so would NEL or U+2028 to a reader that splits lines on them.
+ * record, and so would NEL or U+2028 to a reader that splits lines on them. And
+ * it's one write: each request logs several, and stderr buffers nothing.
  */
 void test_log_one_line(void) {
     printf("\n=== Test: Log records are one line ===\n");
@@ -647,7 +659,9 @@ void test_log_one_line(void) {
     fflush(stderr);
     int saved = dup(fileno(stderr));
     assert(saved >= 0 && dup2(fileno(capture), fileno(stderr)) >= 0);
+    long long before = write_calls();
     log_error("method %s", "x\nERROR: forged\r\x1b[0m\tend\xc2\x85nel\xe2\x80\xa8ls");
+    long long after = write_calls();
     fflush(stderr);
     assert(dup2(saved, fileno(stderr)) >= 0);
     close(saved);
@@ -660,6 +674,7 @@ void test_log_one_line(void) {
     assert(strstr(record, "ERROR: method x\\x0aERROR: forged\\x0d\\x1b[0m\tend"
                           "\\xc2\\x85nel\\xe2\\x80\\xa8ls\n") != NULL);
     assert(n > 0 && strchr(record, '\n') == record + n - 1);
+    assert(before < 0 || after - before == 1);
     printf("✓ a line feed, CR, escape, NEL and U+2028 in a message are written as \\xNN, "
            "a tab as it is\n");
 }

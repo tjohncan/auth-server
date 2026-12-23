@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 static LogLevel current_min_level = LOG_INFO;
@@ -77,28 +78,40 @@ static void log_message(LogLevel level, const char *fmt, va_list args) {
     }
     va_end(again);
 
-    /* Lock stderr so multi-threaded output doesn't interleave */
-    flockfile(stderr);
-
-    /* Print: [timestamp] LEVEL: message */
-    fprintf(stderr, "[%s] %s: ", timestamp, level_to_string(level));
-    for (const unsigned char *c = (const unsigned char *)message; *c; c++) {
-        if ((*c < 0x20 && *c != '\t') || *c >= 0x7f) {
-            fprintf(stderr, "\\x%02x", *c);
-        } else {
-            putc_unlocked(*c, stderr);
+    /* The record, "[timestamp] LEVEL: message" and a line feed, is built whole and written
+     * once: stderr is unbuffered, so every byte put on it by itself is a system call, and
+     * every request logs. One write also keeps a record of up to PIPE_BUF whole on a pipe
+     * that another process writes to as well. A byte takes at most four in it (\xNN). */
+    char short_line[64 + 4 * sizeof(stack)];
+    char *line = short_line;
+    size_t size = sizeof(short_line);
+    if (message != stack) {
+        size = 64 + 4 * strlen(message);
+        line = malloc(size);
+        if (!line) {
+            line = short_line;
+            size = sizeof(short_line);
+            message[sizeof(stack) - 1] = '\0';  /* cut to what fits */
         }
     }
-    putc_unlocked('\n', stderr);
 
-    /* Flush to make sure it appears immediately (useful for crashes) */
-    fflush(stderr);
-
-    funlockfile(stderr);
-
-    if (message != stack) {
-        free(message);
+    static const char hex[] = "0123456789abcdef";
+    size_t n = (size_t)snprintf(line, size, "[%s] %s: ", timestamp, level_to_string(level));
+    for (const unsigned char *c = (const unsigned char *)message; *c; c++) {
+        if ((*c < 0x20 && *c != '\t') || *c >= 0x7f) {
+            line[n++] = '\\';
+            line[n++] = 'x';
+            line[n++] = hex[*c >> 4];
+            line[n++] = hex[*c & 0x0f];
+        } else {
+            line[n++] = (char)*c;
+        }
     }
+    line[n++] = '\n';
+    fwrite(line, 1, n, stderr);
+
+    if (line != short_line) free(line);
+    if (message != stack) free(message);
 }
 
 /*

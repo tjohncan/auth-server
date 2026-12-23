@@ -37,8 +37,8 @@ static void close_inherited_fds(void) {
 }
 
 /* Write a message to stderr without locks (safe after fork in multi-threaded process).
- * log_* functions use flockfile(stderr) which can deadlock if another thread held
- * the lock at the time of fork(). */
+ * log_* functions write through stdio, whose lock on stderr can deadlock here if another
+ * thread held it at the time of fork(). */
 static void sub_log(const char *msg) {
     if (write(STDERR_FILENO, msg, strlen(msg)) < 0
         || write(STDERR_FILENO, "\n", 1) < 0)
