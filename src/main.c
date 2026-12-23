@@ -388,9 +388,16 @@ static void signal_handler(int signum) {
 }
 
 /*
- * The signals the server ignores. Not SIGINT or SIGTERM: until there's a pool to stop,
- * the default action ends the process (handle_stop_signals).
+ * SIGINT and SIGTERM until there's a pool to stop: end the process at once, as their
+ * default action would. A handler all the same: as process 1, which the server is in its
+ * container, it's sent only the signals it handles, and the kernel drops the rest. What it
+ * was doing, a maintenance run or the start, is a transaction, so ending there undoes it.
  */
+static void stop_now(int signum) {
+    _exit(128 + signum);
+}
+
+/* The signals the server ignores while it serves */
 static void ignore_signals(void) {
     /* Broken pipe on write */
     signal(SIGPIPE, SIG_IGN);
@@ -401,16 +408,12 @@ static void ignore_signals(void) {
 #endif
 }
 
-/*
- * Have SIGINT and SIGTERM stop the pool, draining what it serves. Installed once
- * global_pool is set: a handler before that would have nothing to stop and swallow the
- * signal, and the server would start and serve regardless. Until then they end the
- * process: what start-up changes is a transaction, and the next start finishes it.
- */
-static void handle_stop_signals(void) {
+/* What SIGINT and SIGTERM do: stop_now first, then signal_handler once global_pool is set,
+ * which before that would have nothing to stop and lose the signal */
+static void handle_stop_signals(void (*handler)(int)) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = signal_handler;
+    sa.sa_handler = handler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
 
@@ -836,6 +839,8 @@ static int run_admin_client(const config_t *config, const char *method, const ch
 }
 
 int main(int argc, char **argv) {
+    handle_stop_signals(stop_now);
+
     /* No arguments serves. One maintenance mode runs once and exits, and so does
        one admin call. */
     const char *mode = argc == 2 ? argv[1] : NULL;
@@ -895,10 +900,6 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    /* Serving only. A maintenance run above, and the start until there's a pool to
-       stop (handle_stop_signals), keep the default dispositions for SIGINT and
-       SIGTERM, so either stops them: a maintenance run's changes are one transaction,
-       and one stopped part way is finished by running it again (sql/README.md). */
     ignore_signals();
 
     /* Only --rekey reads it: a server has no use for the old passphrase */
@@ -1235,7 +1236,7 @@ int main(int argc, char **argv) {
 
     /* From here, a stop signal drains the workers */
     global_pool = pool;
-    handle_stop_signals();
+    handle_stop_signals(signal_handler);
 
     /* Start event loop (blocks until shutdown signal) */
     int serve_rc = event_loop_pool_start(pool);
