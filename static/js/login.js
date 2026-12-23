@@ -4,6 +4,15 @@ function escapeHtml(text) {
     return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+/* A reply's JSON. A refusal that has none is a proxy's own page, at one of its limits or
+   with the server away, so say what to do about either */
+async function replyOf(response) {
+    if (response.ok) return response.json();
+    return response.json().catch(() => ({
+        error: 'Too many attempts from your network, or the server is busy. Wait a minute and try again.'
+    }));
+}
+
 // Parse ?return= parameter from URL (validated to prevent open redirect)
 function getReturnUrl() {
     const params = new URLSearchParams(window.location.search);
@@ -78,7 +87,7 @@ document.getElementById('loginForm').addEventListener('submit', async (e) => {
             body: JSON.stringify({ username, password })
         });
 
-        const data = await response.json();
+        const data = await replyOf(response);
 
         if (response.ok) {
             if (data.mfa_required && data.mfa_methods && data.mfa_methods.length > 0) {
@@ -202,7 +211,7 @@ function showMfaStep(methods) {
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ recovery_code: code })
                 });
-                data = await res.json();
+                data = await replyOf(res);
             } else {
                 const methodId = methods.length > 1
                     ? document.getElementById('mfaMethod').value
@@ -212,7 +221,7 @@ function showMfaStep(methods) {
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ method_id: methodId, code })
                 });
-                data = await res.json();
+                data = await replyOf(res);
             }
 
             if (res.ok && data.valid) {
