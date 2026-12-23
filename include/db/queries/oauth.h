@@ -3,6 +3,7 @@
 
 #include "db/db.h"
 #include "db/queries/user.h"
+#include "crypto/signing_keys.h"
 #include <time.h>
 
 /*
@@ -27,6 +28,9 @@ typedef struct {
     int maximum_session_seconds;    /* Maximum session duration (-1 if NULL) */
     int secret_rotation_seconds;    /* Key max age (-1 if NULL) */
     int is_universal;               /* 1 if universal client, 0 otherwise */
+    /* The signing keys' stamps, read with it: what a request that looks up its client goes
+     * on to sign, or to check, needs one (signing_key_get_stamped) */
+    signing_key_stamp_t key_stamps[2];  /* by signing_key_type_t */
 } oauth_client_info_t;
 
 /*

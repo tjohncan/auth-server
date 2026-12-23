@@ -109,6 +109,26 @@ int signing_key_get_or_rotate(db_handle_t *db, signing_key_type_t type,
                                 signing_key_t **out_key);
 
 /*
+ * When a signing key's row was written, raw as the database gave it: what each worker's
+ * cached copy is checked against at every use
+ */
+typedef struct {
+    char current[40];  /* "" if there's none here: the check asks for it */
+    char prior[40];
+    int has_prior;
+} signing_key_stamp_t;
+
+/* Read one from a row: current_generated_at in column col, prior_generated_at after it */
+void signing_key_read_stamp(db_stmt_t *stmt, int col, signing_key_stamp_t *out);
+
+/*
+ * The same as signing_key_get_or_rotate, with the row's stamp as another query of the same
+ * request brought it (the client lookup does), so the check needs no statement of its own
+ */
+int signing_key_get_stamped(db_handle_t *db, signing_key_type_t type,
+                            const signing_key_stamp_t *stamp, signing_key_t **out_key);
+
+/*
  * Free signing key structure
  *
  * Securely zeros out key material before freeing memory.

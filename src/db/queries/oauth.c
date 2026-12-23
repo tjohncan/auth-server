@@ -13,13 +13,18 @@
 #include <string.h>
 #include <stdio.h>
 
+/* A signing key's stamp (signing_key_read_stamp) */
+#define KEY_STAMP(table) \
+    "(SELECT current_generated_at FROM " table " WHERE singleton = " BOOL_TRUE "), " \
+    "(SELECT prior_generated_at FROM " table " WHERE singleton = " BOOL_TRUE ")"
+
 /* What an oauth_client_info_t holds, for read_client; first in its SELECT */
 #define CLIENT_LOOKUP_COLUMNS \
     "SELECT C.id, C.pin, C.organization_pin, C.code_name, C.client_type, C.grant_type, " \
     "C.require_mfa, C.access_token_ttl_seconds, C.issue_refresh_tokens, " \
     "C.refresh_token_ttl_seconds, C.maximum_session_seconds, C.secret_rotation_seconds, " \
-    "C.is_universal"
-#define CLIENT_LOOKUP_COLUMN_COUNT 13
+    "C.is_universal, " KEY_STAMP(TBL_AUTH_REQUEST_SIGNING) ", " KEY_STAMP(TBL_ACCESS_TOKEN_SIGNING)
+#define CLIENT_LOOKUP_COLUMN_COUNT 17
 #define CLIENT_LOOKUP_WHERE \
     "WHERE C.id = " P"1 " \
     "AND C.is_active = " BOOL_TRUE " " \
@@ -62,6 +67,8 @@ static int read_client(db_stmt_t *stmt, oauth_client_info_t *out_client) {
     }
 
     out_client->is_universal = db_column_int(stmt, 12);
+    signing_key_read_stamp(stmt, 13, &out_client->key_stamps[SIGNING_KEY_AUTH_REQUEST]);
+    signing_key_read_stamp(stmt, 15, &out_client->key_stamps[SIGNING_KEY_ACCESS_TOKEN]);
     return 0;
 }
 

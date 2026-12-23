@@ -325,7 +325,8 @@ int oauth_authorize(db_handle_t *db,
     signing_key_t *owned_key = NULL;
     const signing_key_t *auth_signing_key = auth_key;
     if (!auth_signing_key) {
-        if (signing_key_get_or_rotate(db, SIGNING_KEY_AUTH_REQUEST, &owned_key) != 0) {
+        if (signing_key_get_stamped(db, SIGNING_KEY_AUTH_REQUEST,
+                                    &client.key_stamps[SIGNING_KEY_AUTH_REQUEST], &owned_key) != 0) {
             log_error("Failed to get auth request signing key");
             return -7;
         }
@@ -544,7 +545,8 @@ int oauth_exchange_authorization_code(db_handle_t *db,
 
     /* Step 2: Decode and verify authorization code JWT (stateless) */
     signing_key_t *auth_signing_key = NULL;
-    if (signing_key_get_or_rotate(db, SIGNING_KEY_AUTH_REQUEST, &auth_signing_key) != 0) {
+    if (signing_key_get_stamped(db, SIGNING_KEY_AUTH_REQUEST,
+                                &client.key_stamps[SIGNING_KEY_AUTH_REQUEST], &auth_signing_key) != 0) {
         log_error("Failed to get auth request signing key");
         return -2;
     }
@@ -591,7 +593,8 @@ int oauth_exchange_authorization_code(db_handle_t *db,
 
     /* Step 6: Get signing key for access token (before transaction) */
     signing_key_t *signing_key = NULL;
-    if (signing_key_get_or_rotate(db, SIGNING_KEY_ACCESS_TOKEN, &signing_key) != 0) {
+    if (signing_key_get_stamped(db, SIGNING_KEY_ACCESS_TOKEN,
+                                &client.key_stamps[SIGNING_KEY_ACCESS_TOKEN], &signing_key) != 0) {
         log_error("Failed to get access token signing key");
         return -2;
     }
@@ -789,7 +792,8 @@ int oauth_refresh_access_token(db_handle_t *db,
 
     /* Step 2: Get signing key for access token (before transaction) */
     signing_key_t *signing_key = NULL;
-    if (signing_key_get_or_rotate(db, SIGNING_KEY_ACCESS_TOKEN, &signing_key) != 0) {
+    if (signing_key_get_stamped(db, SIGNING_KEY_ACCESS_TOKEN,
+                                &client.key_stamps[SIGNING_KEY_ACCESS_TOKEN], &signing_key) != 0) {
         log_error("Failed to get access token signing key");
         return -2;
     }
@@ -1019,7 +1023,8 @@ int oauth_client_credentials(db_handle_t *db,
 
     /* Step 4: Get signing key for access token JWT */
     signing_key_t *signing_key = NULL;
-    if (signing_key_get_or_rotate(db, SIGNING_KEY_ACCESS_TOKEN, &signing_key) != 0) {
+    if (signing_key_get_stamped(db, SIGNING_KEY_ACCESS_TOKEN,
+                                &client.key_stamps[SIGNING_KEY_ACCESS_TOKEN], &signing_key) != 0) {
         log_error("Failed to get access token signing key");
         return -2;
     }

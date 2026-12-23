@@ -3975,16 +3975,20 @@ static int url_sign_in_checks(void) {
            so the failure goes there as server_error, as any client's would, and the agent
            listening on it hears of it */
     db_handle_t *keys_db = db_pool_get_connection();
-    if (db_execute_direct(keys_db, HIDE_TABLE(KEYS_, "auth_request_signing")) != 0) {
-        FAIL("could not hide the auth request keys");
+    if (db_execute_direct(keys_db, "UPDATE " TBL_AUTH_REQUEST_SIGNING " SET current_generated_at = "
+                                   SECONDS_BEFORE("current_generated_at", "60") "; "
+                                   "ALTER TABLE " TBL_AUTH_REQUEST_SIGNING
+                                   " RENAME COLUMN current_secret TO zz_secret") != 0) {
+        FAIL("could not make the auth request key unreadable");
     }
     r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
     int failed_status = r.status;
     int sent_back = r.location && strncmp(r.location, "http://localhost:54321/callback?", 32) == 0 &&
                     strstr(r.location, "error=server_error") && strstr(r.location, "state=s1");
     reply_free(&r);
-    if (db_execute_direct(keys_db, SHOW_TABLE(KEYS_, "auth_request_signing")) != 0) {
-        FAIL("could not show the auth request keys");
+    if (db_execute_direct(keys_db, "ALTER TABLE " TBL_AUTH_REQUEST_SIGNING
+                                   " RENAME COLUMN zz_secret TO current_secret") != 0) {
+        FAIL("could not make the auth request key readable");
     }
     if (failed_status != 302 || !sent_back) {
         FAIL("a consent page the server failed to make answered %d, not server_error at the "
