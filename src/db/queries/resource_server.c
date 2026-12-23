@@ -240,7 +240,7 @@ int resource_server_list_all(db_handle_t *db, long long user_account_pin,
     }
 
     build_rc |= str_appendf(sql, sizeof(sql), &pos,
-        "ORDER BY rs.code_name "
+        "ORDER BY rs.code_name, rs.pin "  /* a retired one's name can repeat (client_list_all) */
         "LIMIT " P"%d OFFSET " P"%d", param_count, param_count + 1);
 
     if (build_rc != 0) {
@@ -1305,7 +1305,7 @@ int rs_client_user_list(db_handle_t *db, long long client_pin,
         "FROM " TBL_CLIENT_USER " CU "
         "JOIN " TBL_USER_ACCOUNT " UA ON UA.pin = CU.user_account_pin "
         "WHERE CU.client_pin = " P"1 "
-        "ORDER BY CU.created_at ASC "
+        "ORDER BY CU.created_at ASC, CU.pin ASC "
         "LIMIT " P"2 OFFSET " P"3";
 
     db_stmt_t *stmt = NULL;

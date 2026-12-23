@@ -913,7 +913,7 @@ int user_get_emails(db_handle_t *db, long long user_account_pin,
         "COUNT(*) OVER() as total_count "
         "FROM " TBL_USER_EMAIL " "
         "WHERE user_account_pin = " P"1 "
-        "ORDER BY is_primary DESC, created_at ASC "
+        "ORDER BY is_primary DESC, created_at ASC, pin ASC "
         "LIMIT " P"2 OFFSET " P"3";
 
     db_stmt_t *stmt = NULL;

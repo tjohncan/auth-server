@@ -392,7 +392,9 @@ int client_list_all(db_handle_t *db, long long user_account_pin,
     }
 
     build_rc |= str_appendf(sql, sizeof(sql), &pos,
-        "ORDER BY c.code_name "
+        /* A retired client keeps its code name, so names repeat, and pages would
+           overlap or skip rows wherever the order between equals isn't fixed */
+        "ORDER BY c.code_name, c.pin "
         "LIMIT " P"%d OFFSET " P"%d", param_count, param_count + 1);
 
     if (build_rc != 0) {
@@ -1293,7 +1295,7 @@ int client_resource_server_list(db_handle_t *db, long long user_account_pin,
             "WHERE c.id = " P"1 "
             "AND ok.pin = " P"2 "
             "AND ok.is_active = " BOOL_TRUE " "
-            "ORDER BY rs.code_name "
+            "ORDER BY rs.code_name, rs.pin "
             "LIMIT " P"3 OFFSET " P"4";
     } else {
         /* Session authentication - verify user is org admin */
@@ -1308,7 +1310,7 @@ int client_resource_server_list(db_handle_t *db, long long user_account_pin,
             "WHERE c.id = " P"1 "
             "AND oa.user_account_pin = " P"2 "
             "AND ua.is_active = " BOOL_TRUE " "
-            "ORDER BY rs.code_name "
+            "ORDER BY rs.code_name, rs.pin "
             "LIMIT " P"3 OFFSET " P"4";
     }
 
@@ -1442,7 +1444,7 @@ int resource_server_client_list(db_handle_t *db, long long user_account_pin,
             "WHERE rs.id = " P"1 "
             "AND ok.pin = " P"2 "
             "AND ok.is_active = " BOOL_TRUE " "
-            "ORDER BY c.code_name "
+            "ORDER BY c.code_name, c.pin "
             "LIMIT " P"3 OFFSET " P"4";
     } else {
         /* Session authentication - verify user is org admin */
@@ -1457,7 +1459,7 @@ int resource_server_client_list(db_handle_t *db, long long user_account_pin,
             "WHERE rs.id = " P"1 "
             "AND oa.user_account_pin = " P"2 "
             "AND ua.is_active = " BOOL_TRUE " "
-            "ORDER BY c.code_name "
+            "ORDER BY c.code_name, c.pin "
             "LIMIT " P"3 OFFSET " P"4";
     }
 
