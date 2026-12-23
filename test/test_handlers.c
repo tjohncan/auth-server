@@ -5022,6 +5022,27 @@ static int test_provisioning(void) {
     reply_free(&r);
     if (!refused) FAIL("provisioning with a numeric username wasn't refused naming it");
 
+    /* 0b. An account whose invitation can't be stored isn't made: asking again would find it,
+           and only the call that makes an account gets its link */
+    char retried[33], link[64];
+    db_handle_t *conn = db_pool_get_connection();
+    if (db_execute_direct(conn, REFUSE_INSERTS(TBL_INVITATION_TOKEN)) != 0) {
+        FAIL("could not make invitations refuse");
+    }
+    r = provision("kim", "kim@example.com");
+    int unstored = r.status;
+    reply_free(&r);
+    if (db_execute_direct(conn, ALLOW_INSERTS) != 0) FAIL("could not drop the trigger");
+    r = provision("kim", "kim@example.com");
+    int again = r.status == 200 && field(&r, "user_id", retried, sizeof(retried)) == 0 &&
+                provisioned(&r, retried, 1) && invited(&r, "kim@example.com", link, sizeof(link)) == 0;
+    if (unstored != 500 || !again) {
+        FAIL("provisioning whose invitation couldn't be stored answered %d, and then %d: %s",
+             unstored, r.status, r.body);
+    }
+    reply_free(&r);
+    printf("✓ an account is made with its invitation, or not at all\n");
+
     /* 1. A new address gets an account and an invitation. The same address
           again finds that account rather than making another. With email
           support it's invited again, to the mailbox, four more times, and only

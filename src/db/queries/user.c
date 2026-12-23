@@ -3672,14 +3672,6 @@ int user_create_no_password(db_handle_t *db, const char *username,
         }
     }
 
-    /* Begin transaction if email provided (multi-table insert) */
-    if (email) {
-        if (db_execute_trusted(db, BEGIN_WRITE) != 0) {
-            log_error("Failed to begin provisioned user creation transaction");
-            return -1;
-        }
-    }
-
     /* Insert user_account with no password fields */
     const char *sql =
         "INSERT INTO " TBL_USER_ACCOUNT " (id, username, username_hash) "
@@ -3689,7 +3681,6 @@ int user_create_no_password(db_handle_t *db, const char *username,
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
         log_error("Failed to prepare provisioned user insert");
-        if (email) db_execute_trusted(db, "ROLLBACK");
         return -1;
     }
 
@@ -3706,7 +3697,6 @@ int user_create_no_password(db_handle_t *db, const char *username,
     if (rc != DB_ROW) {
         log_error("Failed to insert provisioned user_account");
         db_finalize(stmt);
-        if (email) db_execute_trusted(db, "ROLLBACK");
         return -1;
     }
 
@@ -3724,7 +3714,6 @@ int user_create_no_password(db_handle_t *db, const char *username,
         db_stmt_t *email_stmt = NULL;
         if (db_prepare(db, &email_stmt, email_sql) != 0) {
             log_error("Failed to prepare provisioned user_email insert");
-            db_execute_trusted(db, "ROLLBACK");
             return -1;
         }
 
@@ -3736,18 +3725,11 @@ int user_create_no_password(db_handle_t *db, const char *username,
         if (rc != DB_ROW) {
             log_error("Failed to insert provisioned user_email");
             db_finalize(email_stmt);
-            db_execute_trusted(db, "ROLLBACK");
             return -1;
         }
 
         *out_email_pin = db_column_int64(email_stmt, 0);
         db_finalize(email_stmt);
-
-        if (db_execute_trusted(db, "COMMIT") != 0) {
-            log_error("Failed to commit provisioned user creation");
-            db_execute_trusted(db, "ROLLBACK");
-            return -1;
-        }
     }
 
     *out_user_pin = user_pin;

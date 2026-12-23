@@ -717,7 +717,7 @@ int user_find_pending_by_email(db_handle_t *db, const char *email,
                                user_identity_t *out_match, long long *out_email_pin);
 
 /*
- * Create user account without password
+ * Create user account without password, inside the caller's transaction
  *
  * For RS provisioning — creates ACTIVE user with no password fields.
  * Optionally creates unverified primary email.
