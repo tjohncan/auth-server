@@ -77,9 +77,6 @@ static char *generate_hmac_secret(void) {
     return secret;
 }
 
-/*
- * Export EVP_PKEY to PEM string (private or public)
- */
 /* Cleanse BIO internal buffer and free (for private key export) */
 static void bio_cleanse_free(BIO *bio) {
     BUF_MEM *bptr;
@@ -89,6 +86,7 @@ static void bio_cleanse_free(BIO *bio) {
     BIO_free(bio);
 }
 
+/* An EVP_PKEY as a PEM string, private or public (caller must free) */
 static char *export_key_to_pem(EVP_PKEY *pkey, int is_private) {
     BIO *bio = BIO_new(BIO_s_mem());
     if (!bio) {
@@ -699,10 +697,7 @@ static _Thread_local signing_key_cache_t g_key_cache[2];  /* indexed by signing_
  *
  * Callers own what signing_key_get_or_rotate() hands them and release it with
  * signing_key_free(), and the cache keeps the original, so the cache returns a
- * copy rather than changing that contract. Rewriting ownership semantics at
- * seven call sites on a branch that also changes token issuance is how a double
- * free ships; a calloc and a few str_dups is nothing against the write-lock
- * round trip being removed.
+ * copy: a calloc and a few str_dups, nothing against the round trip it saves.
  */
 static signing_key_t *clone_signing_key(const signing_key_t *src) {
     if (!src) {

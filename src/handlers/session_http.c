@@ -160,7 +160,7 @@ HttpResponse *session_require(const HttpRequest *req, db_handle_t *db,
  *
  * Response (failure):
  *   401 Unauthorized
- *   {"error":"invalid_credentials","message":"Invalid username or password"}
+ *   {"error":"Invalid credentials"}
  */
 HttpResponse *login_handler(const HttpRequest *req) {
     HttpResponse *ct_err = require_content_type(req, "application/json");

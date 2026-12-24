@@ -63,8 +63,8 @@ void oauth_authorize_response_free(oauth_authorize_response_t *resp);
  *   client_id       - Client UUID (16 bytes)
  *   redirect_uri    - Redirect URI (must be registered for client)
  *   scope           - Requested scopes (optional, space-separated)
- *   code_challenge  - PKCE code challenge (optional for confidential, required for public)
- *   code_challenge_method - PKCE method: "S256" (NULL if no PKCE)
+ *   code_challenge  - PKCE code challenge (required, for a confidential client too)
+ *   code_challenge_method - PKCE method: "S256", the only one taken
  *   state           - State parameter from client (CSRF protection, optional)
  *   refused         - What the caller found wrong with the request, NULL if nothing: the
  *                     answer is then -1, where it would otherwise go on to PKCE

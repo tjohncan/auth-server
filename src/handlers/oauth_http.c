@@ -1940,11 +1940,9 @@ HttpResponse *jwks_handler(const HttpRequest *req) {
 
     signing_key_free(key);
 
-    /* Update thread-local cache. Bounded by the destination rather than by offset:
-     * the old memcpy(jwks_cache, jwks, offset + 1) trusted an accumulated snprintf
-     * return, so a single truncating append would have over-read jwks AND overflowed
-     * this 4096-byte thread-local. str_copy clamps to the destination and always
-     * terminates, so the bound holds no matter what the two buffer sizes become. */
+    /* Update thread-local cache. Bounded by the destination rather than by offset, a sum of
+     * what the appends returned: str_copy clamps to the destination and always terminates,
+     * so the bound holds no matter what the two buffer sizes become. */
     str_copy(jwks_cache, sizeof(jwks_cache), jwks);
     jwks_cache_time = now;
 

@@ -7,9 +7,9 @@
 #include <string.h>
 
 /* Cached EVP_MAC — fetched once, reused for all HMAC operations. The lazy fetch
- * below needs no lock: main() calls encrypt_init() (which HMACs for HKDF) before
- * spawning any worker, so g_mac is always warmed single-threaded. Preserve that
- * ordering, or make this a pthread_once. */
+ * below needs no lock: main() derives the field keys (init_field_keys, whose
+ * encrypt_derive_keys HMACs for HKDF) before spawning any worker, so g_mac is always
+ * warmed single-threaded. Preserve that ordering, or make this a pthread_once. */
 static EVP_MAC *g_mac = NULL;
 
 /*

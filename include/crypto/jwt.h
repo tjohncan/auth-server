@@ -82,8 +82,9 @@ int jwt_encode_es256(const jwt_claims_t *claims,
  * JWT claims structure for OAuth2 authorization requests
  *
  * Authorization codes are stateless JWTs signed with HMAC-SHA256.
- * They contain all the state needed to exchange for tokens without DB storage.
- * Short-lived (60 seconds) to prevent reuse and minimize DoS attack window.
+ * They carry everything the exchange checks. Their row in the database is there to let each
+ * code be used once.
+ * Short-lived (60 seconds), so that one seen on its way is soon worth nothing.
  *
  * Uses UUIDs (not PINs) for external communication - immutable, opaque identifiers.
  */
@@ -94,9 +95,9 @@ typedef struct {
     char redirect_uri[512];                     /* Validated redirect URI */
     char scope[JWT_MAX_CLAIM_VALUE_LENGTH];     /* Granted scopes (space-separated) */
 
-    /* PKCE challenge (optional) */
-    char code_challenge[128];                   /* PKCE challenge (empty string if not used) */
-    char code_challenge_method[16];             /* "S256" (empty string if not used) */
+    /* PKCE challenge: every authorization code has one, and /token refuses one without */
+    char code_challenge[128];
+    char code_challenge_method[16];             /* "S256" */
 
     /* Metadata */
     time_t iat;                                 /* Issued at (unix timestamp) */
@@ -107,8 +108,8 @@ typedef struct {
 /*
  * Create and sign authorization request JWT
  *
- * Generates a stateless authorization code as a signed JWT.
- * This replaces database storage for authorization codes (DoS prevention).
+ * Generates an authorization code as a signed JWT. /authorize stores its hash too, which
+ * /token marks used.
  *
  * Parameters:
  *   claims      - Authorization request claims
@@ -156,7 +157,7 @@ int jwt_encode_auth_request(const auth_request_claims_t *claims,
  *   auth_request_claims_t claims;
  *   if (jwt_decode_auth_request(code, current_secret, prior_secret, &claims) == 0) {
  *       // Validate redirect_uri matches request
- *       // Validate PKCE if present
+ *       // Validate PKCE
  *   } else {
  *       // Code invalid or expired
  *   }

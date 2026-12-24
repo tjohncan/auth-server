@@ -201,7 +201,8 @@ int oauth_session_close(db_handle_t *db, const char *session_token);
  *   db         - Database handle
  *   session_id - The session's id, as oauth_session_get_by_token returned it
  *
- * Returns: 0 on success, -1 on error or not found
+ * Returns: 0 on success, and also when there's nothing to mark (the session closed, or has
+ *          completed MFA, since it was read), -1 on error
  */
 int oauth_session_set_mfa_completed(db_handle_t *db, const unsigned char *session_id);
 
@@ -219,8 +220,8 @@ int oauth_session_set_mfa_completed(db_handle_t *db, const unsigned char *sessio
  *   user_account_pin      - User PIN
  *   user_account_id       - User UUID (for logging)
  *   code                  - Pre-generated authorization code (random, base64url)
- *   code_challenge        - PKCE code challenge (optional for confidential, required for public)
- *   code_challenge_method - PKCE method: "S256" (NULL if no PKCE)
+ *   code_challenge        - PKCE code challenge (oauth_authorize requires one of every client)
+ *   code_challenge_method - PKCE method: "S256"
  *   ttl_seconds           - Code lifetime
  *   out_id                - Output: 16-byte authorization code UUID
  *

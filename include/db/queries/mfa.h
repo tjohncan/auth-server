@@ -41,7 +41,7 @@ int mfa_method_create(db_handle_t *db,
                       unsigned char *out_method_id);
 
 /* Confirm MFA method (mark is_confirmed = 1, set confirmed_at), and mark the
- * user as having MFA. Used by both TOTP and SMS flows.
+ * user as having MFA.
  *
  * recovery_codes (NULL for none, else code_count of them): the codes a first
  * confirmed method comes with, stored as the user's active set in the same

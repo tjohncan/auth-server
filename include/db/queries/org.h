@@ -70,7 +70,7 @@ typedef struct {
  *   db                   - Database handle
  *   user_account_pin     - User PIN (session) or -1 (org key)
  *   organization_key_pin - Key PIN (org key) or -1 (session)
- *   limit                - Maximum number of results (0 = unlimited)
+ *   limit                - Maximum number of results (1 or more)
  *   offset               - Number of results to skip
  *   filter_is_active     - Filter by active status (NULL = all, &1 = active only, &0 = inactive only)
  *   out_orgs             - Output: array of organizations (caller must free)
@@ -96,7 +96,7 @@ int org_list_all(db_handle_t *db, long long user_account_pin,
  *
  * Parameters:
  *   db               - Database handle
- *   limit            - Maximum number of results (0 = unlimited)
+ *   limit            - Maximum number of results (1 or more)
  *   offset           - Number of results to skip
  *   filter_is_active - Filter by active status (NULL = all, &1 = active only, &0 = inactive only)
  *   out_orgs         - Output: array of organizations (caller must free)

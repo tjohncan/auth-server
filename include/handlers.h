@@ -362,7 +362,8 @@ HttpResponse *request_passwordless_login_handler(const HttpRequest *req);
 /* GET /passwordless-login - Render login confirmation page (public, no auth) */
 HttpResponse *passwordless_login_page_handler(const HttpRequest *req);
 
-/* POST /passwordless-login - Consume token, create session, redirect (public, no auth) */
+/* POST /passwordless-login - Consume token, create session, answer a page that goes on: a
+ * redirect would be refused by the confirmation page's form-action (public, no auth) */
 HttpResponse *passwordless_login_handler(const HttpRequest *req);
 
 /* POST /api/user/passwordless-login - Toggle allow_passwordless_login */
@@ -515,7 +516,7 @@ HttpResponse *rs_list_client_users_handler(const HttpRequest *req);
 /* GET / - Serves index.html */
 HttpResponse *index_handler(const HttpRequest *req);
 
-/* GET /static/... - Serves static files from ./static/ directory */
+/* GET /css/..., /js/..., /library/..., /favicon/... - Serves the files of ./static/ */
 HttpResponse *static_file_handler(const HttpRequest *req);
 
 /* Register all static files from ./static/ directory as routes. Returns 0, or -1 (logged) */

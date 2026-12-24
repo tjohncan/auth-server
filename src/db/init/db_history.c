@@ -43,9 +43,8 @@
     } while (0)
 
 /*
- * Quote identifier for SQL (double-quote escaping)
- * SQLite and PostgreSQL both use double quotes for identifiers
- * Input identifier is trusted (from system catalogs), but we quote defensively
+ * A value as a string literal, in single quotes. For an identifier, quote_identifier:
+ * the two aren't interchangeable.
  */
 static void quote_literal(char *dest, size_t dest_size, const char *value) {
     size_t i = 0, j = 0;
@@ -67,6 +66,10 @@ static void quote_literal(char *dest, size_t dest_size, const char *value) {
     dest[j] = '\0';
 }
 
+/*
+ * An identifier, in double quotes, as SQLite and PostgreSQL both have them. They come from
+ * the system catalogs, and are quoted defensively.
+ */
 static void quote_identifier(char *dest, size_t dest_size, const char *identifier) {
     size_t i = 0, j = 0;
     dest[j++] = '"';
@@ -1004,10 +1007,6 @@ static int create_history_table_postgresql(db_handle_t *db, const char *base_sch
 }
 
 /*
- * Create triggers for PostgreSQL history table
- * Uses trigger functions similar to the old utility schema approach
- */
-/*
  * Whether a table's two history triggers are missing, either of them (PostgreSQL).
  * pg_trigger, not information_schema, which hides triggers on tables the role has no
  * privilege on. Returns 1 missing, 0 both there, -1 if the check failed (logged).
@@ -1074,6 +1073,8 @@ static int add_missing_history_columns_postgresql(db_handle_t *db, const char *b
     return rc;
 }
 
+/* A PostgreSQL history table's two triggers, on update and on delete, and the function each
+ * runs */
 static int create_history_triggers_postgresql(db_handle_t *db, const char *base_schema,
                                               const char *base_table_name, int fresh_schema) {
     column_def_t *columns = NULL;
