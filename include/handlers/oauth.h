@@ -89,7 +89,8 @@ void oauth_authorize_response_free(oauth_authorize_response_t *resp);
  *          -7 if the server failed after it was,
  *          -8 if the user's consent is still to be asked (out_response->client_name
  *             names a client named by its ID),
- *          -9 if the user declined it
+ *          -9 if the user declined it,
+ *          -10 if the client's grant type isn't authorization_code
  */
 int oauth_authorize(db_handle_t *db,
                     const unsigned char *client_id,

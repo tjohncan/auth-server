@@ -1827,8 +1827,9 @@ Location: https://app.example.com/callback?error=access_denied&error_description
 ```
 
 - **302 Found** (post-trust validation error — redirects with OAuth2 error, once the user has
-  signed in): `unsupported_response_type`, `invalid_scope`, or `invalid_request` for anything
-  else, a missing PKCE challenge included. A state over its limit is refused, and left out.
+  signed in): `unauthorized_client` for a client whose grant type isn't `authorization_code`,
+  `unsupported_response_type`, `invalid_scope`, or `invalid_request` for anything else, a missing
+  PKCE challenge included. A state over its limit is refused, and left out.
 ```http
 Location: https://app.example.com/callback?error=invalid_scope&error_description=Scope%20cannot%20exceed%20250%20characters&state=abc123&iss=https%3A%2F%2Fauth.example.com
 ```

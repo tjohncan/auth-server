@@ -261,6 +261,13 @@ int oauth_authorize(db_handle_t *db,
         }
     }
 
+    /* Step 6b: A client of another grant has no use for a code: /token would refuse it
+       (RFC 6749 Section 4.1.2.1) */
+    if (strcmp(client.grant_type, "authorization_code") != 0) {
+        log_info("Client not configured for authorization_code grant");
+        return -10;
+    }
+
     /* Step 7: Verify user is linked to this client (skipped for universal clients) */
     if (!client.is_universal) {
         int link_rc = oauth_client_user_check(db, client.pin, session.user_account_pin);

@@ -1643,6 +1643,12 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
                                         state[0] ? state : NULL);
     }
 
+    if (rc == -10) {
+        return authorize_error_redirect(redirect_uri, "unauthorized_client",
+                                        "This client can't use this grant type",
+                                        state[0] ? state : NULL);
+    }
+
     if (rc != 0) {
         /* The request's fault: what was found here, or its PKCE parameters */
         return authorize_error_redirect(redirect_uri, error ? error : "invalid_request",

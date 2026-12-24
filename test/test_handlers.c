@@ -1362,6 +1362,25 @@ static int test_client_credentials(void) {
     if (introspect_active(token, rs_b, kb, sb) != 0) FAIL("RS B can see RS A's token");
     printf("✓ a client_credentials token introspects active for its server only\n");
 
+    /* 1a. Its client signs nobody in: /authorize says so, with no code /token would refuse */
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"redirect_uri\":"
+             "\"https://svc.example/cb\"}", svc);
+    r = post_json("/api/admin/client-redirect-uris", g_admin_cookie, json);
+    int uri = r.status;
+    reply_free(&r);
+    snprintf(json, sizeof(json), "/authorize?response_type=code&client_id=%s"
+             "&redirect_uri=https%%3A%%2F%%2Fsvc.example%%2Fcb"
+             "&code_challenge=" PKCE_CHALLENGE "&code_challenge_method=S256", svc);
+    r = request("GET", json, g_admin_cookie, NULL, NULL, NULL);
+    int told = r.status == 302 && r.location &&
+               strstr(r.location, "https://svc.example/cb?error=unauthorized_client") == r.location;
+    if (uri != 200 || !told) {
+        FAIL("/authorize for a client_credentials client answered %d, to '%s'", r.status,
+             r.location ? r.location : "");
+    }
+    reply_free(&r);
+    printf("✓ a client_credentials client is refused at /authorize, not given a code\n");
+
     /* 1a. Credentials that don't authenticate get a 401 (RFC 7662 section 2.3), not
            "active": false, which would make a resource server with a broken key turn
            every user away with nothing pointing at the key */
