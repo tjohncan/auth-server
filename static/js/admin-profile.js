@@ -88,7 +88,6 @@ function renderSecuritySection(profile) {
     let toggleButton = '';
     if (profile.has_mfa) {
         const toggleText = profile.require_mfa ? 'Disable MFA Requirement' : 'Enable MFA Requirement';
-        const toggleColor = profile.require_mfa ? '#555f55' : '#1e7a3a';
         toggleButton = `
             <button data-action="toggle-mfa-require" class="btn-toggle">${toggleText}</button>
         `;
@@ -97,9 +96,7 @@ function renderSecuritySection(profile) {
     let passwordlessBox = '';
     if (cachedHasVerifiedEmail) {
         const plStatus = profile.allow_passwordless_login ? 'Allowed' : 'Not allowed';
-        const plColor = profile.allow_passwordless_login ? '#28a745' : '#999';
         const plToggleText = profile.allow_passwordless_login ? 'Disable Passwordless Access' : 'Allow Passwordless Access';
-        const plToggleColor = profile.allow_passwordless_login ? '#555f55' : '#1e7a3a';
         passwordlessBox = `
             <div class="settings-panel">
                 <div><strong>Passwordless Access:</strong> <span id="plStatusText">${plStatus}</span></div>

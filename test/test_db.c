@@ -18,6 +18,7 @@
 #include "db/queries/mfa.h"
 #include "crypto/password.h"
 #include "crypto/encrypt.h"
+#include "crypto/random.h"
 #include "crypto/sha256.h"
 #include "db/queries/user.h"
 #include "db/queries/secret.h"
@@ -1511,8 +1512,8 @@ static int test_rehash(const config_t *config) {
         goto done;
     }
     if (organization_key_create(sdb, "org", "a new machine secret", NULL, new_id) != 0 ||
-        client_key_create(sdb, -1, 2, FIXTURE_CLIENT_ID, "a new machine secret", NULL,
-                          new_id) != 0 ||
+        client_key_create(sdb, -1, 2, FIXTURE_CLIENT_ID, new_id, "a new machine secret",
+                          NULL) != 0 ||
         resource_server_key_create(sdb, -1, 2, rs_id, "a new machine secret", NULL,
                                    new_id) != 0) {
         log_error("Re-hash: could not make new keys");
@@ -3926,6 +3927,13 @@ done:
     return failed;
 }
 
+/* A client key under an ID of its own */
+static int make_client_key(db_handle_t *db, long long U, long long K, const unsigned char *client,
+                           const char *secret, unsigned char *out_key_id) {
+    if (crypto_random_bytes(out_key_id, 16) != 0) return -1;
+    return client_key_create(db, U, K, client, out_key_id, secret, NULL);
+}
+
 /*
  * How many of the reads that name an organization's items answer with them: the
  * organization, a client and a resource server by ID, and the eight lists. This caller is
@@ -4046,11 +4054,11 @@ static int test_zero_row_writes(const config_t *config) {
         const long long U = auths[a].user_pin, K = auths[a].key_pin;
 
         /* Client keys */
-        EXPECT(client_key_create(sdb, U, K, pub_client, secret, NULL, key_id), 1,
+        EXPECT(make_client_key(sdb, U, K, pub_client, secret, key_id), 1,
                "client key for a public client");
-        EXPECT(client_key_create(sdb, U, K, other_client, secret, NULL, key_id), 1,
+        EXPECT(make_client_key(sdb, U, K, other_client, secret, key_id), 1,
                "client key for another org's client");
-        EXPECT(client_key_create(sdb, U, K, conf_client, secret, NULL, key_id), 0,
+        EXPECT(make_client_key(sdb, U, K, conf_client, secret, key_id), 0,
                "client key for our confidential client");
         EXPECT(client_key_revoke(sdb, U, K, key_id), 0, "revoke our client key");
         EXPECT(client_key_revoke(sdb, U, K, key_id), 1, "revoke it again");
@@ -4095,7 +4103,7 @@ static int test_zero_row_writes(const config_t *config) {
        up live ones with session auth, try each denied caller, then check they are all
        still there to be removed by the rightful one. */
     unsigned char live_client_key[16], live_rs_key[16];
-    EXPECT(client_key_create(sdb, 1, -1, conf_client, secret, NULL, live_client_key), 0,
+    EXPECT(make_client_key(sdb, 1, -1, conf_client, secret, live_client_key), 0,
            "set up a live client key");
     EXPECT(resource_server_key_create(sdb, 1, -1, our_rs, secret, NULL, live_rs_key), 0,
            "set up a live RS key");
@@ -4119,7 +4127,7 @@ static int test_zero_row_writes(const config_t *config) {
     for (size_t d = 0; d < sizeof(denied) / sizeof(denied[0]); d++) {
         const long long U = denied[d].user_pin, K = denied[d].key_pin;
 
-        EXPECT(client_key_create(sdb, U, K, conf_client, secret, NULL, key_id), 1,
+        EXPECT(make_client_key(sdb, U, K, conf_client, secret, key_id), 1,
                "denied: create client key");
         EXPECT(client_key_revoke(sdb, U, K, live_client_key), 1, "denied: revoke client key");
         EXPECT(resource_server_key_create(sdb, U, K, our_rs, secret, NULL, key_id), 1,

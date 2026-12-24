@@ -116,7 +116,6 @@
     #define KEYS_      ""
     #define SECURITY_  ""
     #define SESSION_   ""
-    #define LOOKUP_    ""
     #define LOGGING_   ""
 #endif
 
@@ -124,7 +123,6 @@
     #define KEYS_      "keys."
     #define SECURITY_  "security."
     #define SESSION_   "session."
-    #define LOOKUP_    "lookup."
     #define LOGGING_   "logging."
 #endif
 
@@ -165,12 +163,6 @@
 #define TBL_EMAIL_VERIFICATION_TOKEN  SESSION_ "email_verification_token"
 #define TBL_PASSWORD_RESET_TOKEN      SESSION_ "password_reset_token"
 #define TBL_INVITATION_TOKEN          SESSION_ "invitation_token"
-
-/* LOOKUP schema */
-#define TBL_GRANT_TYPE                LOOKUP_ "grant_type"
-#define TBL_CLIENT_TYPE               LOOKUP_ "client_type"
-#define TBL_MFA_METHOD                LOOKUP_ "mfa_method"
-#define TBL_CODE_CHALLENGE_METHOD     LOOKUP_ "code_challenge_method"
 
 /* LOGGING schema */
 #define TBL_CLIENT_KEY_USAGE          LOGGING_ "client_key_usage"

@@ -228,7 +228,7 @@ HttpResponse *static_file_handler(const HttpRequest *req) {
 /*
  * Handler for extensionless HTML file aliases (e.g., /login -> /login.html)
  */
-HttpResponse *static_html_alias_handler(const HttpRequest *req) {
+static HttpResponse *static_html_alias_handler(const HttpRequest *req) {
     char path_with_html[512];
     snprintf(path_with_html, sizeof(path_with_html), "%s.html", req->path);
 

@@ -18,10 +18,6 @@
  * - Graceful key rollover (prior keys retained for validation)
  */
 
-/* Maximum key sizes */
-#define SIGNING_KEY_HMAC_SECRET_MAX      128   /* Base64url-encoded HMAC secret */
-#define SIGNING_KEY_PEM_MAX              2048  /* PEM-encoded ECDSA keys */
-
 /* Rotation intervals (hardcoded for security) */
 #define AUTH_REQUEST_ROTATION_SECONDS    (24 * 3600)        /* 24 hours */
 #define ACCESS_TOKEN_ROTATION_SECONDS    (60 * 24 * 3600)   /* 60 days */

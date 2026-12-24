@@ -36,15 +36,11 @@ typedef struct EventLoopPool EventLoopPool;
 
 /*
  * Connection states. A connection goes READING_HEADERS → WRITING_RESPONSE and
- * closes: one request each (HTTP/1.0, no keep-alive). The states marked Reserved
- * aren't used.
+ * closes: one request each (HTTP/1.0, no keep-alive).
  */
 typedef enum {
     CONN_STATE_READING_HEADERS,   /* Reading HTTP request (headers + body) */
-    CONN_STATE_READING_BODY,      /* Reserved */
-    CONN_STATE_PROCESSING,        /* Reserved */
-    CONN_STATE_WRITING_RESPONSE,  /* Writing response back to client */
-    CONN_STATE_CLOSED             /* Reserved */
+    CONN_STATE_WRITING_RESPONSE   /* Writing response back to client */
 } ConnectionState;
 
 /*

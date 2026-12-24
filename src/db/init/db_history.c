@@ -11,7 +11,6 @@
 
 /* Maximum SQL buffer sizes */
 #define MAX_SQL_SIZE (256 * 1024)  /* 256KB for DDL generation */
-#define MAX_COLUMN_DEF_SIZE 1024
 #define MAX_TABLE_NAME_SIZE 128
 
 /* Safety margin for buffer overflow checks.

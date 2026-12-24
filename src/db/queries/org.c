@@ -868,6 +868,11 @@ int organization_key_list(db_handle_t *db,
         return -1;
     }
 
+    if (limit <= 0 || offset < 0) {
+        log_error("Invalid limit/offset parameters: limit=%d, offset=%d", limit, offset);
+        return -1;
+    }
+
     *out_keys = NULL;
     *out_count = 0;
 
@@ -888,13 +893,8 @@ int organization_key_list(db_handle_t *db,
     }
 
     build_rc |= str_appendf(sql, sizeof(sql), &sql_len,
-                       " ORDER BY ok.generated_at DESC, ok.pin DESC");
-
-    if (limit > 0) {
-        build_rc |= str_appendf(sql, sizeof(sql), &sql_len,
-                           " LIMIT " P"%d OFFSET " P"%d", param_count, param_count + 1);
-        param_count += 2;
-    }
+                       " ORDER BY ok.generated_at DESC, ok.pin DESC"
+                       " LIMIT " P"%d OFFSET " P"%d", param_count, param_count + 1);
 
     if (build_rc != 0) {
         log_error("organization_key_list SQL exceeded its %zu-byte buffer", sizeof(sql));
@@ -915,10 +915,8 @@ int organization_key_list(db_handle_t *db,
         db_bind_int(stmt, param++, *filter_is_active);
     }
 
-    if (limit > 0) {
-        db_bind_int(stmt, param++, limit);
-        db_bind_int(stmt, param++, offset);
-    }
+    db_bind_int(stmt, param++, limit);
+    db_bind_int(stmt, param++, offset);
 
     /* Build linked list of results */
     db_result_node_t *list = NULL, *list_tail = NULL;

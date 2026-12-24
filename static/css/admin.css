@@ -328,14 +328,6 @@ h4 {
     line-height: 1.8;
 }
 
-/* ---- Duration picker ---- */
-
-.duration-custom::-webkit-inner-spin-button,
-.duration-custom::-webkit-outer-spin-button {
-    -webkit-appearance: none;
-    margin: 0;
-}
-
 .flex-wrap-actions {
     display: flex;
     flex-wrap: wrap;
@@ -343,8 +335,4 @@ h4 {
 }
 .flex-wrap-actions > :last-child {
     margin-left: auto;
-}
-
-.duration-custom {
-    -moz-appearance: textfield;
 }

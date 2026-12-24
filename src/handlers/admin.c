@@ -822,11 +822,8 @@ int admin_create_client_key(db_handle_t *db,
     int document = document_client_refused(db, client.pin);
     if (document != 0) return document;
 
-    int rc = client_key_create_with_id(db, user_account_pin, organization_key_pin,
-                                       client_id, key_id, secret, note);
-    if (rc != 0) return rc;
-
-    return 0;
+    return client_key_create(db, user_account_pin, organization_key_pin,
+                             client_id, key_id, secret, note);
 }
 
 int admin_list_client_keys(db_handle_t *db,

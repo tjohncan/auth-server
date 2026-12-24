@@ -240,7 +240,7 @@ int organization_key_create(db_handle_t *db,
  * Parameters:
  *   db                   - Database handle
  *   organization_pin     - Organization PIN
- *   limit                - Maximum results (0 = unlimited)
+ *   limit                - Maximum results (1 or more)
  *   offset               - Skip count
  *   filter_is_active     - Filter by status (NULL = all, &1 = active, &0 = inactive)
  *   out_keys             - Output: array of keys (caller must free)

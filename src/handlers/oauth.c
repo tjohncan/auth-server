@@ -29,8 +29,7 @@ static void cleanse_free(char *s) {
     }
 }
 
-/* Token sizes (before base64url encoding) */
-#define ACCESS_TOKEN_BYTES 32   /* 256 bits */
+/* Before base64url encoding */
 #define REFRESH_TOKEN_BYTES 32  /* 256 bits */
 
 /* Authorization code TTL (per OAuth2 spec: short-lived, 60-90 seconds) */

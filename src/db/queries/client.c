@@ -1799,33 +1799,11 @@ int client_key_create(db_handle_t *db,
                       long long user_account_pin,
                       long long organization_key_pin,
                       const unsigned char *client_id,
+                      const unsigned char *key_id,
                       const char *secret,
-                      const char *note,
-                      unsigned char *out_key_id) {
-    if (!out_key_id) {
-        log_error("Invalid arguments to client_key_create");
-        return -1;
-    }
-    unsigned char key_id[16];
-    if (crypto_random_bytes(key_id, sizeof(key_id)) != 0) {
-        log_error("Failed to generate key_id");
-        return -1;
-    }
-    int rc = client_key_create_with_id(db, user_account_pin, organization_key_pin, client_id,
-                                       key_id, secret, note);
-    if (rc == 0) memcpy(out_key_id, key_id, 16);
-    return rc;
-}
-
-int client_key_create_with_id(db_handle_t *db,
-                              long long user_account_pin,
-                              long long organization_key_pin,
-                              const unsigned char *client_id,
-                              const unsigned char *key_id,
-                              const char *secret,
-                              const char *note) {
+                      const char *note) {
     if (!db || !client_id || !key_id || !secret) {
-        log_error("Invalid arguments to client_key_create_with_id");
+        log_error("Invalid arguments to client_key_create");
         return -1;
     }
 
