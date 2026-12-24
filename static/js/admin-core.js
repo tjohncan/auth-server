@@ -69,12 +69,13 @@ function createCopyButton(textToCopy) {
     return btn;
 }
 
-/* Lazy load QR code library only when needed for MFA enrollment */
+/* Lazy load QR code library only when needed for MFA enrollment. The page names the file,
+ * not this script: only a page's links are given the version of what they load (static.c) */
 function ensureQRCodeLoaded() {
     return new Promise((resolve, reject) => {
         if (window.QRCode) { resolve(); return; }
         const script = document.createElement('script');
-        script.src = '/js/qrcode.js';
+        script.src = document.body.dataset.qrcode;
         script.onload = () => resolve();
         script.onerror = () => reject(new Error('Failed to load QR code library'));
         document.head.appendChild(script);
