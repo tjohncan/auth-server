@@ -2920,7 +2920,10 @@ Get management UI client setups available to current user.
 ```
 
 **Notes**:
-- Returns organizations where user has client access (via client_user or universal clients)
+- Returns the universal clients, first, and those the user is linked to in an organization they
+  administer. A link alone isn't enough: any organization can point a client at the console and
+  link any user to it, and that mustn't change what the user finds at `/admin`. The link still
+  signs them in to that client
 - Filters by matching callback_url and api_url (exact match)
 - Used by management UI to show organization picker
 - Empty array if user has no accessible clients with matching URLs

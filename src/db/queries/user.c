@@ -729,17 +729,23 @@ int user_get_management_ui_setups(db_handle_t *db, long long user_account_pin,
         return -1;
     }
 
+    /* A client that isn't universal counts for an admin of its organization alone: any
+       organization can point a client at the console and link any user to it, and that
+       mustn't put it, or a page of them, between other users and the real one. Both are
+       asked by the pair, which client_user's index and organization_admin's are on:
+       joined by the user alone, client_user was read whole. */
     const char *sql =
         "SELECT DISTINCT "
         "  D.code_name, D.display_name, "
         "  C.id, C.code_name, C.display_name, "
-        "  F.address "
+        "  F.address, C.is_universal "
         "FROM " TBL_USER_ACCOUNT " A "
-        /* Asked by the pair, which client_user's index is on: joined by the user alone,
-           it was read whole */
         "JOIN " TBL_CLIENT " C ON C.is_universal = " BOOL_TRUE " "
-        "  OR EXISTS (SELECT 1 FROM " TBL_CLIENT_USER " B "
-        "             WHERE B.client_pin = C.pin AND B.user_account_pin = A.pin) "
+        "  OR (EXISTS (SELECT 1 FROM " TBL_CLIENT_USER " B "
+        "              WHERE B.client_pin = C.pin AND B.user_account_pin = A.pin) "
+        "      AND EXISTS (SELECT 1 FROM " TBL_ORGANIZATION_ADMIN " H "
+        "                  WHERE H.organization_pin = C.organization_pin "
+        "                  AND H.user_account_pin = A.pin)) "
         "JOIN " TBL_ORGANIZATION " D ON C.organization_pin = D.pin "
         "JOIN " TBL_CLIENT_RESOURCE_SERVER " E ON C.pin = E.client_pin "
         "JOIN " TBL_RESOURCE_SERVER " F ON E.resource_server_pin = F.pin "
@@ -751,7 +757,7 @@ int user_get_management_ui_setups(db_handle_t *db, long long user_account_pin,
         "  AND F.is_active = " BOOL_TRUE " "
         "  AND G.redirect_uri = " P"2 "
         "  AND F.address = " P"3 "
-        "ORDER BY D.code_name ASC, C.code_name ASC "
+        "ORDER BY C.is_universal DESC, D.code_name ASC, C.code_name ASC "
         "LIMIT " P"4 OFFSET " P"5";
 
     db_stmt_t *stmt = NULL;

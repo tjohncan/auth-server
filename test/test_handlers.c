@@ -5112,6 +5112,31 @@ static int test_unlinked_code(void) {
              off, on, status);
     }
     printf("✓ a code taken before an unlink doesn't exchange once the user is linked again\n");
+
+    /* The console offers a client pointed at it to the admins of the client's organization.
+       To anyone else an organization has linked to it, it isn't there: a page of them would
+       hide the real console. The client's resource server stands for the console's API. */
+    char target[400], callback[256], admin_id[33];
+    str_url_encode(callback, sizeof(callback), redirect);
+    snprintf(target, sizeof(target), "/api/user/management-setups?callback_url=%s"
+             "&api_url=https%%3A%%2F%%2Fprov.example", callback);
+    r = request("GET", "/api/user/profile", g_admin_cookie, NULL, NULL, NULL);
+    int known = field(&r, "user_id", admin_id, sizeof(admin_id)) == 0;
+    reply_free(&r);
+    if (!known || client_user("POST", client, admin_id) != 200) {
+        FAIL("could not link the organization's admin to the client");
+    }
+    int offered[2];
+    for (int i = 0; i < 2; i++) {
+        r = request("GET", target, i ? g_admin_cookie : cookie, NULL, NULL, NULL);
+        offered[i] = r.status != 200 ? -r.status : strstr(r.body, client) != NULL;
+        reply_free(&r);
+    }
+    if (offered[0] != 0 || offered[1] != 1) {
+        FAIL("a console client was offered to a linked user (%d), and to a linked admin (%d)",
+             offered[0], offered[1]);
+    }
+    printf("✓ a client pointed at the console is offered to its organization's admins alone\n");
     return 0;
 }
 

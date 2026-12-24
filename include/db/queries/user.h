@@ -177,12 +177,15 @@ typedef struct {
  * Get management UI setups for user
  *
  * Returns valid management UI configurations that:
- * - User has client access for (via client_user table or client.is_universal)
+ * - Are open to the user: the client is universal, or the user is linked to it
+ *   (client_user) and administers its organization. Linking takes only a resource
+ *   server's key, so a link alone would let any organization add its own to anyone's
  * - Have active org, client, and resource server
  * - Client redirect_uri matches the provided callback URL (exact match)
  * - Resource server address matches the provided API URL (exact match)
  *
- * Results ordered by: org_code_name ASC, client_code_name ASC (stable pagination)
+ * Results ordered by: universal clients first, then org_code_name ASC,
+ * client_code_name ASC (stable pagination)
  *
  * Parameters:
  *   db                - Database handle
