@@ -138,7 +138,7 @@ const tokens = await client.handleCallback();
 }
 ```
 
-**Throws:** Error if authorization failed or parameters invalid, or if the response doesn't name the server's issuer (`iss`, RFC 9207). The server names itself in every authorization response, so one naming another issuer, or none, was carried in from elsewhere (a mix-up), and its code, or its error, isn't the server's
+**Throws:** Error if authorization failed or parameters invalid, or if the response doesn't name the server's issuer (`iss`, RFC 9207). The server names itself in every authorization response, so one naming another issuer, or none, was carried in from elsewhere (a mix-up), and its code, or its error, isn't the server's. The server's own error (`OAuth error: ...`) is reported only for a sign-in this tab started, by its `state`, so a link someone else wrote can't put words on your callback page
 
 ---
 

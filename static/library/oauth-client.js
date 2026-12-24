@@ -197,14 +197,8 @@ class OAuthClient {
                             `not ${this.issuer} - possible mix-up attack`);
         }
 
-        // Check for OAuth errors
-        if (error) {
-            const errorDesc = params.get('error_description') || 'Authorization failed';
-            throw new Error(`OAuth error: ${error} - ${errorDesc}`);
-        }
-
-        if (!code || !state) {
-            throw new Error('Missing code or state parameter');
+        if (!state) {
+            throw new Error('Missing state parameter');
         }
 
         /* state is "<clientId>.<random>". Split on the first dot only: the client_id is
@@ -226,6 +220,17 @@ class OAuthClient {
         const storedRandom = sessionStorage.getItem(`state_${this.clientId}`);
         if (!storedRandom || stateRandom !== storedRandom) {
             throw new Error('State validation failed - possible CSRF attack');
+        }
+
+        /* The server's refusal, read once state shows it answers a sign-in this tab started:
+         * anyone can write a link with an error in it, and apps show the message */
+        if (error) {
+            const errorDesc = params.get('error_description') || 'Authorization failed';
+            throw new Error(`OAuth error: ${error} - ${errorDesc}`);
+        }
+
+        if (!code) {
+            throw new Error('Missing code parameter');
         }
 
         // Clean up stored state
