@@ -289,10 +289,10 @@ start instead). Set but empty, a variable counts as unset, which is how docker-c
 `${VAR:-}` passes one the host didn't set; a text setting is the exception, taking empty as its
 value (an empty `AUTH_ADMIN_SOCKET` means no socket). A text variable is taken as it is, spaces
 included, since a secret's spaces are its own; `AUTH_SERVER_HOST` is the exception, trimmed as
-the file trims every value. A `server_host` that's empty, or more than a host and a port
-(`https://auth.example.com`, say), from the file or `AUTH_SERVER_HOST`, refuses the start: the
-server's public address is built from it. So does an empty `db_path` with
-SQLite, which would otherwise open a temporary database.
+the file trims every value. A `server_host` that isn't what a browser shows after `https://`
+(empty, `https://auth.example.com`, `Auth.Example.com`, `auth.example.com:443`), from the file or
+`AUTH_SERVER_HOST`, refuses the start: the server's public address is built from it. So does an
+empty `db_path` with SQLite, which would otherwise open a temporary database.
 
 | Environment Variable  | auth.conf key    | Description              | Default        |
 |-----------------------|------------------|--------------------------|----------------|

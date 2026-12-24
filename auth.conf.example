@@ -8,10 +8,10 @@ log_level = info
 # log_level_env = MY_LOG_LEVEL
 
 # Public identity of this server — used to build URLs (JWT `iss` claim, email links,
-# TOTP issuer). localhost means http://localhost:<server_port>, reached directly; any
-# other name means https://<name>, through a TLS proxy on the default port. Empty, or more
-# than a host and a :port (https://... or a path), here or in AUTH_SERVER_HOST, refuses the
-# start.
+# TOTP issuer). localhost, alone, means http://localhost:<server_port>, reached directly;
+# any other name means https://<name>, through a TLS proxy. Write it as a browser shows it
+# after https://: in lower case, and with a :port only if the proxy's isn't 443. Anything
+# else, or nothing, here or in AUTH_SERVER_HOST, refuses the start.
 # This is NOT a bind address: the server always listens on all interfaces, so that
 # an edge proxy or load balancer on another host can reach it. Firewall the port;
 # do not rely on this setting to restrict access.

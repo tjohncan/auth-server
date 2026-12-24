@@ -1244,22 +1244,25 @@ static void apply_env_overrides(config_t *config) {
     }
 }
 
-/* Whether text is what follows "https://" in an address: a host name, an IPv4 address or an
- * IPv6 one in brackets, and a :port after it if there is one */
-static int is_url_host(const char *text) {
+/* Whether text is what a browser has after "https://" in an origin: a host name or an IPv4
+ * address, in lower case, or an IPv6 one in brackets, and a :port unless it's 443, which a
+ * browser leaves out. The issuer, and the console's redirect URI and API address that
+ * bootstrap stores, are compared with what browsers send, character by character. */
+static int is_origin_host(const char *text) {
+    static const char word[] = "abcdefghijklmnopqrstuvwxyz0123456789";
     const char *end;
     if (text[0] == '[') {
-        end = text + 1 + strspn(text + 1, "0123456789abcdefABCDEF:.");
+        end = text + 1 + strspn(text + 1, "0123456789abcdef:.");
         if (end == text + 1 || *end++ != ']') return 0;
     } else {
-        end = text + strspn(text, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                                  "0123456789.-_");
-        if (end == text) return 0;
+        end = text + strspn(text, "abcdefghijklmnopqrstuvwxyz0123456789.-_");
+        if (text + strcspn(text, word) >= end) return 0;  /* only dots and dashes */
     }
     if (*end == ':') {
         const char *port = end + 1;
         end = port + strspn(port, "0123456789");
-        if (end == port) return 0;
+        long number = end - port <= 5 ? strtol(port, NULL, 10) : 0;
+        if (*port == '0' || number < 1 || number > 65535 || number == 443) return 0;
     }
     return *end == '\0';
 }
@@ -1268,9 +1271,10 @@ static int is_url_host(const char *text) {
  * Derive public_base_url (see config.h) once host and port are final. localhost
  * is a development setup reached directly, so http and the listen port; any other
  * host is reached through the TLS-terminating proxy, on the default port. A host that's
- * empty, or an address in full, refuses the start: token issuers, links in emails and the
- * console's addresses (stored at bootstrap, for good) would all be "https://", or
- * "https://https://auth.example.com".
+ * empty, an address in full, or spelled as no browser spells it refuses the start: token
+ * issuers, links in emails and the console's addresses (stored at bootstrap, for good) would
+ * all be "https://", "https://https://auth.example.com", or an address nobody's browser is
+ * ever at. So does localhost with a port: it's server_port's to give, and http.
  */
 static int set_public_base_url(config_t *config) {
     if (config->host[0] == '\0') {
@@ -1279,9 +1283,10 @@ static int set_public_base_url(config_t *config) {
                   config->server_host_env ? config->server_host_env : "AUTH_SERVER_HOST");
         return -1;
     }
-    if (!is_url_host(config->host)) {
-        log_error("server_host is '%s': it takes a host name alone, such as auth.example.com, "
-                  "without https:// or a path (a :port may follow it)", config->host);
+    if (!is_origin_host(config->host) || strncmp(config->host, "localhost:", 10) == 0) {
+        log_error("server_host is '%s': write what a browser shows after https://, such as "
+                  "auth.example.com, in lower case, without a path, and with a :port only if it "
+                  "isn't 443. localhost goes alone: server_port gives its port", config->host);
         return -1;
     }
     size_t size = sizeof(config->public_base_url);
