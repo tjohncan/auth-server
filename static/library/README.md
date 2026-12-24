@@ -140,6 +140,8 @@ const tokens = await client.handleCallback();
 
 **Throws:** Error if authorization failed or parameters invalid, or if the response doesn't name the server's issuer (`iss`, RFC 9207). The server names itself in every authorization response, so one naming another issuer, or none, was carried in from elsewhere (a mix-up), and its code, or its error, isn't the server's. The server's own error (`OAuth error: ...`) is reported only for a sign-in this tab started, by its `state`, so a link someone else wrote can't put words on your callback page
 
+**In another tab:** a sign-in finishes in the tab that started it, which holds its state and PKCE verifier (`sessionStorage`). A link from an email opens in another tab, so there `handleCallback()` throws "This sign-in isn't the one this tab started". By then the user is signed in to the auth server, so calling `authorize()` again goes straight through, with no password. If your users sign in by emailed links, offer them that beside the message
+
 ---
 
 #### `startAutoRefresh()`

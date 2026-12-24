@@ -219,7 +219,10 @@ class OAuthClient {
         // Validate random value matches stored value
         const storedRandom = sessionStorage.getItem(`state_${this.clientId}`);
         if (!storedRandom || stateRandom !== storedRandom) {
-            throw new Error('State validation failed - possible CSRF attack');
+            /* A forged response, or the user's own in another tab, as an emailed sign-in link
+             * opens: this storage is each tab's own */
+            throw new Error("This sign-in isn't the one this tab started (its state doesn't match). " +
+                            'Sign in again from the app.');
         }
 
         /* The server's refusal, read once state shows it answers a sign-in this tab started:

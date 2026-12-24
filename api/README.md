@@ -3277,7 +3277,9 @@ authorization request for their client, under their PKCE challenge. So the link 
 `return_to` only in the browser that asked for it, which the request marks with a
 `__Host-passwordless-return` cookie holding the `return_to`'s SHA-256. Opened anywhere else,
 the link signs in and goes to `/`. An app's sign-in can't finish in another browser anyway:
-the app's state and PKCE verifier are in the one that started it.
+the app's state and PKCE verifier are in the one that started it. The bundled library keeps them
+in the tab that started it, so in the tab a link opens, an app that uses the library asks the user
+to sign in again, which goes straight through.
 
 ---
 
