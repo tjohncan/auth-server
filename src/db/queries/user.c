@@ -1712,14 +1712,15 @@ int user_change_username(db_handle_t *db, long long user_account_pin,
  * The outcome of the INSERT behind an emailed link, whose RETURNING gives the account's own
  * address, sealed. That's where the link goes, and not to the address as the request spelled
  * it: accounts are found whatever the case, but the part before the @ has one, and a host
- * that keeps to it can have another person's mailbox at the other spelling.
+ * that keeps to it can have another person's mailbox at the other spelling. out_email is
+ * NULL for a link that names no address, an invitation handed back to who asked for it.
  *
  * Returns: 0 with the address, 1 if nothing was inserted, -1 on error. Finalizes stmt.
  */
-static int link_inserted(db_stmt_t *stmt, char out_email[USER_EMAIL_SIZE]) {
+static int link_inserted(db_stmt_t *stmt, char *out_email) {
     int rc = db_step(stmt);
-    const char *sealed = rc == DB_ROW ? db_column_text(stmt, 0) : NULL;
-    int opened = sealed ? decrypt_field(sealed, out_email, USER_EMAIL_SIZE) : -1;
+    const char *sealed = rc == DB_ROW && out_email ? db_column_text(stmt, 0) : NULL;
+    int opened = !out_email ? 0 : sealed ? decrypt_field(sealed, out_email, USER_EMAIL_SIZE) : -1;
     db_finalize(stmt);
     if (rc == DB_DONE) return 1;
     if (rc != DB_ROW) {
@@ -2850,8 +2851,9 @@ int user_create_invitation_token(db_handle_t *db,
                                   long long user_email_pin,
                                   int ttl_seconds,
                                   const char *source_ip,
-                                  char *out_token) {
-    if (!db || !out_token) {
+                                  char *out_token,
+                                  char out_email[USER_EMAIL_SIZE]) {
+    if (!db || !out_token || (user_email_pin > 0 && !out_email)) {
         log_error("Invalid arguments to user_create_invitation_token");
         return -1;
     }
@@ -2900,7 +2902,7 @@ int user_create_invitation_token(db_handle_t *db,
             "AND T.issued_at > " SECONDS_AGO("3600") " "
             "LIMIT 1 OFFSET 4"
         ") "
-        "RETURNING id";
+        "RETURNING (SELECT E.email_address FROM " TBL_USER_EMAIL " E WHERE E.pin = user_email_pin)";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -2920,19 +2922,10 @@ int user_create_invitation_token(db_handle_t *db,
     db_bind_int(stmt, 5, ttl_seconds);
     db_bind_text_or_null(stmt, 6, source_ip);
 
-    int rc = db_step(stmt);
-    db_finalize(stmt);
-
-    if (rc != DB_ROW) {
-        OPENSSL_cleanse(token, sizeof(token));
-        if (rc == DB_DONE) return 1;  /* Five already this hour */
-        log_error("Failed to insert invitation token");
-        return -1;
-    }
-
-    memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
+    int result = link_inserted(stmt, user_email_pin > 0 ? out_email : NULL);  /* 1: five already */
+    if (result == 0) memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
     OPENSSL_cleanse(token, sizeof(token));
-    return 0;
+    return result;
 }
 
 int user_void_earlier_invitations(db_handle_t *db, const char *token) {

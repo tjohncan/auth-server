@@ -98,8 +98,8 @@ int rs_handler_provision_user(db_handle_t *db, long long rs_pin,
            one back. A 1 is the hourly limit, and means no invitation this time. */
         if (invite_again && match.is_active &&
             user_create_invitation_token(db, match.user_account_pin, pending_email_pin,
-                                         invitation_ttl, source_ip,
-                                         out_info->invitation_token) == -1) {
+                                         invitation_ttl, source_ip, out_info->invitation_token,
+                                         out_info->invitation_email) == -1) {
             return -1;
         }
         return 0;
@@ -152,8 +152,8 @@ int rs_handler_provision_user(db_handle_t *db, long long rs_pin,
     int made = user_create_no_password(db, username, email, &user_pin, out_info->user_id, &email_pin);
     if (made == 0) {
         made = user_create_invitation_token(db, user_pin, by_email ? email_pin : 0,
-                                            invitation_ttl, source_ip,
-                                            out_info->invitation_token);
+                                            invitation_ttl, source_ip, out_info->invitation_token,
+                                            out_info->invitation_email);
     }
     if (made == 0 && db_execute_trusted(db, "COMMIT") != 0) made = -1;
     if (made != 0) {

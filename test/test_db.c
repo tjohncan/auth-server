@@ -3093,7 +3093,7 @@ static int test_deactivation_revokes(const config_t *config) {
             "          datetime('now', '+10 minutes'));",
             u + 1, u + 1, reset_hash, u + 1, pwless_hash);
         if (db_execute_direct(sdb, sql) != 0 ||
-            user_create_invitation_token(sdb, u + 1, 0, 3600, NULL, invites[u]) != 0) {
+            user_create_invitation_token(sdb, u + 1, 0, 3600, NULL, invites[u], NULL) != 0) {
             log_error("Revocation: could not create the emailed links");
             goto done;
         }
@@ -3685,13 +3685,13 @@ static int test_single_use(const config_t *config) {
 
     /* 2. An invitation, the same */
     char invite[64], expired_invite[64], expired_hash[SHA256_HEX_LENGTH], sql[256];
-    if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, invite) != 0 ||
+    if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, invite, NULL) != 0 ||
         user_consume_invitation_token(sdb, invite, "second password") != 0 ||
         stored_password(sdb, second, sizeof(second)) != 0 || strcmp(second, first) == 0) {
         log_error("Single-use: a good invitation didn't set the password");
         goto done;
     }
-    if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, expired_invite) != 0 ||
+    if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, expired_invite, NULL) != 0 ||
         crypto_sha256_hex(expired_invite, strlen(expired_invite),
                           expired_hash, sizeof(expired_hash)) != 0) {
         log_error("Single-use: could not create an invitation to expire");
@@ -3758,7 +3758,7 @@ static int test_single_use(const config_t *config) {
     const char *issued[4] = { "-1 hour", "-0 seconds", "-2 hours", "-2 hours" };
     for (int i = 0; i < 4; i++) {
         char invite_hash[SHA256_HEX_LENGTH];
-        if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, invites[i]) != 0 ||
+        if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, invites[i], NULL) != 0 ||
             crypto_sha256_hex(invites[i], strlen(invites[i]), invite_hash, sizeof(invite_hash)) != 0) {
             log_error("Single-use: could not create an invitation");
             goto done;
@@ -3791,7 +3791,7 @@ static int test_single_use(const config_t *config) {
     /* 3. A live link for an account that is inactive, flagged directly, so no
           sweep has voided the link: refused, and the password stays */
     char inactive_invite[64];
-    if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, inactive_invite) != 0 ||
+    if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, inactive_invite, NULL) != 0 ||
         db_execute_direct(sdb, "UPDATE user_account SET is_active = 0 WHERE pin = 1") != 0) {
         log_error("Single-use: could not set up the inactive account");
         goto done;

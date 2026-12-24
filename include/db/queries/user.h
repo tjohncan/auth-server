@@ -634,6 +634,8 @@ int user_address_invitations_capped(db_handle_t *db, const char *email);
  * Parameters:
  *   user_email_pin - Email PIN (0 for no email)
  *   out_token      - Output: token string (caller buffer, >= 44 bytes)
+ *   out_email      - Output: where to mail it, that address as the account has it, which
+ *                    accepting it verifies (may be NULL for no email, and is then left alone)
  *
  * Returns: 0 on success, 1 if five were issued in the last hour, to the
  *          account or the address, -1 on error
@@ -643,7 +645,8 @@ int user_create_invitation_token(db_handle_t *db,
                                   long long user_email_pin,
                                   int ttl_seconds,
                                   const char *source_ip,
-                                  char *out_token);
+                                  char *out_token,
+                                  char out_email[USER_EMAIL_SIZE]);
 
 /*
  * Void every unused invitation of the account this token invites that was

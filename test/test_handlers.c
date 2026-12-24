@@ -2515,7 +2515,7 @@ static int test_account_recovery(void) {
              user_id);
     if (query_text(sql, pin, sizeof(pin)) != 0 ||
         user_create_invitation_token(db_pool_get_connection(), atoll(pin), 0, 3600, NULL,
-                                     invite) != 0 ||
+                                     invite, NULL) != 0 ||
         crypto_sha256_hex("recovery-reset", 14, reset_hash, sizeof(reset_hash)) != 0) {
         FAIL("could not plant an invitation");
     }
@@ -4666,7 +4666,7 @@ static int test_password_length(void) {
              user_id);
     if (!created || query_text(sql, pin, sizeof(pin)) != 0 ||
         user_create_invitation_token(db_pool_get_connection(), atoll(pin), 0, 3600, NULL,
-                                     invite) != 0) {
+                                     invite, NULL) != 0) {
         FAIL("could not create the user and an invitation");
     }
 
@@ -5192,7 +5192,9 @@ static int test_provisioning(void) {
                               "issued_at = " SECONDS_BEFORE("issued_at", "2")) != 0) {
             FAIL("could not date the earlier invitations");
         }
-        r = provision(AS("pending"), "pending@example.com");
+        /* However it's spelled, the account is found, and the link goes to its own address:
+           accepting it verifies that one, and the other spelling can be someone else's mailbox */
+        r = provision(AS("pending"), i == 4 ? "PENDING@example.com" : "pending@example.com");
         if (!provisioned(&r, user, 0) ||
             invited(&r, "pending@example.com", tokens[i], sizeof(tokens[i])) != 0) {
             FAIL("provisioning a pending address again answered %d: %s", r.status, r.body);

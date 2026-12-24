@@ -229,7 +229,7 @@ HttpResponse *rs_provision_user_handler(const HttpRequest *req) {
                                                "URL", invite_url, NULL);
 
             int sent = body_text && body_html &&
-                       email_send(g_config, email, "Set up your account",
+                       email_send(g_config, info.invitation_email, "Set up your account",
                                   body_text, body_html) == 0;
             if (sent && user_void_earlier_invitations(auth.db, info.invitation_token) != 0) {
                 log_error("Invitation emailed, but the account's earlier ones are still valid");

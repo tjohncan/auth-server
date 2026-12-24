@@ -28,6 +28,8 @@ typedef struct {
     int email_count;
     int was_created;            /* 1 if user was newly created */
     char invitation_token[44];  /* Token string (empty if none was issued) */
+    char invitation_email[USER_EMAIL_SIZE];  /* The account's address to mail it to (empty for
+                                                one the resource server delivers) */
 } rs_user_info_t;
 
 /*
