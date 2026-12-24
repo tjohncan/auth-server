@@ -1139,8 +1139,10 @@ int event_loop_run(EventLoop *loop, RequestHandler handler, void *context) {
             break;
         }
 
-        /* Process each event */
-        for (int i = 0; i < n; i++) {
+        /* Process each event, until a stop. What's finished by then is sent below, and a
+         * request not begun is safe for its client to send again. Going on through the rest
+         * could outlast the time main gives a worker, and then nothing would be sent. */
+        for (int i = 0; i < n && loop->running; i++) {
             Listener *listener = NULL;
             for (int j = 0; j < listener_count && !listener; j++) {
                 if (events[i].data.ptr == &listeners[j]) listener = &listeners[j];
