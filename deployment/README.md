@@ -44,7 +44,8 @@ client by its /64:
   all its users from one address.
 
 A WAF in nginx's place needs the same. A backend that calls `/token` or the provisioning API for
-all its users, more than 10 times a second from one address, needs a wider limit there too.
+all its users, more than 10 times a second or 50 at once from one address, needs wider limits
+there too.
 
 This is a deliberate architectural choice: rate limiting at the infrastructure edge is simpler,
 more efficient, and easier to tune than application-level throttling. The server's job is

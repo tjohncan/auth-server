@@ -150,10 +150,12 @@ server {
         proxy_pass http://auth_backend;
     }
 
-    # Token checks by resource servers, each one address asking for all its users: a wide
-    # limit of its own in place of the general one (see nginx.conf).
+    # Token checks by resource servers, each one address asking for all its users: wide
+    # limits of its own in place of the general ones, on requests in progress too, or a burst
+    # would stop at the general 50 (see nginx.conf).
     location = /introspect {
         limit_req zone=introspect_limit burst=400 nodelay;
+        limit_conn introspect_conn 400;
         proxy_pass http://auth_backend;
     }
 
