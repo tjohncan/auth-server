@@ -820,7 +820,11 @@ HttpResponse *set_primary_email_handler(const HttpRequest *req) {
         return response_json_error(400, "Request body required");
     }
 
-    char *email = json_get_string(req->body, "email");
+    /* None, or null, clears the primary. A value of another kind is refused: taken as left
+       out, it would clear the one the caller meant to change. */
+    HttpResponse *bad = NULL;
+    char *email = read_text_field(req->body, "email", &bad);
+    if (bad) return bad;
 
     int result = user_set_primary_email(db, session.user_account_pin, email);
     free(email);  /* safe if NULL */

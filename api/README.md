@@ -2637,6 +2637,14 @@ Set or clear the primary email for the current user.
 
 **Error Responses**:
 
+- **400 Bad Request** (`email` is a number, say, or any other value that isn't text or null;
+  the primary stays as it is):
+```json
+{
+  "error": "email must be text"
+}
+```
+
 - **401 Unauthorized** (not authenticated):
 ```json
 {

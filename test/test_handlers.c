@@ -1633,6 +1633,35 @@ static int test_field_kinds(void) {
     reply_free(&r);
     if (!kept) FAIL("a refused update with display_name 12345 changed the client");
 
+    /* 4b. The primary address: null clears it, and a value of another kind, which would
+           otherwise count as null, doesn't */
+    if (db_execute_direct(db_pool_get_connection(),
+            "INSERT INTO " TBL_USER_EMAIL " (user_account_pin, email_address, email_hash, is_primary) "
+            "SELECT MIN(pin), 'x', 'kinds', " BOOL_TRUE " FROM " TBL_USER_ACCOUNT) != 0) {
+        FAIL("could not give the admin a primary address");
+    }
+    int answers[2];
+    char primaries[2][8];
+    for (int i = 0; i < 2; i++) {
+        r = post_json("/api/user/emails/set-primary", g_admin_cookie,
+                      i ? "{\"email\":null}" : "{\"email\":5}");
+        answers[i] = r.status;
+        reply_free(&r);
+        if (query_text("SELECT COUNT(*) FROM " TBL_USER_EMAIL " WHERE email_hash = 'kinds' "
+                       "AND is_primary = " BOOL_TRUE, primaries[i], sizeof(primaries[i])) != 0) {
+            FAIL("could not count the primary addresses");
+        }
+    }
+    if (db_execute_direct(db_pool_get_connection(),
+            "DELETE FROM " TBL_USER_EMAIL " WHERE email_hash = 'kinds'") != 0) {
+        FAIL("could not take the address away");
+    }
+    if (answers[0] != 400 || strcmp(primaries[0], "1") != 0 ||
+        answers[1] != 200 || strcmp(primaries[1], "0") != 0) {
+        FAIL("setting the primary address to 5 answered %d, leaving %s; to null, %d, leaving %s",
+             answers[0], primaries[0], answers[1], primaries[1]);
+    }
+
     /* 5. The admin listener's bodies too: an organization key's secret as a number,
           which a generated secret would otherwise stand in for */
     r = admin_port("POST", "/api/admin/organization-keys", NULL,
