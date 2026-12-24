@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -52,6 +53,10 @@
  * to grow to max_request_size, which is what that limit is for. */
 #define MAX_HEADER_BYTES 32768
 #define MAX_EPOLL_EVENTS 1024                       /* Process up to 1024 events per epoll_wait */
+
+/* How long a stop waits for a worker that's still in a request. With what main allows the
+ * cleaner, it's under the ten seconds Docker gives a container. */
+#define WORKER_STOP_SECONDS 5
 
 /* ============================================================================
  * Internal Structures
@@ -108,6 +113,7 @@ struct EventLoopPool {
     pthread_t *worker_threads;    /* Array of worker thread handles */
     EventLoop **event_loops;      /* One EventLoop per worker */
     atomic_bool failed;           /* A worker's loop couldn't run */
+    sem_t stopping;               /* Posted by a stop, which event_loop_pool_start waits for */
     int admin_fds[3];             /* The admin listener's sockets: a Unix one, and loopback
                                      TCP per family */
     int admin_fd_count;
@@ -644,8 +650,8 @@ void event_loop_destroy(EventLoop *loop) {
  * Supports both IPv4 and IPv6 connections (dual-stack).
  */
 static void handle_accept(EventLoop *loop, Listener *listener) {
-    /* Loop until no more connections to accept */
-    while (1) {
+    /* Loop until no more connections to accept, or a stop, which shuts the socket down */
+    while (loop->running) {
         struct sockaddr_storage client_addr;  /* Large enough for both IPv4 and IPv6 */
         socklen_t client_len = sizeof(client_addr);
 
@@ -654,7 +660,7 @@ static void handle_accept(EventLoop *loop, Listener *listener) {
         int client_fd = accept4(listener->fd, (struct sockaddr *)&client_addr, &client_len,
                                 SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (client_fd < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || !loop->running) {
                 /* No more connections to accept right now - this is normal */
                 return;
             }
@@ -1116,6 +1122,7 @@ int event_loop_run(EventLoop *loop, RequestHandler handler, void *context) {
 
     /* Track last timeout check to avoid excessive scanning under load */
     time_t last_timeout_check = time(NULL);
+    int rc = 0;
 
     /* Main loop */
     while (loop->running) {
@@ -1128,6 +1135,7 @@ int event_loop_run(EventLoop *loop, RequestHandler handler, void *context) {
                 continue;
             }
             log_error("epoll_wait() failed: %s", strerror(errno));
+            rc = -1;
             break;
         }
 
@@ -1176,7 +1184,7 @@ int event_loop_run(EventLoop *loop, RequestHandler handler, void *context) {
     }
 
     log_info("Event loop stopped");
-    return 0;
+    return rc;
 }
 
 /*
@@ -1215,7 +1223,7 @@ static void *worker_thread_func(void *arg) {
         loop->pool) {
         log_error("Worker %d couldn't run its event loop: stopping the server", loop->worker_index);
         atomic_store(&loop->pool->failed, true);
-        event_loop_pool_stop_signal_safe(loop->pool);
+        event_loop_pool_stop(loop->pool);
     }
 
     if (loop->config.on_worker_exit)
@@ -1296,8 +1304,8 @@ EventLoopPool *event_loop_pool_create(EventLoopConfig *config) {
        that can't be had stops the start: the admin listener's once for the
        process (127.0.0.1, and ::1 where the host has it), then each worker's
        public one, once no other process holds its port */
-    int failed = 0;
-    if (pool->config.admin_socket) {
+    int failed = sem_init(&pool->stopping, 0, 0) != 0;
+    if (pool->config.admin_socket && !failed) {
         int fd = create_unix_listen_socket(pool->config.admin_socket,
                                            pool->config.admin_socket_mode, pool->config.backlog);
         pool->admin_socket_path = fd >= 0 ? strdup(pool->config.admin_socket) : NULL;
@@ -1343,8 +1351,9 @@ EventLoopPool *event_loop_pool_create(EventLoopConfig *config) {
 /*
  * event_loop_pool_start - Start all workers
  */
-int event_loop_pool_start(EventLoopPool *pool) {
-    if (!pool) return -1;
+int event_loop_pool_start(EventLoopPool *pool, int *busy) {
+    if (!pool || !busy) return -1;
+    *busy = 0;
 
     log_info("Starting %d worker threads...", pool->num_workers);
 
@@ -1370,22 +1379,32 @@ int event_loop_pool_start(EventLoopPool *pool) {
 
     log_info("All workers started, listening on port %d", pool->config.port);
 
-    /* Wait for all workers to finish */
-    for (int i = 0; i < pool->num_workers; i++) {
-        pthread_join(pool->worker_threads[i], NULL);
+    /* Until a stop, from a signal, or from a worker that can't run */
+    while (sem_wait(&pool->stopping) != 0 && errno == EINTR) {
     }
 
-    log_info("All workers stopped");
+    /* A worker looks up between requests, and a request can wait: on PostgreSQL, for as long
+     * as someone's schema change holds a lock. The port is shut by now, so waiting it out
+     * would be an outage until Docker or systemd killed the process. */
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += WORKER_STOP_SECONDS;
+    for (int i = 0; i < pool->num_workers; i++) {
+        if (pthread_timedjoin_np(pool->worker_threads[i], NULL, &deadline) != 0) (*busy)++;
+    }
+    if (*busy > 0) {
+        log_warn("%d of %d workers are still in a request: leaving it to the database",
+                 *busy, pool->num_workers);
+    } else {
+        log_info("All workers stopped");
+    }
     return atomic_load(&pool->failed) ? -1 : 0;
 }
 
 /*
- * event_loop_pool_stop_signal_safe - Stop all workers (async-signal-safe)
- *
- * This version does NO logging and can be called from signal handlers.
- * It only sets boolean flags.
+ * event_loop_pool_stop - Stop all workers (async-signal-safe: no logging, no locks)
  */
-void event_loop_pool_stop_signal_safe(EventLoopPool *pool) {
+void event_loop_pool_stop(EventLoopPool *pool) {
     if (!pool) return;
 
     /* Signal each event loop to stop */
@@ -1394,16 +1413,20 @@ void event_loop_pool_stop_signal_safe(EventLoopPool *pool) {
             pool->event_loops[i]->running = 0;
         }
     }
-}
 
-/*
- * event_loop_pool_stop - Stop all workers
- */
-void event_loop_pool_stop(EventLoopPool *pool) {
-    if (!pool) return;
+    /* From here the kernel refuses connections, where a worker still in a request would leave
+     * them open and unanswered, and the workers waiting for one wake up. Not close(): that
+     * frees the descriptor's number while a worker may still use it. */
+    for (int i = 0; i < pool->num_workers; i++) {
+        if (pool->event_loops[i] && pool->event_loops[i]->public_fd >= 0) {
+            shutdown(pool->event_loops[i]->public_fd, SHUT_RDWR);
+        }
+    }
+    for (int i = 0; i < pool->admin_fd_count; i++) {
+        shutdown(pool->admin_fds[i], SHUT_RDWR);
+    }
 
-    log_info("Stopping event loop pool...");
-    event_loop_pool_stop_signal_safe(pool);
+    sem_post(&pool->stopping);
 }
 
 /*
@@ -1423,6 +1446,7 @@ void event_loop_pool_destroy(EventLoopPool *pool) {
         free(pool->admin_socket_path);
     }
 
+    sem_destroy(&pool->stopping);
     free(pool->worker_threads);
     free(pool->event_loops);
     free(pool);

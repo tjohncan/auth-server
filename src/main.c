@@ -50,9 +50,16 @@ static void worker_thread_cleanup(void) {
     signing_key_thread_cleanup();
 }
 
-static EventLoopPool * volatile global_pool = NULL;
+static _Atomic(EventLoopPool *) global_pool = NULL;
 static pthread_t cleaner_thread;
 static bool cleaner_started = false;
+
+/* Stop serving, once: whoever comes first (a signal, a worker, the cleaner) takes the pool,
+ * and main, which waits for the stop, frees it only after that. Safe in a signal handler. */
+static void stop_serving(void) {
+    EventLoopPool *pool = atomic_exchange(&global_pool, NULL);
+    if (pool) event_loop_pool_stop(pool);
+}
 
 /* ============================================================================
  * The instance lock (db/instance_lock.h): held shared while the server runs
@@ -100,7 +107,7 @@ static int hold_instance_lock(db_handle_t *db) {
         log_error("A maintenance run holds the database: this instance stops, since what it "
                   "serves with is being replaced. Start it after the run.");
         atomic_store(&g_lock_lost, true);
-        if (global_pool) event_loop_pool_stop((EventLoopPool *)global_pool);
+        stop_serving();
         return 1;
     }
     if (rc != 0) return -1;
@@ -121,7 +128,7 @@ static int hold_instance_lock(db_handle_t *db) {
                       "(after a PostgreSQL restart, say): this instance stops, since its field "
                       "keys are the old ones. Start it with the new encryption_key.");
             atomic_store(&g_lock_lost, true);
-            if (global_pool) event_loop_pool_stop((EventLoopPool *)global_pool);
+            stop_serving();
             return 1;
         }
         if (same != 1) return -1;
@@ -380,16 +387,14 @@ const config_t *g_config = NULL;
 /*
  * Signal handler for graceful shutdown
  *
- * IMPORTANT: Signal handlers must only call async-signal-safe functions.
- * event_loop_pool_stop_signal_safe() is safe - it only sets boolean flags.
+ * IMPORTANT: Signal handlers must only call async-signal-safe functions, and leave errno as
+ * it was.
  */
 static void signal_handler(int signum) {
     (void)signum;
-
-    /* Stop workers by setting their running flags to false */
-    if (global_pool) {
-        event_loop_pool_stop_signal_safe((EventLoopPool *)global_pool);
-    }
+    int saved = errno;
+    stop_serving();
+    errno = saved;
 }
 
 /*
@@ -1280,19 +1285,26 @@ int main(int argc, char **argv) {
     log_info("=======================================================");
 
     /* From here, a stop signal drains the workers */
-    global_pool = pool;
+    atomic_store(&global_pool, pool);
     handle_stop_signals(signal_handler);
 
     /* Start event loop (blocks until shutdown signal) */
-    int serve_rc = event_loop_pool_start(pool);
+    int busy = 0;
+    int serve_rc = event_loop_pool_start(pool, &busy);
+    int exit_code = (serve_rc != 0 || atomic_load(&g_lock_lost)) ? 1 : 0;
+
+    /* A worker still in a request uses all of this, so none of it is freed. Its connection
+       goes with the process, and what it was in is the database's to finish or undo whole. */
+    if (busy > 0) {
+        log_info("=== Auth Server Stopped ===");
+        _exit(exit_code);
+    }
 
     /* Cleanup */
     log_info("Shutting down...");
-    global_pool = NULL;
+    atomic_store(&global_pool, NULL);  /* where the workers failed to start, with no stop */
     event_loop_pool_destroy(pool);
     router_destroy(router);
-
-    int exit_code = (serve_rc != 0 || atomic_load(&g_lock_lost)) ? 1 : 0;
 
     /* Stop cleaner thread (if it was started). It looks up between statements, and one can
        last: a VACUUM of a big table, or a purge waiting on a lock someone else holds. The
