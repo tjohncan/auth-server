@@ -74,6 +74,7 @@ typedef struct {
     char *cookie;      /* "__Host-session=..." from Set-Cookie, if any */
     char *challenge;   /* WWW-Authenticate, if any */
     char *caching;     /* Cache-Control, if any */
+    int guards;        /* How many of the three security headers it has, as they should be */
     char *body;
 } Reply;
 
@@ -109,7 +110,9 @@ static Reply send_raw(const char *raw) {
         if (!r.location && strcasecmp(name, "Location") == 0) {
             r.location = str_dup(value);
         }
-        if (!r.cookie && strcasecmp(name, "Set-Cookie") == 0) {
+        /* Not a cookie without all four, so every sign-in here checks that it has them */
+        if (!r.cookie && strcasecmp(name, "Set-Cookie") == 0 &&
+            strstr(value, "; HttpOnly; Secure; SameSite=Lax; Path=/;")) {
             const char *semi = strchr(value, ';');
             r.cookie = semi ? strndup(value, (size_t)(semi - value)) : str_dup(value);
         }
@@ -119,6 +122,10 @@ static Reply send_raw(const char *raw) {
         if (!r.caching && strcasecmp(name, "Cache-Control") == 0) {
             r.caching = str_dup(value);
         }
+        r.guards += (strcasecmp(name, "Content-Security-Policy") == 0 &&
+                     strcmp(value, HTTP_RESPONSE_CSP) == 0) +
+                    (strcasecmp(name, "X-Frame-Options") == 0 && strcmp(value, "SAMEORIGIN") == 0) +
+                    (strcasecmp(name, "X-Content-Type-Options") == 0 && strcmp(value, "nosniff") == 0);
     }
     r.body = resp->body ? strndup(resp->body, resp->body_length) : str_dup("");
     http_response_free(resp);
@@ -358,7 +365,9 @@ static int test_page_files(void) {
     Reply r = request("GET", "/login", NULL, NULL, NULL, NULL);
     int links = versioned_links(r.body, &versioned, script, sizeof(script));
     int page = r.status == 200 && r.caching && strcmp(r.caching, "no-cache") == 0;
+    int guards = r.guards;
     reply_free(&r);
+    if (guards != 3) FAIL("the sign-in page has %d of the 3 security headers", guards);
     if (!page || links < 4 || versioned != links) {
         FAIL("the sign-in page may be kept (%d), or names versions for %d of its %d files",
              !page, versioned, links);
@@ -5581,7 +5590,9 @@ static int test_refusals(void) {
     printf("✓ /token wants the code's redirect URI, and a confidential client's key, not aged out\n");
 
     /* 3. What a live access token rests on, each taken away and given back: /introspect and
-          /userinfo both read it at every use */
+          /userinfo both read it at every use. And what else each stops: c a code, r a
+          refresh, l the resource server's own calls. */
+    static const char *const stops[8] = { "cr", "cr", "crl", "rl", "cr", "r", "r", "" };
     char fits[8][2][256];
     static const char *const without[8] = {
         "a deactivated client's token", "a deactivated user's token",
@@ -5610,16 +5621,26 @@ static int test_refusals(void) {
     }
     for (int i = 0; i < 8; i++) {
         int seen[2], answered[2];
+        char got[2][4] = { "", "" };
         for (int on = 0; on < 2; on++) {
             if (db_execute_direct(db, fits[i][on]) != 0) FAIL("could not make %s", without[i]);
             seen[on] = introspect_active(access, rs, rs_key, rs_secret);
             answered[on] = userinfo_status(access);
+            if (code_from(member, client, PKCE_CHALLENGE, code, sizeof(code)) == 0) strcat(got[on], "c");
+            snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&%s", rt, credentials);
+            r = post_form("/token", form);
+            if (r.status == 200 && field(&r, "refresh_token", rt, sizeof(rt)) == 0) strcat(got[on], "r");
+            reply_free(&r);
+            snprintf(json, sizeof(json), "{%s,\"username\":\"member\"}", g_rs_auth);
+            r = post_json("/api/rs/users/lookup", NULL, json);
+            if (r.status == 200) strcat(got[on], "l");
+            reply_free(&r);
         }
-        if (!told_apart(without[i], seen[0] != 1 && answered[0] == 401,
-                        seen[1] == 1 && answered[1] == 200)) return 1;
+        if (!told_apart(without[i], seen[0] != 1 && answered[0] == 401 && !strpbrk(got[0], stops[i]),
+                        seen[1] == 1 && answered[1] == 200 && strcmp(got[1], "crl") == 0)) return 1;
     }
     printf("✓ an access token ends with its client, user, organization, resource server, either "
-           "link, its grant, or its time\n");
+           "link, its grant, or its time, and so do new ones\n");
 
     /* 4. /revoke takes a client's own tokens alone: another's stay as they were */
     snprintf(form, sizeof(form), "token=%s&client_id=%s", access, g_ui_client);
@@ -5674,6 +5695,37 @@ static int test_refusals(void) {
     if (!told_apart("an address nobody verified", refused, allowed)) return 1;
     printf("✓ an unverified address signs no one in, and gets no reset link\n");
 
+    /* 5a. A new password wants the current one: a session someone left open isn't enough. Nor
+           is a link past its time. */
+    r = post_json("/api/user/password", member, "{\"current_password\":\"not the password\","
+                                                "\"new_password\":\"member password\"}");
+    refused = r.status == 401;
+    reply_free(&r);
+    r = post_json("/api/user/password", member, "{\"current_password\":\"member password\","
+                                                "\"new_password\":\"member password\"}");
+    allowed = r.status == 200;
+    reply_free(&r);
+    if (!told_apart("a password change without the current one", refused, allowed)) return 1;
+#ifdef EMAIL_SUPPORT
+    /* The change voided the link above, so this is another */
+    r = post_json("/request-password-reset", NULL, "{\"email\":\"member@example.com\"}");
+    reply_free(&r);
+    if (mail_token("member@example.com", token, sizeof(token)) != 0) FAIL("no reset link to age");
+    snprintf(form, sizeof(form), "token=%s&password=member+password", token);
+    for (int on = 0; on < 2; on++) {
+        if (db_execute_trusted(db, "UPDATE " TBL_PASSWORD_RESET_TOKEN " SET expected_expiry = %s "
+                                   "WHERE user_account_pin = %s",
+                               on ? INTERVAL_SECONDS("600") : SECONDS_AGO("60"), U) != 0) {
+            FAIL("could not date the reset link");
+        }
+        r = post_form("/reset-password", form);
+        *(on ? &allowed : &refused) = r.status == (on ? 200 : 400);
+        reply_free(&r);
+    }
+    if (!told_apart("a reset link past its time", refused, allowed)) return 1;
+#endif
+    printf("✓ a new password wants the current one, or a link in time\n");
+
     /* 5b. Twenty addresses to an account: nothing takes an unverified one away but its user */
     int held = 1;
     for (added = 200; added == 200 && held < 30; ) {
@@ -5687,12 +5739,23 @@ static int test_refusals(void) {
     printf("✓ an account takes twenty addresses, and no more\n");
 
 #ifdef EMAIL_SUPPORT
-    /* 6. A sign-in link's form posted from another site: login CSRF, the attacker's own
-          link signing this browser in as them */
+    /* 6. Sign-in links: for an account that has them on */
+    int mailed[2];
+    for (int on = 0; on < 2; on++) {
+        if (db_execute_trusted(db, "UPDATE " TBL_USER_ACCOUNT " SET allow_passwordless_login = %s "
+                                   "WHERE pin = %s", on ? BOOL_TRUE : BOOL_FALSE, U) != 0) {
+            FAIL("could not switch sign-in links");
+        }
+        r = post_json("/request-passwordless-login", NULL, "{\"email\":\"member@example.com\"}");
+        reply_free(&r);
+        mailed[on] = on ? mail_token("member@example.com", token, sizeof(token)) == 0 : !mail_none();
+    }
+    if (!told_apart("a sign-in link for an account that has them off", !mailed[0], mailed[1])) return 1;
+
+    /* One's form posted from another site is login CSRF, the attacker's own link signing
+       this browser in as them; and one past its time is no link */
     char link_hash[SHA256_HEX_LENGTH];
     if (crypto_sha256_hex("another-site", 12, link_hash, sizeof(link_hash)) != 0 ||
-        db_execute_trusted(db, "UPDATE " TBL_USER_ACCOUNT " SET allow_passwordless_login = "
-                               BOOL_TRUE " WHERE pin = %s", U) != 0 ||
         db_execute_trusted(db, "INSERT INTO " TBL_PASSWORDLESS_LOGIN_TOKEN " (id, user_account_pin, "
                                "token, email_address, issued_at, expected_expiry) VALUES (" NEW_ID
                                ", %s, '%s', 'member@example.com', " NOW ", " INTERVAL_SECONDS("600") ")",
@@ -5704,11 +5767,20 @@ static int test_refusals(void) {
                 "application/x-www-form-urlencoded", "token=another-site");
     refused = r.status == 403 && !r.cookie;
     reply_free(&r);
-    r = post_form("/passwordless-login", "token=another-site");
-    allowed = r.status == 200 && r.cookie;
-    reply_free(&r);
-    if (!told_apart("a sign-in link's form, from another site", refused, allowed)) return 1;
-    printf("✓ a sign-in link's form is refused from another site\n");
+    int late = 0;
+    for (int on = 0; on < 2; on++) {
+        if (db_execute_trusted(db, "UPDATE " TBL_PASSWORDLESS_LOGIN_TOKEN " SET expected_expiry = %s "
+                                   "WHERE token = '%s'",
+                               on ? INTERVAL_SECONDS("600") : SECONDS_AGO("60"), link_hash) != 0) {
+            FAIL("could not date the sign-in link");
+        }
+        r = post_form("/passwordless-login", "token=another-site");
+        *(on ? &allowed : &late) = on ? r.status == 200 && r.cookie : r.status == 400 && !r.cookie;
+        reply_free(&r);
+    }
+    if (!told_apart("a sign-in link's form, from another site", refused, allowed) ||
+        !told_apart("a sign-in link past its time", late, allowed)) return 1;
+    printf("✓ a sign-in link is for an account that has them on, in time, and from its own form\n");
 #endif
 
     /* 7. Provisioning needs the resource server's switch */
@@ -5739,8 +5811,15 @@ static int test_refusals(void) {
         reply_free(&r);
         if (!told_apart(i ? "another organization's admin, revoking a resource server's key"
                           : "another organization's admin, revoking a client's key", refused, allowed)) return 1;
+        /* Revoked, it opens nothing: it did in 3 */
+        snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&%s", rt, credentials);
+        snprintf(json, sizeof(json), "{%s,\"username\":\"member\"}", g_rs_auth);
+        r = i ? post_json("/api/rs/users/lookup", NULL, json) : post_form("/token", form);
+        int opened = r.status;
+        reply_free(&r);
+        if (opened != 401) FAIL("a revoked key of %s answered %d", kinds[i][0], opened);
     }
-    printf("✓ another organization's admin can't revoke its keys\n");
+    printf("✓ another organization's admin can't revoke its keys, and a revoked one opens nothing\n");
 
     return 0;
 }
