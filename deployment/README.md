@@ -269,11 +269,13 @@ without them opens with no complaint. SQLite makes a whole one, server running o
 server's user or root, and with `docker compose` on the host, since the image has no `sqlite3`:
 
 ```bash
-sqlite3 data/auth.db ".backup 'auth-backup.db'" && chmod 600 auth-backup.db
+(umask 077 && sqlite3 data/auth.db ".backup 'data/auth-backup.db'")
 ```
 
-Or stop the server and copy `data/auth.db`, with `data/auth.db-wal` if it's still there, as it is
-after a stop that wasn't clean.
+It holds every account, so the umask closes it to other users from its first byte, and `data/` is
+closed to them and ignored by git. Then move it to another host, where it's a backup. Or stop
+the server and copy `data/auth.db`, with `data/auth.db-wal` if it's still there, as it is after a
+stop that wasn't clean.
 
 **PostgreSQL**: `pg_dump`, or the provider's snapshots.
 

@@ -1769,6 +1769,11 @@ OAuth2 authorization endpoint (RFC 6749 Section 3.1). Initiates authorization co
 | code_challenge        | string        | Yes         | PKCE challenge (required for all authorization_code clients) |
 | code_challenge_method | string        | Yes         | Must be "S256"                                               |
 
+A user who has to sign in first, or finish MFA, is sent to a page that comes back to this
+request, so for them all of it has to fit too: its path and query, as sent, at most 2047
+characters, and 4095 once encoded again. A longer one is `invalid_request`, which someone testing
+while signed in won't see. A `state` in base64url fits at its full length; one of JSON may not.
+
 **Prerequisites**:
 - User must be authenticated (valid session cookie)
 - Client must be registered and active
