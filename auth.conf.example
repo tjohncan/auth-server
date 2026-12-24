@@ -17,6 +17,8 @@ log_level = info
 # do not rely on this setting to restrict access.
 server_host = localhost
 server_port = 8080
+# 0: one for each core of the host. A container's CPU limit doesn't change that, so under one
+# set the number, and allow 64 MiB of memory for each: a password's hash takes that much.
 server_workers = 0
 
 # The localhost-only admin API (bootstrap, users, organizations, org keys) listens on a

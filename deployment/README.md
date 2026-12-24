@@ -443,6 +443,11 @@ services:
           cpus: '0.5'
 ```
 
+With a `cpus` limit, set `server_workers` in `auth.conf` to match, 2 here. Left at 0, it's one
+for each core of the host, whatever the container may use, and each can be hashing a password at
+once, in 64 MiB: on a host with 16 cores or more, a burst of sign-ins could take the whole of
+that 1G, and the kernel would kill the server.
+
 ## Building the Image
 
 ```bash
