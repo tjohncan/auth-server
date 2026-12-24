@@ -292,7 +292,11 @@ class OAuthClient {
      */
     storeTokens(tokens) {
         this._loggedOut = false;
-        this._tokenStorage.setItem(this.tokenKey, JSON.stringify(tokens));
+        /* Always later than those it replaces, whatever the clock has done: tabs tell by it
+         * whose tokens are the newest (_newestTokens) */
+        const replaced = this.getTokens();
+        const stored_at = Math.max(Date.now(), ((replaced && replaced.stored_at) || 0) + 1);
+        this._tokenStorage.setItem(this.tokenKey, JSON.stringify({ ...tokens, stored_at }));
     }
 
     /**
@@ -500,7 +504,7 @@ class OAuthClient {
          * answered or this one is gone. Set with no await since the check above, so two calls
          * in this tab can't both get here. */
         this._refreshPromise = navigator.locks.request(this._lockName, async () => {
-            const tokens = this.getTokens();
+            const tokens = await this._newestTokens();
             if (!tokens || !tokens.refresh_token) {
                 this._handleSessionExpired();
                 throw new Error('Session expired (cleared by another tab)');
@@ -510,13 +514,63 @@ class OAuthClient {
                 this._scheduleRefresh(tokens);
                 return tokens;
             }
-            return this._executeRefresh(tokens.refresh_token);
+            const refreshed = await this._executeRefresh(tokens.refresh_token);
+            await this._holdStoredAt();
+            return refreshed;
         });
         try {
             return await this._refreshPromise;
         } finally {
             this._refreshPromise = null;
         }
+    }
+
+    /**
+     * The stored tokens, once this tab's copy of storage has the newest. Called with the
+     * refresh lock held.
+     *
+     * Each tab reads storage from a copy of its own. Another tab's write reaches it by a road
+     * the lock can overtake, so a tab just given the lock could read, and send, the refresh
+     * token the last one has spent. That's why a tab that has refreshed holds a second lock,
+     * named for when it stored the new tokens (_holdStoredAt), before it gives up the first.
+     * The browser takes requests, releases and queries for locks in one order for every tab,
+     * so what's held here says whether this tab's copy is behind.
+     *
+     * @private
+     * @returns {Promise<Object|null>}
+     */
+    async _newestTokens() {
+        const mark = `${this._lockName}@`;
+        const { held } = await navigator.locks.query();
+        const newest = Math.max(0, ...held.filter((lock) => lock.name.startsWith(mark))
+            .map((lock) => Number(lock.name.slice(mark.length))));
+        for (let waited = 0; ; waited += 10) {
+            const tokens = this.getTokens();
+            if (!tokens || (tokens.stored_at || 0) >= newest) return tokens;
+            if (waited >= 5000) {
+                throw new Error('Tokens another tab refreshed have not reached this one — not clearing session');
+            }
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+    }
+
+    /**
+     * Tell the other tabs when the tokens now stored were stored, by a lock with that in its
+     * name (_newestTokens). Resolves once it's held, and it's held for half a minute, by when
+     * every copy of storage has them.
+     *
+     * @private
+     * @returns {Promise<void>}
+     */
+    _holdStoredAt() {
+        const tokens = this.getTokens();
+        if (!tokens) return Promise.resolve();
+        return new Promise((held) => {
+            navigator.locks.request(`${this._lockName}@${tokens.stored_at}`, () => {
+                held();
+                return new Promise((release) => setTimeout(release, 30000));
+            }).catch(held);  /* The page is going: its tokens are stored all the same */
+        });
     }
 
     /**

@@ -283,7 +283,7 @@ The auth server issues a new refresh token with each refresh response (token rot
 The library stores data in browser storage using these keys:
 
 **Token storage** (localStorage by default, configurable via `tokenStorage`):
-- `tokens_{clientId}` - Access and refresh tokens with expiration
+- `tokens_{clientId}` - Access and refresh tokens with expiration, and when they were stored (`stored_at`), by which tabs tell whose are the newest
 
 **sessionStorage:**
 - `pkce_{clientId}` - PKCE code verifier (temporary, cleared after token exchange)
@@ -307,6 +307,6 @@ See `admin.html` and `callback.html` in this repository for a complete working e
 Requires browsers with:
 - ES6+ support (classes, async/await, arrow functions)
 - Web Crypto API (`crypto.subtle.digest`)
-- Web Locks API (`navigator.locks`), by which tabs take turns to refresh: Chrome and Edge 69, Firefox 96, Safari 15.4 or later. Like Web Crypto, it needs HTTPS, or `localhost`
+- Web Locks API (`navigator.locks`), by which tabs take turns to refresh: Chrome 69, Edge 79, Firefox 96, Safari 15.4 or later. Like Web Crypto, it needs HTTPS, or `localhost`
 - localStorage
 - TextEncoder
