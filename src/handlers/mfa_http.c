@@ -93,6 +93,12 @@ HttpResponse *mfa_totp_setup_handler(const HttpRequest *req) {
     if (rc != 0) {
         OPENSSL_cleanse(secret, sizeof(secret));
         OPENSSL_cleanse(qr_url, sizeof(qr_url));
+        if (rc == 1) {
+            char most[96];
+            snprintf(most, sizeof(most), "An account has %d MFA methods at most: remove one first",
+                     USER_MFA_METHODS_MAX);
+            return response_json_error(409, most);
+        }
         return response_json_error(500, "Failed to set up MFA");
     }
 

@@ -91,13 +91,13 @@ int mfa_totp_setup(db_handle_t *db,
 
     /* Create unconfirmed MFA method */
     unsigned char method_id[16];
-    if (mfa_method_create(db, user_account_pin, "TOTP", display_name,
-                          encrypted_secret, method_id) != 0) {
+    int created = mfa_method_create(db, user_account_pin, "TOTP", display_name,
+                                    encrypted_secret, method_id);
+    if (created != 0) {
         OPENSSL_cleanse(encrypted_secret, sizeof(encrypted_secret));
         OPENSSL_cleanse(secret, sizeof(secret));
         OPENSSL_cleanse(out_qr_url, qr_url_size);
-        log_error("Failed to create MFA method");
-        return -1;
+        return created;  /* logged */
     }
     OPENSSL_cleanse(encrypted_secret, sizeof(encrypted_secret));
 

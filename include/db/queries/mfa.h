@@ -29,7 +29,10 @@ typedef struct {
 /* Create new MFA method (always unconfirmed initially)
  * For TOTP: secret is base32-encoded random bytes
  * For SMS: secret is phone number
- * Returns: 0 on success, -1 on error */
+ * Up to USER_MFA_METHODS_MAX of them, unconfirmed ones included: nothing else limits
+ * the setups a user starts, and the list of them is read, and answered, whole.
+ * Returns: 0 on success, 1 if the account has its most already, -1 on error */
+#define USER_MFA_METHODS_MAX 10
 int mfa_method_create(db_handle_t *db,
                       long long user_account_pin,
                       const char *mfa_method,

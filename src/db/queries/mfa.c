@@ -38,11 +38,13 @@ int mfa_method_create(db_handle_t *db,
         return -1;
     }
 
-    /* Insert MFA method (is_confirmed defaults to 0) */
+    /* Insert MFA method (is_confirmed defaults to 0), up to the account's most */
     const char *sql =
         "INSERT INTO " TBL_USER_MFA " "
         "(id, user_account_pin, mfa_method, display_name, secret) "
-        "VALUES (" P"1, " P"2, " P"3, " P"4, " P"5)";
+        "SELECT " P"1, " P"2, " P"3, " P"4, " P"5 "
+        "WHERE (SELECT COUNT(*) FROM " TBL_USER_MFA " WHERE user_account_pin = " P"2) < " P"6 "
+        "RETURNING pin";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -55,11 +57,16 @@ int mfa_method_create(db_handle_t *db,
     db_bind_text(stmt, 3, mfa_method, -1);
     db_bind_text(stmt, 4, display_name, -1);
     db_bind_text(stmt, 5, secret, -1);
+    db_bind_int(stmt, 6, USER_MFA_METHODS_MAX);
 
     int rc = db_step(stmt);
     db_finalize(stmt);
 
-    if (rc != DB_DONE) {
+    if (rc == DB_DONE) {
+        log_info("MFA method not created: the account has its most already");
+        return 1;
+    }
+    if (rc != DB_ROW) {
         log_error("Failed to insert MFA method");
         return -1;
     }

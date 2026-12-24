@@ -2229,6 +2229,30 @@ static int test_mfa_daily_cap(void) {
     }
     printf("✓ five failed codes within a minute refuse a right one\n");
 
+    /* 7. Ten methods an account at most, one started and left unconfirmed included: nothing
+          else limits them, and the list of them is read whole */
+    int setups = 1;  /* the phone */
+    do {
+        r = post_json("/api/user/mfa/totp/setup", cookie, "{\"display_name\":\"spare\"}");
+        status = r.status;
+        if (status == 200 && field(&r, "method_id", method, sizeof(method)) != 0) status = -1;
+        reply_free(&r);
+    } while (status == 200 && ++setups < 20);
+    if (setups != 10 || status != 409) {
+        FAIL("an account got %d MFA methods, and then %d", setups, status);
+    }
+    snprintf(json, sizeof(json), "/api/user/mfa/methods?id=%s", method);
+    r = request("DELETE", json, cookie, NULL, NULL, NULL);
+    int gone = r.status;
+    reply_free(&r);
+    r = post_json("/api/user/mfa/totp/setup", cookie, "{\"display_name\":\"spare\"}");
+    status = r.status;
+    reply_free(&r);
+    if (gone != 200 || status != 200) {
+        FAIL("with one of ten removed (%d), a setup answered %d", gone, status);
+    }
+    printf("✓ an account has ten MFA methods at most, unconfirmed ones included\n");
+
     return 0;
 }
 

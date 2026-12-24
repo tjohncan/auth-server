@@ -34,7 +34,8 @@
  *   out_qr_url       - Output buffer for otpauth:// URL
  *   qr_url_size      - Size of out_qr_url buffer
  *
- * Returns: 0 on success, -1 on error
+ * Returns: 0 on success, 1 if the account has USER_MFA_METHODS_MAX methods already,
+ *          -1 on error
  */
 int mfa_totp_setup(db_handle_t *db,
                    long long user_account_pin,

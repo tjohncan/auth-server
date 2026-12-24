@@ -3511,6 +3511,14 @@ The method is unconfirmed until `POST /api/user/mfa/totp/confirm` succeeds.
 | secret    | Base32-encoded TOTP secret for manual entry in authenticator app |
 | qr_url    | `otpauth://` URL — encode as QR code for scanning                |
 
+**Error Response — ten methods already** (409 Conflict), those never confirmed included; the
+server clears those a week after they were started:
+```json
+{
+  "error": "An account has 10 MFA methods at most: remove one first"
+}
+```
+
 **Example**:
 ```bash
 curl -X POST http://localhost:8080/api/user/mfa/totp/setup \
