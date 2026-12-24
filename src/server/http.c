@@ -122,7 +122,7 @@ static bool parse_request_line(char *line, HttpRequest *req) {
 }
 
 /*
- * Parse a single header line: "Name: Value\r\n"
+ * Parse a single header line: "Name: Value", cut at its CRLF
  *
  * A name with a space, a tab or another control character in it is refused, as
  * nginx refuses it. A space before the colon is the 400 RFC 9112 §5.1 requires:
@@ -147,9 +147,10 @@ static bool parse_header_line(char *line, HttpHeader *header) {
     char *value = colon + 1;
     while (*value == ' ' || *value == '\t') value++;
 
-    /* Remove trailing CRLF */
-    char *crlf = strstr(value, "\r\n");
-    if (crlf) *crlf = '\0';
+    /* Nor is whitespace after it the value's (RFC 9110 Section 5.5) */
+    size_t len = strlen(value);
+    while (len > 0 && (value[len - 1] == ' ' || value[len - 1] == '\t')) len--;
+    value[len] = '\0';
 
     header->value = value;
     return true;

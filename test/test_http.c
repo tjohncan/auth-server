@@ -50,7 +50,7 @@ void test_request_parsing(void) {
     char req3[] =
         "POST /api/login HTTP/1.0\r\n"
         "Host: localhost\r\n"
-        "Content-Type: application/json\r\n"
+        "Content-Type: \t application/json \t\r\n"  /* the whitespace isn't the value's */
         "Content-Length: 28\r\n"
         "\r\n"
         "{\"user\":\"test\",\"pass\":\"123\"}";
