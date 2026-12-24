@@ -3927,7 +3927,42 @@ done:
 }
 
 /*
- * Authorization-scoped writes must report when they matched nothing.
+ * How many of the reads that name an organization's items answer with them: the
+ * organization, a client and a resource server by ID, and the eight lists. This caller is
+ * a user's session (K -1) or an organization's key (U -1), and each read has its own
+ * ownership check for either. app is a client with a redirect URI, client one with a key and
+ * a link.
+ */
+static int reads_answered(db_handle_t *db, long long U, long long K, const unsigned char *org,
+                          const unsigned char *client, const unsigned char *app,
+                          const unsigned char *rs) {
+    org_data_t o, *orgs = NULL;
+    client_data_t c;
+    resource_server_data_t r;
+    int n = 0, total = 0;
+    int seen = (org_get_by_id(db, org, U, K, &o) == 0) +
+               (client_get_by_id(db, client, U, K, &c) == 0) +
+               (resource_server_get_by_id(db, rs, U, K, &r) == 0);
+    if (org_list_all(db, U, K, 9, 0, NULL, &orgs, &n, &total) == 0) {
+        seen += total == 1 && memcmp(orgs[0].id, org, 16) == 0;
+    }
+    free(orgs);
+#define LIST(type, ...) do { type *rows = NULL; n = total = 0; \
+    seen += __VA_ARGS__ == 0 && total > 0; free(rows); } while (0)
+    LIST(client_data_t, client_list_all(db, U, K, org, 9, 0, NULL, &rows, &n, &total));
+    LIST(resource_server_data_t, resource_server_list_all(db, U, K, org, 9, 0, NULL, &rows, &n, &total));
+    LIST(client_key_data_t, client_key_list(db, U, K, client, 9, 0, NULL, &rows, &n, &total));
+    LIST(resource_server_key_data_t, resource_server_key_list(db, U, K, rs, 9, 0, NULL, &rows, &n, &total));
+    LIST(client_redirect_uri_data_t, client_redirect_uri_list(db, U, K, app, 9, 0, &rows, &n, &total));
+    LIST(client_resource_server_data_t, client_resource_server_list(db, U, K, client, 9, 0, &rows, &n, &total));
+    LIST(resource_server_client_data_t, resource_server_client_list(db, U, K, rs, 9, 0, &rows, &n, &total));
+#undef LIST
+    return seen;
+}
+
+/*
+ * Authorization-scoped writes must report when they matched nothing, and reads give one
+ * organization's items to no other's admin or key.
  *
  * These statements carry their authorization in the WHERE clause, so "not
  * found / not yours / not confidential" is a statement that changes zero rows
@@ -3936,8 +3971,8 @@ done:
  * for a key that stays live. Each zero-row case below must return 1.
  *
  * Runs under both auth modes (user 1 administers org 1; org key 1 belongs to
- * org 1), since each write has a separate SQL text per mode, and checks that a
- * revoked key and another org's key are refused. Returns 0 on success.
+ * org 1), since each statement has a separate SQL text per mode, and checks that a
+ * revoked key, another org's key and another org's admin are refused. Returns 0 on success.
  */
 static int test_zero_row_writes(const config_t *config) {
     log_info("=== Zero-row write reporting tests");
@@ -3969,8 +4004,9 @@ static int test_zero_row_writes(const config_t *config) {
         goto done;
     }
     if (db_execute_direct(sdb,
-            "INSERT INTO user_account (id) VALUES (x'20000000000000000000000000000001');"
-            "INSERT INTO organization_admin (organization_pin, user_account_pin) VALUES (1, 1);"
+            "INSERT INTO user_account (id) VALUES (x'20000000000000000000000000000001'), "
+            "  (x'20000000000000000000000000000002');"
+            "INSERT INTO organization_admin (organization_pin, user_account_pin) VALUES (1, 1), (2, 2);"
             "INSERT INTO client (id, organization_pin, code_name, client_type, grant_type, "
             "                    display_name, access_token_ttl_seconds) VALUES "
             "  (x'30000000000000000000000000000001', 1, 'conf', 'confidential', 'client_credentials', 'C', 60),"
@@ -4054,10 +4090,10 @@ static int test_zero_row_writes(const config_t *config) {
                  auths[a].name);
     }
 
-    /* A revoked org key and another org's key must be refused everywhere --
-       including against objects that exist and that org 1 could change. Set up
-       live ones with session auth, try each denied key, then check they are
-       all still there to be removed by the rightful caller. */
+    /* A revoked org key, another org's key and another org's admin must be refused
+       everywhere -- including against objects that exist and that org 1 could change. Set
+       up live ones with session auth, try each denied caller, then check they are all
+       still there to be removed by the rightful one. */
     unsigned char live_client_key[16], live_rs_key[16];
     EXPECT(client_key_create(sdb, 1, -1, conf_client, secret, NULL, live_client_key), 0,
            "set up a live client key");
@@ -4068,30 +4104,40 @@ static int test_zero_row_writes(const config_t *config) {
     EXPECT(client_redirect_uri_create(sdb, 1, -1, pub_client, "https://live.example/cb", NULL), 0,
            "set up a live redirect URI");
 
-    const struct { long long key_pin; const char *name; } denied[] = {
-        { 2, "revoked org key" },
-        { 3, "other org's key" },
+    const unsigned char our_org[16] = {0x10,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x01};
+    for (size_t a = 0; a < sizeof(auths) / sizeof(auths[0]); a++) {
+        EXPECT(reads_answered(sdb, auths[a].user_pin, auths[a].key_pin, our_org, conf_client,
+                              pub_client, our_rs), 11, "our own reads answered");
+    }
+
+    const struct { long long user_pin, key_pin; const char *name; } denied[] = {
+        { -1,  2, "revoked org key" },
+        { -1,  3, "other org's key" },
+        {  2, -1, "other org's admin" },
     };
 
     for (size_t d = 0; d < sizeof(denied) / sizeof(denied[0]); d++) {
-        const long long K = denied[d].key_pin;
+        const long long U = denied[d].user_pin, K = denied[d].key_pin;
 
-        EXPECT(client_key_create(sdb, -1, K, conf_client, secret, NULL, key_id), 1,
+        EXPECT(client_key_create(sdb, U, K, conf_client, secret, NULL, key_id), 1,
                "denied: create client key");
-        EXPECT(client_key_revoke(sdb, -1, K, live_client_key), 1, "denied: revoke client key");
-        EXPECT(resource_server_key_create(sdb, -1, K, our_rs, secret, NULL, key_id), 1,
+        EXPECT(client_key_revoke(sdb, U, K, live_client_key), 1, "denied: revoke client key");
+        EXPECT(resource_server_key_create(sdb, U, K, our_rs, secret, NULL, key_id), 1,
                "denied: create RS key");
-        EXPECT(resource_server_key_revoke(sdb, -1, K, live_rs_key), 1, "denied: revoke RS key");
-        EXPECT(client_resource_server_create(sdb, -1, K, conf_client, our_rs), 1,
+        EXPECT(resource_server_key_revoke(sdb, U, K, live_rs_key), 1, "denied: revoke RS key");
+        EXPECT(client_resource_server_create(sdb, U, K, conf_client, our_rs), 1,
                "denied: link (already linked, but not the caller's)");
-        EXPECT(client_resource_server_delete(sdb, -1, K, conf_client, our_rs), 1,
+        EXPECT(client_resource_server_delete(sdb, U, K, conf_client, our_rs), 1,
                "denied: unlink");
-        EXPECT(client_redirect_uri_create(sdb, -1, K, pub_client, "https://y.example/cb", NULL), 1,
+        EXPECT(client_redirect_uri_create(sdb, U, K, pub_client, "https://y.example/cb", NULL), 1,
                "denied: create redirect URI");
-        EXPECT(client_redirect_uri_delete(sdb, -1, K, pub_client, "https://live.example/cb"), 1,
+        EXPECT(client_redirect_uri_delete(sdb, U, K, pub_client, "https://live.example/cb"), 1,
                "denied: delete redirect URI");
+        EXPECT(reads_answered(sdb, U, K, our_org, conf_client, pub_client, our_rs), 0,
+               "denied: reads answered");
 
-        log_info("  %s: refused on every write, live objects included (OK)", denied[d].name);
+        log_info("  %s: refused on every read and write, live objects included (OK)",
+                 denied[d].name);
     }
 
     EXPECT(client_key_revoke(sdb, 1, -1, live_client_key), 0, "live client key survived");
