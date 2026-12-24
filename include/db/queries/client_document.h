@@ -37,8 +37,12 @@ int client_document_resource_server(db_handle_t *db, const unsigned char *resour
                                     long long *out_organization_pin,
                                     char *out_address, size_t address_size);
 
-/* Whether a URL is any resource server's address, in any organization: 1 yes, 0 no, -1 */
-int client_document_url_is_resource(db_handle_t *db, const char *url);
+/*
+ * Whether a URL is any resource server's address, in any organization, active or not:
+ * 1 yes, with one such server's UUID (16 bytes) and its organization's code name; 0 no; -1
+ */
+int client_document_url_is_resource(db_handle_t *db, const char *url, unsigned char *out_id,
+                                    char *out_org, size_t org_size);
 
 /*
  * Whether a URL is registered for a resource server other than resource_server_pin

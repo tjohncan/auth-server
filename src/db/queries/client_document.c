@@ -54,15 +54,30 @@ static int exists(db_stmt_t *stmt, const char *what) {
     return -1;
 }
 
-int client_document_url_is_resource(db_handle_t *db, const char *url) {
-    const char *sql = "SELECT 1 FROM " TBL_RESOURCE_SERVER " WHERE address = " P"1 LIMIT 1";
+int client_document_url_is_resource(db_handle_t *db, const char *url, unsigned char *out_id,
+                                    char *out_org, size_t org_size) {
+    const char *sql =
+        "SELECT RS.id, O.code_name FROM " TBL_RESOURCE_SERVER " RS "
+        "JOIN " TBL_ORGANIZATION " O ON O.pin = RS.organization_pin "
+        "WHERE RS.address = " P"1 LIMIT 1";
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
         log_error("Failed to prepare the client document URL's resource check");
         return -1;
     }
     db_bind_text(stmt, 1, url, -1);
-    return exists(stmt, "whether a client document URL is a resource server's address");
+    int rc = db_step(stmt);
+    const unsigned char *id = rc == DB_ROW ? db_column_blob(stmt, 0) : NULL;
+    int found = id && db_column_bytes(stmt, 0) == 16;
+    if (found) {
+        memcpy(out_id, id, 16);
+        str_copy(out_org, org_size, (const char *)db_column_text(stmt, 1));
+    }
+    db_finalize(stmt);
+    if (found) return 1;
+    if (rc == DB_DONE) return 0;
+    log_error("Error checking whether a client document URL is a resource server's address");
+    return -1;
 }
 
 int client_document_address_taken(db_handle_t *db, const char *url, const char *address,

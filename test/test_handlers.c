@@ -3742,11 +3742,12 @@ static int client_documents_checks(void) {
              "{\"client_id\":\"https://claude.ai/as-a-resource\",\"client_name\":\"x\","
              "\"redirect_uris\":[\"http://localhost/cb\"]}");
     int is_resource = register_status(query, as_resource, body, sizeof(body));
+    int whose = strstr(body, lookalike) && strstr(body, "in organization system\"");
     snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", other_rs);
     int taken = register_status(query, doc, NULL, 0);
-    if (is_resource != 409 || taken != 409) {
-        FAIL("a URL that is a resource server's address answered %d, and one registered for "
-             "the same address in another organization %d", is_resource, taken);
+    if (is_resource != 409 || !whose || taken != 409) {
+        FAIL("a URL that is a resource server's address answered %d (%s), and one registered "
+             "for the same address in another organization %d", is_resource, body, taken);
     }
 
     /* 7. The organization's own admin may deactivate the agent's client, and nothing more:

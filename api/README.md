@@ -606,7 +606,10 @@ deactivated stays deactivated.
 - **409 Conflict** (`client_id_documents` is off; or the URL is a resource server's address, or is registered for another
   resource server at the same address, where a URL and a resource would name two clients; or
   an active client in the resource server's organization already has the code name the new
-  client would take, `doc-` and 32 hex digits)
+  client would take, `doc-` and 32 hex digits). An organization sets its resource servers'
+  addresses itself, so for a URL that is one the answer names the server and its organization,
+  and the operator can change it: `POST /api/admin/organization-keys` for that organization, then
+  `PUT /api/admin/resource-servers` with the key
 - **500 Internal Server Error** (the server failed; nothing is left made)
 
 **Example**:
