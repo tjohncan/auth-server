@@ -158,6 +158,28 @@ static kept_stmt_t *kept_slot(db_handle_t *db, const char *sql, unsigned int *ha
 #ifdef DB_BACKEND_SQLITE
 
 /*
+ * SQLite: wait for another writer, of this process or another, for 2.2 seconds at most
+ *
+ * SQLite's own wait (sqlite3_busy_timeout) sleeps for 1 ms, then 2, 5 and 10. A write here has
+ * the lock for a small part of one, so two workers that write would spend most of their time
+ * in those sleeps, serving nobody. This looks again every 50 us, twenty times, and then every
+ * millisecond, for whoever holds it longer: a purge, or a maintenance run.
+ */
+static int sqlite_wait_for_writer(void *unused, int tries) {
+    (void)unused;
+    static _Thread_local struct timespec since;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (tries == 0) since = now;
+    if ((now.tv_sec - since.tv_sec) * 1000 + (now.tv_nsec - since.tv_nsec) / 1000000 >= 2200) {
+        return 0;
+    }
+    struct timespec pause = { 0, tries < 20 ? 50000 : 1000000 };
+    nanosleep(&pause, NULL);
+    return 1;
+}
+
+/*
  * SQLite: Connect to database
  */
 static int sqlite_connect(db_handle_t *db, const char *path) {
@@ -174,8 +196,7 @@ static int sqlite_connect(db_handle_t *db, const char *path) {
         return -1;
     }
 
-    /* Wait up to 2.2 seconds if another thread holds the write lock */
-    sqlite3_busy_timeout(conn, 2200);
+    sqlite3_busy_handler(conn, sqlite_wait_for_writer, NULL);
 
     /* A plan never looks at the values bound: SQLite otherwise plans a kept statement again
        whenever those it looked at change, which with this schema's partial indexes is every
