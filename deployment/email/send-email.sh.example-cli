@@ -2,18 +2,23 @@
 # Send email via AWS SES CLI.
 # Requires: jq, and the aws cli configured with appropriate credentials and region.
 #
-# The message reaches aws on standard input, not as an argument: any user on the machine
-# can read a command's arguments in ps, and this one holds a live reset or sign-in link.
-set -o pipefail
+# Each part reaches aws on a descriptor of its own, not as an argument: any user on the
+# machine can read a command's arguments in ps, and these hold a live reset or sign-in link.
+# (printf is part of bash, so it isn't a command there.) The parts can't go together as
+# --cli-input-json: aws opens that one's file twice, and a pipe is empty the second time.
+payload=$(cat)
+part() { printf '%s' "$payload" | jq -j "$1"; }
 
-jq '{
-  Source: (if (.from_name // "") == "" then .from else "\(.from_name) <\(.from)>" end),
-  Destination: {ToAddresses: [.to]},
-  Message: {
+# aws reads the files in the locale's encoding, and a service may have no locale set
+export AWS_CLI_FILE_ENCODING=UTF-8
+
+aws ses send-email \
+  --from file://<(part 'if (.from_name // "") == "" then .from else "\(.from_name) <\(.from)>" end') \
+  --destination file://<(part '{ToAddresses: [.to]}') \
+  --message file://<(part '{
     Subject: {Data: .subject, Charset: "UTF-8"},
     Body: {
       Html: {Data: .body_html, Charset: "UTF-8"},
       Text: {Data: .body_text, Charset: "UTF-8"}
     }
-  }
-}' | aws ses send-email --cli-input-json file:///dev/stdin
+  }')

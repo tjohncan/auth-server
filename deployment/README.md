@@ -391,6 +391,16 @@ Set `EMAIL_SUPPORT=1` in `deployment/.env`. If your email script needs additiona
 (e.g., `aws-cli`), set `EXTRA_PACKAGES` in `.env` as well. The compose file volume-mounts
 `deployment/email/send-email.sh` into the container automatically.
 
+Whenever that script changes, send yourself a message through it as the server would, from
+inside the container. A user is told a link was sent once the command has started, so one that
+fails shows only as a warning in the server's log:
+
+```bash
+docker exec -i auth-server ./deployment/email/send-email.sh <<'EOF'
+{"to":"you@example.com","from":"noreply@yourdomain.com","from_name":"Auth System","subject":"Test","body_text":"It works","body_html":"<p>It works</p>"}
+EOF
+```
+
 ## Production Hardening
 
 ### Secrets
