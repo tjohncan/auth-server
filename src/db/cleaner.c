@@ -334,9 +334,9 @@ static int check_table(db_handle_t *db, table_cleaner_t *cleaner) {
         return -1;
     }
 
-    int has_work = (db_step(stmt) == DB_ROW);
+    int rc = db_step(stmt);
     db_finalize(stmt);
-    return has_work;
+    return rc == DB_ROW ? 1 : rc == DB_DONE ? 0 : -1;
 }
 
 /*
