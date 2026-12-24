@@ -1386,6 +1386,8 @@ static int test_config(void) {
         { "server_host = auth.example.com:443\n", NULL },
         { "server_host = auth.example.com:99999\n", NULL },
         { "server_host = localhost:8080\n", NULL },
+        { "server_host = localhost\nserver_port = 8081\n", "http://localhost:8081" },
+        { "server_host = localhost\nserver_port = 80\n", "http://localhost" },
         { "server_host = auth.example.com:8443\n", "https://auth.example.com:8443" },
         { "server_host = [2001:db8::1]:8443\n", "https://[2001:db8::1]:8443" },
     };

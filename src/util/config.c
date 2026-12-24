@@ -1289,10 +1289,13 @@ static int set_public_base_url(config_t *config) {
                   "isn't 443. localhost goes alone: server_port gives its port", config->host);
         return -1;
     }
+    /* A browser leaves out the scheme's own port: 443, refused above, and http's 80 */
     size_t size = sizeof(config->public_base_url);
-    int n = strcmp(config->host, "localhost") == 0
-        ? snprintf(config->public_base_url, size, "http://localhost:%d", config->port)
-        : snprintf(config->public_base_url, size, "https://%s", config->host);
+    int n = strcmp(config->host, "localhost") != 0
+        ? snprintf(config->public_base_url, size, "https://%s", config->host)
+        : config->port == 80
+        ? snprintf(config->public_base_url, size, "http://localhost")
+        : snprintf(config->public_base_url, size, "http://localhost:%d", config->port);
     if (n < 0 || (size_t)n >= size) {
         log_error("server_host is too long: the server's public address, https:// and "
                   "the host, may be at most %d characters", PUBLIC_BASE_URL_MAX);
