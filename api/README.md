@@ -2489,9 +2489,10 @@ Remove an email address from the current user's account.
 - No restriction on deleting primary emails (caller's responsibility)
 - Removing one voids the account's outstanding password-reset and passwordless sign-in links,
   so one sent to the address removed stops working; ask for a new one at an address kept
-- An address sent a verification email in the last hour stays until the hour is out (409): its
-  links count toward the five an hour, the account's and the address's, and would go with it. The operator's
-  `DELETE /api/admin/users/emails` removes it regardless
+- An unverified address sent a verification email in the last hour stays until the hour is out
+  (409): its links count toward the five an hour, the account's and the address's, and would go
+  with it. The operator's `DELETE /api/admin/users/emails` removes it regardless. A verified
+  address goes at once
 
 **Error Responses**:
 
@@ -2509,7 +2510,7 @@ Remove an email address from the current user's account.
 }
 ```
 
-- **409 Conflict** (a verification email went to it within the hour):
+- **409 Conflict** (it's unverified, and a verification email went to it within the hour):
 ```json
 {
   "error": "A verification email went to this address within the hour: it can be removed once the hour is out"
@@ -2977,9 +2978,10 @@ Request a verification email for one of the current user's email addresses.
 - Rate limited: at most 5 verification emails an hour per account, across all its addresses, and
   5 an hour per address, whichever accounts ask. An address counts as it's written: a `+tag`
   makes it another
-- The limits count every link issued, used or not. An address sent one in the last hour can't be
-  removed by the user until the hour is out (`DELETE /api/user/emails`), so removing it and adding
-  it again doesn't start either count over
+- The limits count every link issued, used or not. An unverified address sent one in the last hour
+  can't be removed by the user until the hour is out (`DELETE /api/user/emails`), so removing it and
+  adding it again doesn't start either count over
+- An address already verified gets no email: the answer is the `400` for one that can't be sent
 - Token TTL is configured via `email_verification_token_ttl_seconds`
 
 **Error Responses**:

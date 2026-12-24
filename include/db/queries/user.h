@@ -281,13 +281,17 @@ int user_add_email(db_handle_t *db, long long user_account_pin,
                    const char *email);
 
 /*
- * Whether this account's address was sent a verification email in the last hour.
- * The caps on those (five an hour per account, across its addresses, and per
- * address, across accounts) count the links the addresses hold, which go with an
+ * Whether this account's address, still unverified, was sent a verification email in
+ * the last hour. The caps on those (five an hour per account, across its addresses, and
+ * per address, across accounts) count the links the addresses hold, which go with an
  * address removed, so the user's own removal waits out the hour
  * (DELETE /api/user/emails).
  *
- * Returns: 1 if one was, 0 if not, -1 on error
+ * Never for a verified address: it takes password-reset links, so an owner has to be
+ * able to remove one an intruder added, at once. The caps lose nothing they're for by it:
+ * whoever verified it reads that mailbox.
+ *
+ * Returns: 1 if one was, 0 if not, or the address is verified, -1 on error
  */
 int user_email_verification_sent_recently(db_handle_t *db, long long user_account_pin,
                                           const char *email);
@@ -420,8 +424,9 @@ int user_change_username(db_handle_t *db, long long user_account_pin,
  *
  * Generates a random token and inserts into email_verification_token via
  * INSERT-SELECT (resolves user_email.pin internally from natural keys).
- * Rate-limited: fails if >= 5 active (unexpired, unused, unrevoked) tokens
- * exist for this email.
+ * Rate-limited: fails once the account has been issued five links in the hour, across
+ * its addresses, or the address has, across accounts, used or not. An address already
+ * verified gets none.
  *
  * Parameters:
  *   db                - Database handle
@@ -434,7 +439,7 @@ int user_change_username(db_handle_t *db, long long user_account_pin,
  *                       to: email finds it whatever its case
  *
  * Returns: 0 on success (token created),
- *          1 on failure (rate limited or email not found),
+ *          1 on failure (rate limited, email not found, or verified already),
  *          -1 on error
  */
 #define USER_EMAIL_SIZE 256

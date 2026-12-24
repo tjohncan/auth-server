@@ -4711,7 +4711,7 @@ static int test_password_length(void) {
  * address someone added while they held the account doesn't verify after the
  * operator's recovery, so it can't then take reset links. Verification emails are
  * five an hour per account and five per address, and removing an address doesn't
- * start either count over.
+ * start either count over. A verified address can always be removed.
  */
 static int test_email_links(void) {
     printf("\n=== Emailed links ===\n");
@@ -4780,6 +4780,14 @@ static int test_email_links(void) {
              "with %s verification links made", unsent[0], unsent[1], unsent[2], links);
     }
     printf("✓ a server with nothing to send email with says so, and makes no link\n");
+
+    /* 1c. Verified, it has nothing to verify, and gets no more verification emails */
+    r = post_json("/email-verification-token", cookie, "{\"email\":\"mailer@example.com\"}");
+    int again = r.status;
+    reply_free(&r);
+    if (again != 400 || !mail_none()) {
+        FAIL("asking to verify an address verified already answered %d", again);
+    }
 
     /* 2. A verification link outstanding at deactivation is void after
           reactivation */
@@ -4882,6 +4890,22 @@ static int test_email_links(void) {
              "had sent two, answered %d", sent);
     }
     printf("✓ five verification emails an hour per address, whichever accounts ask\n");
+
+    /* 2d. Verified, an address can be removed at once, whatever went to it in the hour: it
+           takes reset links, and one an intruder added is the owner's to be rid of */
+    snprintf(form, sizeof(form), "token=%s", token);
+    r = post_form("/verify-email", form);
+    int verified = r.status;
+    reply_free(&r);
+    r = request("DELETE", "/api/user/emails", sharer[1], NULL, "application/json",
+                "{\"email\":\"shared@example.com\"}");
+    removed = r.status;
+    reply_free(&r);
+    if (verified != 200 || removed != 200) {
+        FAIL("an address verified within the hour (%d) answered %d to being removed",
+             verified, removed);
+    }
+    printf("✓ a verified address takes no verification email, and can be removed at once\n");
 
     /* 3. A request whose query fails isn't "check your inbox", for any address */
     const char *unknown = "{\"email\":\"nobody@example.com\"}";

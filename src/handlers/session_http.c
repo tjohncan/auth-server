@@ -773,10 +773,10 @@ HttpResponse *delete_email_handler(const HttpRequest *req) {
     }
 
 #ifdef EMAIL_SUPPORT
-    /* An address sent a verification email within the hour stays for the rest of it.
-       Removing it removes its links, which the account's cap on those emails counts,
-       so removing it and adding it again would mail any address without end. The
-       operator's DELETE /api/admin/users/emails removes it regardless. */
+    /* An unverified address sent a verification email within the hour stays for the rest
+       of it. Removing it removes its links, which the account's cap on those emails counts,
+       so removing it and adding it again would mail any address without end. The operator's
+       DELETE /api/admin/users/emails removes it regardless. A verified one goes at once. */
     int recent = user_email_verification_sent_recently(db, session.user_account_pin, email);
     if (recent != 0) {
         free(email);

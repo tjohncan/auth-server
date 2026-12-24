@@ -1776,9 +1776,9 @@ int user_create_email_verification_token(db_handle_t *db,
      * address added, and when one was removed and added back, which would mail anyone
      * without end; and a resource server provisioning by username alone takes the
      * invitations back itself, so it can make accounts enough to send five each. DELETE
-     * /api/user/emails keeps an address for the hour after its last one
-     * (user_email_verification_sent_recently), so removing it can't take its links out
-     * of either count. */
+     * /api/user/emails keeps an address nobody has verified for the hour after its last
+     * one (user_email_verification_sent_recently), so removing it can't take its links
+     * out of either count. A verified address has nothing to verify, and gets none. */
     const char *sql =
         "INSERT INTO " TBL_EMAIL_VERIFICATION_TOKEN " "
         "(id, user_email_pin, token, issued_at, expected_expiry, source_ip) "
@@ -1786,6 +1786,7 @@ int user_create_email_verification_token(db_handle_t *db,
         "FROM " TBL_USER_EMAIL " E "
         "JOIN " TBL_USER_ACCOUNT " U ON U.pin = E.user_account_pin "
         "WHERE E.user_account_pin = " P"5 AND E.email_hash = " P"6 "
+        "AND E.is_verified = " BOOL_FALSE " "
         "AND U.is_active = " BOOL_TRUE " "
         "AND NOT EXISTS ("
             "SELECT 1 FROM " TBL_EMAIL_VERIFICATION_TOKEN " T "
@@ -1826,7 +1827,7 @@ int user_create_email_verification_token(db_handle_t *db,
     db_bind_int64(stmt, 5, user_account_pin);
     db_bind_text(stmt, 6, email_hash, -1);
 
-    /* No row inserted: email not found or rate limited */
+    /* No row inserted: email not found, verified already, or rate limited */
     int result = link_inserted(stmt, out_email);
     /* Token created — return plaintext to caller (hash stored in DB) */
     if (result == 0) memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
@@ -1853,6 +1854,7 @@ int user_email_verification_sent_recently(db_handle_t *db, long long user_accoun
         "SELECT 1 FROM " TBL_EMAIL_VERIFICATION_TOKEN " T "
         "JOIN " TBL_USER_EMAIL " E ON E.pin = T.user_email_pin "
         "WHERE E.user_account_pin = " P"1 AND E.email_hash = " P"2 "
+        "AND E.is_verified = " BOOL_FALSE " "
         "AND T.issued_at > " SECONDS_AGO("3600") " "
         "LIMIT 1";
 
