@@ -21,6 +21,12 @@ function attachMFAConfirmHandler(formId, methodId, closeModal) {
         try {
             const data = await apiPost('/user/mfa/totp/confirm', { method_id: methodId, code });
             closeModal();
+            /* The methods' own dialog, when this was opened from it, is still under this one */
+            const method = shownMFAMethods.find(m => m.id === methodId);
+            if (method) {
+                method.is_confirmed = true;
+                renderMFAContent(shownMFAMethods);
+            }
             if (data.recovery_codes) {
                 showMFARecoveryCodes(data.recovery_codes, 'MFA Enabled \u2014 Save Your Recovery Codes');
             } else {
@@ -665,7 +671,7 @@ async function mfaDeleteMethod(methodId) {
     try {
         const currentData = await apiGet('/user/mfa/methods');
         const confirmedMethods = currentData.methods.filter(m => m.is_confirmed);
-        if (confirmedMethods.length === 1) {
+        if (confirmedMethods.length === 1 && confirmedMethods[0].id === methodId) {
             confirmMessage = 'Remove this MFA method? This is your last method, so your recovery codes will also be deleted. You will need to re-enroll to use MFA again.';
         }
     } catch (error) { console.error('Failed to check method count:', error); }
