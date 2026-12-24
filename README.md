@@ -686,8 +686,8 @@ under the same strict per-IP limit as `/login`.
 If you delegate a job to the edge, the edge has to actually do it: the shipped nginx config
 enforces a strict per-IP limit on `/login` specifically (10r/m, burst 10), separate from the
 generous limit on ordinary traffic, and holds `/api/user/password`, which checks the current
-password, the forms that ask for a reset or sign-in link, and adding an address to an account
-to the same budget. Per-IP limiting does not stop a distributed or
+password, the forms that ask for a reset or sign-in link, adding an address to an account and
+changing a username to the same budget. Per-IP limiting does not stop a distributed or
 credential-stuffing attack — that is what a WAF in front of nginx is for — but it closes the
 single-IP hole, which a generic site-wide limit does not. It does assume nginx can see the
 client's address, which holds when nginx is the edge (as it is in the shipped compose file);
@@ -726,12 +726,15 @@ a dummy password for an unknown account to hide the same difference; doing the e
 would store a link for every address asked about. The shipped nginx config holds both forms to
 `/login`'s strict per-IP limit instead, so one source can't work through a list of addresses.
 
-**Adding an address to an account says whether someone else has it.**
+**Adding an address to an account, or changing a username, says whether someone else has it.**
 `POST /api/user/emails` answers 409 for an address another account has verified, which the reset
 and sign-in forms are careful not to say. An honest user learns why the address they typed can't
 be theirs here; answered as added, it would wait for a verification that can never work. Only
 someone signed in can ask, and accounts come from the operator or a resource server, never from
-a sign-up form. The same strict per-IP limit keeps one source from working through a list.
+a sign-up form. `POST /api/user/username` answers 409 for a username another account holds, which
+`/login` hides by hashing a dummy password for one nobody has: a unique username can't be offered
+without some such answer. The same strict per-IP limit keeps one source from working through a
+list of either.
 
 **A user's first MFA method can be enrolled with the password alone.**
 Once a user has a factor, managing factors (adding, deleting, regenerating recovery codes,

@@ -12,7 +12,11 @@ server {
         root /var/www/certbot;
     }
 
+    # Compose asks here whether nginx is up. The one location on this port that reaches the
+    # server, with the general limits the rest has on 443.
     location /health {
+        limit_req zone=auth_limit burst=100 nodelay;
+        limit_conn conn_limit 50;
         proxy_pass http://auth_backend/health;
         proxy_http_version 1.0;
     }
@@ -145,6 +149,14 @@ server {
     # (README.md, "Deliberate Tradeoffs"). The same limit and budget, on POST alone: the
     # path also lists a user's addresses and removes one.
     location = /api/user/emails {
+        limit_req zone=auth_limit burst=100 nodelay;
+        limit_req zone=login_limit burst=10 nodelay;
+        proxy_pass http://auth_backend;
+    }
+
+    # A new username asked for: the answer says whether another account has it (README.md,
+    # "Deliberate Tradeoffs"). The same limit and budget.
+    location = /api/user/username {
         limit_req zone=auth_limit burst=100 nodelay;
         limit_req zone=login_limit burst=10 nodelay;
         proxy_pass http://auth_backend;

@@ -38,8 +38,8 @@ client by its /64:
 - a general limit, 10 requests a second with room for a burst, and one on requests in progress;
 - a strict one, 10 a minute in all, on `POST` to whatever checks a password or recovery code
   (`/login`, `/api/user/mfa/recover`, `/api/user/password`), mails a link
-  (`/request-password-reset`, `/request-passwordless-login`) or says whether an address has an
-  account (`/api/user/emails`), and another on `/revoke`;
+  (`/request-password-reset`, `/request-passwordless-login`) or says whether an account has an
+  address or a username (`/api/user/emails`, `/api/user/username`), and another on `/revoke`;
 - wider ones for the pages' own files, and for `/introspect`, which a resource server calls for
   all its users from one address.
 
