@@ -143,6 +143,18 @@ HttpResponse *session_require(const HttpRequest *req, db_handle_t *db,
     }
 }
 
+/* The session a sign-in replaces: the one whose cookie its request carried, if any. A browser
+ * keeps one, for all its tabs, and is about to be given another, so nothing would close this
+ * one until it expired, and a copy of its cookie would outlive the user's Log Out. Sessions in
+ * other browsers stay, and so do the tokens apps hold, which don't rest on a session. If
+ * closing it fails, the sign-in still stands (logged). */
+static void close_replaced_session(db_handle_t *db, const HttpRequest *req) {
+    const char *cookies = http_request_get_header(req, "Cookie");
+    char *replaced = cookies ? http_cookie_get_value(cookies, SESSION_COOKIE_NAME) : NULL;
+    if (replaced) oauth_session_close(db, replaced);
+    cleanse_free(replaced);
+}
+
 /* ============================================================================
  * Login Handler
  * ========================================================================== */
@@ -265,6 +277,7 @@ HttpResponse *login_handler(const HttpRequest *req) {
     }
 
     http_response_add_header(resp, "Set-Cookie", cookie_header);
+    close_replaced_session(db, req);
 
     cleanse_free(session_token);
     OPENSSL_cleanse(cookie_header, sizeof(cookie_header));
@@ -1811,6 +1824,7 @@ HttpResponse *passwordless_login_handler(const HttpRequest *req) {
     }
     http_response_add_header(resp, "Set-Cookie", cookie_header);
     OPENSSL_cleanse(cookie_header, sizeof(cookie_header));
+    close_replaced_session(db, req);
     if (had_mark) {
         http_response_add_header(resp, "Set-Cookie", RETURN_COOKIE_NAME
                                  "=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0");

@@ -1477,7 +1477,10 @@ Content-Type: application/json
 {"message": "Login successful"}
 ```
 
-The cookie's `Max-Age` is `session_ttl_seconds`, 604800 (seven days) by default.
+The cookie's `Max-Age` is `session_ttl_seconds`, 604800 (seven days) by default. It replaces the
+session cookie the browser had, if any, and the session that one was for is closed, whoever's it
+was, as at `POST /passwordless-login`. The browser's tabs all go on with the new one. Sessions in
+other browsers stay, and so do the tokens apps hold.
 
 **Success Response — user requires MFA** (200 OK):
 ```http

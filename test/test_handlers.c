@@ -459,6 +459,28 @@ static int test_logout(void) {
     if (status != 401) FAIL("the closed session's cookie got %d", status);
     printf("✓ logout clears the cookie, a second time too, and the closed session is refused\n");
 
+    /* A sign-in replaces the browser's session, which nothing else would close: a copy of its
+       cookie would go on past the logout. One elsewhere stays. */
+    char other[256];
+    if (login("leaving", "leaving password", cookie, sizeof(cookie)) != 0 ||
+        login("leaving", "leaving password", other, sizeof(other)) != 0) {
+        FAIL("could not sign in twice");
+    }
+    r = post_json("/login", cookie, "{\"username\":\"leaving\",\"password\":\"leaving password\"}");
+    status = r.status;
+    reply_free(&r);
+    r = request("GET", "/api/user/profile", cookie, NULL, NULL, NULL);
+    int replaced = r.status;
+    reply_free(&r);
+    r = request("GET", "/api/user/profile", other, NULL, NULL, NULL);
+    int elsewhere = r.status;
+    reply_free(&r);
+    if (status != 200 || replaced != 401 || elsewhere != 200) {
+        FAIL("signing in again answered %d, the session it replaced then %d, and one elsewhere %d",
+             status, replaced, elsewhere);
+    }
+    printf("✓ signing in again closes the session it replaces, and no other\n");
+
     return 0;
 }
 
@@ -5056,7 +5078,8 @@ static int test_email_links(void) {
         }
         if (mail_token("mailer@example.com", token, sizeof(token)) != 0) FAIL("no sign-in mail");
         snprintf(form, sizeof(form), "token=%s", token);
-        r = request("POST", "/passwordless-login", i ? mark : NULL, NULL,
+        /* The other browser has a session already, which this one replaces */
+        r = request("POST", "/passwordless-login", i ? mark : cookie, NULL,
                     "application/x-www-form-urlencoded", form);
         const char *expected = i
             ? "content=\"0;url=/authorize?response_type=code&amp;client_id=c&amp;state=s\""
@@ -5069,6 +5092,10 @@ static int test_email_links(void) {
         }
         reply_free(&r);
     }
+    r = request("GET", "/api/user/profile", cookie, NULL, NULL, NULL);
+    int replaced = r.status;
+    reply_free(&r);
+    if (replaced != 401) FAIL("a sign-in link left the session it replaced open (%d)", replaced);
     printf("✓ the request page carries the login page's authorize query decoded\n");
     printf("✓ a sign-in link goes on, by a page, to the sign-in it was asked for only in the "
            "browser that asked\n");
