@@ -601,7 +601,7 @@ int resource_server_update(db_handle_t *db, const unsigned char *server_id,
 
     /* Prepare statement */
     db_stmt_t *stmt = NULL;
-    if (db_prepare(db, &stmt, sql) != 0) {
+    if (db_prepare_once(db, &stmt, sql) != 0) {
         log_error("Failed to prepare resource_server_update statement");
         return -1;
     }

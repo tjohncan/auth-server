@@ -131,6 +131,14 @@ void db_result_free(db_result_t *result);
 int db_prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql);
 
 /*
+ * The same, for SQL whose text a request shapes, such as an update that names only the
+ * columns it was sent. db_prepare keeps each text it's given planned on the connection, for
+ * the next time, and there's room for the code's own, not for every combination a request
+ * can ask for.
+ */
+int db_prepare_once(db_handle_t *db, db_stmt_t **stmt, const char *sql);
+
+/*
  * Bind text/string parameter
  *
  * Parameters:

@@ -636,7 +636,7 @@ int org_update(db_handle_t *db, const unsigned char *org_id,
 
     /* Prepare statement */
     db_stmt_t *stmt = NULL;
-    if (db_prepare(db, &stmt, sql) != 0) {
+    if (db_prepare_once(db, &stmt, sql) != 0) {
         log_error("Failed to prepare org_update statement");
         return -1;
     }

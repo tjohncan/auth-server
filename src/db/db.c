@@ -28,9 +28,10 @@
  * Statements a connection keeps prepared, by their text. Planning a lookup by key, which
  * nearly every statement here is, takes longer than running it, on either database.
  *
- * The most one connection keeps: SQL built at run time, an update naming only the columns
- * it was sent, could otherwise add to them for as long as the server runs. Past this, a
- * statement is planned each time.
+ * The most one connection keeps, which is more texts than the code has. Past this, a
+ * statement is planned each time, and a slot once taken is never given back, so the SQL a
+ * request shapes, an update naming only the columns it was sent, isn't kept at all
+ * (db_prepare_once): hundreds of those would leave /userinfo's planned at every call.
  */
 #define KEPT_MAX 512
 
@@ -83,6 +84,7 @@ struct db_stmt_t {
     void *stmt;  /* sqlite3_stmt* (unused for PostgreSQL) */
     db_handle_t *db;  /* Parent database handle */
     char error_msg[512];
+    int once;         /* Not to be kept (db_prepare_once) */
     int param_count;  /* Total parameters in query */
     int bound_count;  /* Number of bind calls (assumes sequential, no re-binding) */
 #ifdef DB_BACKEND_SQLITE
@@ -376,7 +378,7 @@ static int sqlite_query(db_handle_t *db, db_result_t **result, const char *sql) 
  * Not for a PRAGMA that sets something: some act as they're prepared, and a kept one
  * wouldn't act again (db_execute_trusted keeps nothing).
  */
-static int sqlite_prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql) {
+static int sqlite_prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql, int once) {
     sqlite3 *conn = (sqlite3 *)db->connection;
 
     /* Allocate statement handle */
@@ -386,8 +388,8 @@ static int sqlite_prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql) {
         return -1;
     }
 
-    unsigned int hash;
-    kept_stmt_t *slot = kept_slot(db, sql, &hash);
+    unsigned int hash = 0;
+    kept_stmt_t *slot = once ? NULL : kept_slot(db, sql, &hash);
     sqlite3_stmt *sqlite_stmt = NULL;
     if (slot && slot->sql && !slot->in_use) {
         sqlite_stmt = slot->stmt;
@@ -1101,7 +1103,7 @@ static void pg_clear_params(db_stmt_t *stmt) {
 /*
  * Prepare a PostgreSQL statement
  */
-static int pg_prepare(db_handle_t *db, db_stmt_t **stmt_out, const char *sql) {
+static int pg_prepare(db_handle_t *db, db_stmt_t **stmt_out, const char *sql, int once) {
     int param_count = pg_count_params(sql);
 
     db_stmt_t *stmt = calloc(1, sizeof(db_stmt_t));
@@ -1112,6 +1114,7 @@ static int pg_prepare(db_handle_t *db, db_stmt_t **stmt_out, const char *sql) {
 
     stmt->type = DB_TYPE_POSTGRESQL;
     stmt->db = db;
+    stmt->once = once;
     stmt->param_count = param_count;
     stmt->bound_count = 0;
     stmt->pg_executed = 0;
@@ -1351,8 +1354,9 @@ static int pg_step(db_stmt_t *stmt) {
         if (pg_session_gate(stmt->db) != 0) return -1;
         PGconn *conn = (PGconn *)stmt->db->connection;
 
-        PGresult *failure;
-        kept_stmt_t *prepared = pg_prepared_entry(stmt->db, stmt->pg_query, &failure);
+        PGresult *failure = NULL;
+        kept_stmt_t *prepared = stmt->once ? NULL
+                                           : pg_prepared_entry(stmt->db, stmt->pg_query, &failure);
         if (prepared) {
             char name[16];
             snprintf(name, sizeof(name), "s%u", prepared->serial);
@@ -1882,7 +1886,7 @@ void db_result_free(db_result_t *result) {
  * Prepared Statement API
  * ============================================================================ */
 
-int db_prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql) {
+static int prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql, int once) {
     if (!db || !stmt || !sql) {
         log_error("Invalid arguments to db_prepare");
         return -1;
@@ -1891,18 +1895,26 @@ int db_prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql) {
     switch (db->type) {
 #ifdef DB_BACKEND_SQLITE
         case DB_TYPE_SQLITE:
-            return sqlite_prepare(db, stmt, sql);
+            return sqlite_prepare(db, stmt, sql, once);
 #endif
 
 #ifdef DB_BACKEND_POSTGRESQL
         case DB_TYPE_POSTGRESQL:
-            return pg_prepare(db, stmt, sql);
+            return pg_prepare(db, stmt, sql, once);
 #endif
 
         default:
             log_error("Database backend not compiled: %d", db->type);
             return -1;
     }
+}
+
+int db_prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql) {
+    return prepare(db, stmt, sql, 0);
+}
+
+int db_prepare_once(db_handle_t *db, db_stmt_t **stmt, const char *sql) {
+    return prepare(db, stmt, sql, 1);
 }
 
 int db_bind_text(db_stmt_t *stmt, int index, const char *value, int len) {
