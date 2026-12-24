@@ -190,11 +190,11 @@ class OAuthClient {
         /* RFC 9207: the server names itself in every authorization response, an error
          * included, and its metadata says so (authorization_response_iss_parameter_supported).
          * One that names another issuer, or none, isn't its: a mix-up, another server's
-         * response carried into this flow. It's refused before anything in it is read. */
-        const iss = params.get('iss');
-        if (iss !== this.issuer) {
-            throw new Error(`Authorization response from ${iss ? `issuer ${iss}` : 'no named issuer'}, ` +
-                            `not ${this.issuer} - possible mix-up attack`);
+         * response carried into this flow. It's refused before anything in it is read, and
+         * the name it gives isn't repeated: anyone can write a link, and apps show the
+         * message. */
+        if (params.get('iss') !== this.issuer) {
+            throw new Error(`Authorization response not from ${this.issuer} - possible mix-up attack`);
         }
 
         if (!state) {
