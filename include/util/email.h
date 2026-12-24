@@ -2,6 +2,7 @@
 #define EMAIL_H
 
 #include "util/config.h"
+#include <time.h>
 
 /*
  * Email Delivery (Command-Based)
@@ -31,5 +32,12 @@ int email_send(const config_t *config,
                const char *subject,
                const char *body_text,
                const char *body_html);
+
+/*
+ * At a stop: wait for the emails being sent, until deadline (CLOCK_REALTIME) at most. The
+ * user has been told a link was sent, and in a container the end of the server, process 1,
+ * is the end of the command too. Returns at once when none is being sent.
+ */
+void email_wait(const struct timespec *deadline);
 
 #endif /* EMAIL_H */

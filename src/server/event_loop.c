@@ -55,7 +55,7 @@
 #define MAX_EPOLL_EVENTS 1024                       /* Process up to 1024 events per epoll_wait */
 
 /* How long a stop waits for a worker that's still in a request. With what main allows the
- * cleaner, it's under the ten seconds Docker gives a container. */
+ * rest (LAST_STOP_SECONDS), it's under the ten seconds the compose file gives the container. */
 #define WORKER_STOP_SECONDS 5
 
 /* ============================================================================

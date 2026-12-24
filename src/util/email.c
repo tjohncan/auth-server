@@ -45,6 +45,22 @@ static void sub_log(const char *msg) {
         _exit(1);
 }
 
+void email_wait(const struct timespec *deadline) {
+    /* With SIGCHLD ignored (main.c), the kernel reaps each child itself: waitpid finds one
+       still running, or that there's none */
+    for (int waited = 0; waitpid(-1, NULL, WNOHANG) >= 0; waited = 1) {
+        struct timespec now, pause = { .tv_nsec = 20 * 1000 * 1000 };
+        clock_gettime(CLOCK_REALTIME, &now);
+        if (now.tv_sec > deadline->tv_sec ||
+            (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec)) {
+            log_warn("The email command is still running: an email may not have been sent");
+            return;
+        }
+        if (!waited) log_info("Waiting for an email being sent");
+        nanosleep(&pause, NULL);
+    }
+}
+
 int email_configured(const config_t *config) {
     return config && config->email_command && config->email_command[0];
 }

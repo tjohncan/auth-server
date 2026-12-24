@@ -243,6 +243,9 @@ ExecStart=/opt/auth-server/auth-server
 WorkingDirectory=/opt/auth-server
 User=authserver
 Restart=always
+# A stop signals the server alone, which waits a few seconds for an email being sent: by
+# default systemd would signal the email command with it
+KillMode=mixed
 
 [Install]
 WantedBy=multi-user.target

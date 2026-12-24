@@ -649,8 +649,10 @@ static const char *admin_socket_of(const config_t *config) {
 /* A worker's connections on the public port at most, where descriptors allow */
 #define CONNECTIONS_PER_WORKER 1024
 
-/* How long a stop waits for the cleaner */
-#define CLEANER_STOP_SECONDS 2
+/* How long a stop goes on once the workers are done with: for an email being sent, and for
+ * the cleaner. With WORKER_STOP_SECONDS (event_loop.c) it's under the ten seconds the
+ * compose file gives the container. */
+#define LAST_STOP_SECONDS 4
 
 /*
  * The connections each worker may hold on the public port, sized so that limit is
@@ -1293,6 +1295,15 @@ int main(int argc, char **argv) {
     int serve_rc = event_loop_pool_start(pool, &busy);
     int exit_code = (serve_rc != 0 || atomic_load(&g_lock_lost)) ? 1 : 0;
 
+    /* What's left ends by one deadline: the cleaner is told now, and joined below */
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += LAST_STOP_SECONDS;
+    if (cleaner_started) cleaner_request_stop();
+#ifdef EMAIL_SUPPORT
+    email_wait(&deadline);
+#endif
+
     /* A worker still in a request uses all of this, so none of it is freed. Its connection
        goes with the process, and what it was in is the database's to finish or undo whole. */
     if (busy > 0) {
@@ -1311,10 +1322,6 @@ int main(int argc, char **argv) {
        port is closed by now, so that isn't waited out. Its connection goes with the
        process, and what it was in is the database's to finish or undo whole. */
     if (cleaner_started) {
-        cleaner_request_stop();
-        struct timespec deadline;
-        clock_gettime(CLOCK_REALTIME, &deadline);
-        deadline.tv_sec += CLEANER_STOP_SECONDS;
         if (pthread_timedjoin_np(cleaner_thread, NULL, &deadline) != 0) {
             log_warn("The cleaner is still in a statement: leaving it to the database");
             log_info("=== Auth Server Stopped ===");
