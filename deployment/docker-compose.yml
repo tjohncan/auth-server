@@ -36,6 +36,10 @@ services:
     image: auth-server:latest
     container_name: auth-server
     restart: unless-stopped
+    # A stop takes a few hundredths of a second, and seven at most, when the database keeps a
+    # request and the cleaner waiting. Docker documents ten as its default, but some installs
+    # give a container one, and then kill it with a request half done.
+    stop_grace_period: 10s
 
     environment:
       - AUTH_MOTHERSHIP_URL=${AFFILIATE:-}
