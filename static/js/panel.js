@@ -29,6 +29,23 @@ function showError(prefix, msg) {
     else { el.style.display = 'none'; }
 }
 
+/* The page's clicks: a tab, a copy button, or a Run button, by its data-action in runs. A Run
+ * button is off until its request is answered, so a double-click sends one: a refresh token
+ * sent twice is a replay, and ends its grant. */
+function handleClicks(runs) {
+    document.addEventListener('click', async function(e) {
+        var btn = e.target.closest('[data-action]');
+        if (!btn) return;
+        var action = btn.dataset.action;
+        if (action === 'switch-panel') { switchPanel(btn.dataset.panel); return; }
+        if (action === 'copy') { handleCopy(btn); return; }
+        if (!runs[action] || btn.disabled) return;
+        btn.disabled = true;
+        try { await runs[action](); }
+        finally { btn.disabled = false; }
+    });
+}
+
 function handleCopy(btn) {
     var value = copyStore[btn.dataset.key];
     if (value) {

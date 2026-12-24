@@ -153,17 +153,10 @@ async function runRevoke() {
     showResult('rev', '/revoke', params, r.status, r.text, r.json);
 }
 
-/* Delegated click handler */
-document.addEventListener('click', function(e) {
-    var btn = e.target.closest('[data-action]');
-    if (!btn) return;
-    switch (btn.dataset.action) {
-        case 'switch-panel': switchPanel(btn.dataset.panel); break;
-        case 'run-cc': runClientCredentials(); break;
-        case 'run-introspect': runIntrospect(); break;
-        case 'run-refresh': runRefresh(); break;
-        case 'run-replay': runReplay(); break;
-        case 'run-revoke': runRevoke(); break;
-        case 'copy': handleCopy(btn); break;
-    }
+handleClicks({
+    'run-cc': runClientCredentials,
+    'run-introspect': runIntrospect,
+    'run-refresh': runRefresh,
+    'run-replay': runReplay,
+    'run-revoke': runRevoke
 });

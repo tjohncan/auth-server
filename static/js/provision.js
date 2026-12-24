@@ -165,28 +165,10 @@ async function runList() {
     showResult('list', 'POST', '/api/rs/client-users/list', body, r.status, r.text, r.json);
 }
 
-/* Delegated click handler (with run-btn disable to prevent double-fire) */
-document.addEventListener('click', async function(e) {
-    var btn = e.target.closest('[data-action]');
-    if (!btn) return;
-    if (btn.classList.contains('run-btn')) {
-        if (btn.disabled) return;
-        btn.disabled = true;
-        try {
-            switch (btn.dataset.action) {
-                case 'run-provision': await runProvision(); break;
-                case 'run-lookup': await runLookup(); break;
-                case 'run-link': await runLink(); break;
-                case 'run-unlink': await runUnlink(); break;
-                case 'run-list': await runList(); break;
-            }
-        } finally {
-            btn.disabled = false;
-        }
-    } else {
-        switch (btn.dataset.action) {
-            case 'switch-panel': switchPanel(btn.dataset.panel); break;
-            case 'copy': handleCopy(btn); break;
-        }
-    }
+handleClicks({
+    'run-provision': runProvision,
+    'run-lookup': runLookup,
+    'run-link': runLink,
+    'run-unlink': runUnlink,
+    'run-list': runList
 });
