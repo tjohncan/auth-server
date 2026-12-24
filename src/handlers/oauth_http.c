@@ -1372,7 +1372,7 @@ static int query_param(const char *query, const char *name, char *out, size_t si
  *   302 Found
  *   Location: <redirect_uri>?error=<code>&error_description=<text>&state=<state>&iss=<issuer>
  *
- * Response (error, before that):
+ * Response (error, before that, or a request too long to come back to after signing in):
  *   400 Bad Request, or 500 if the server failed
  *   {"error":"..."}
  */
@@ -1552,17 +1552,15 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
        the login page's return parameter. A request too long to return to is refused, never
        cut short, and too long is either its own length or its encoded one: encoding the
        query again triples each '%', '&' and '=', so a request that fits the first can
-       still overflow the second. */
+       still overflow the second. It's refused here, not at redirect_uri, where a query
+       padded on purpose would send anyone without their having signed in. */
     char current_url[2048], encoded_url[4096];
     if (rc == -2 || rc == -3) {
         int n = snprintf(current_url, sizeof(current_url), "%s?%.*s", req->path,
                          (int)query_len, query_string);
         if (n < 0 || (size_t)n >= sizeof(current_url) ||
             str_url_encode(encoded_url, sizeof(encoded_url), current_url) < 0) {
-            return authorize_error_redirect(redirect_uri, error ? error : "invalid_request",
-                                            wrong ? wrong
-                                                  : "The request is too long to sign in with",
-                                            state[0] ? state : NULL);
+            return response_json_error(400, "The request is too long to sign in with");
         }
     }
 

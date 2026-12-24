@@ -1771,8 +1771,9 @@ OAuth2 authorization endpoint (RFC 6749 Section 3.1). Initiates authorization co
 
 A user who has to sign in first, or finish MFA, is sent to a page that comes back to this
 request, so for them all of it has to fit too: its path and query, as sent, at most 2047
-characters, and 4095 once encoded again. A longer one is `invalid_request`, which someone testing
-while signed in won't see. A `state` in base64url fits at its full length; one of JSON may not.
+characters, and 4095 once encoded again. A longer one answers `400` here, not at the redirect_uri,
+which someone testing while signed in won't see. A `state` in base64url fits at its full length;
+one of JSON may not.
 
 **Prerequisites**:
 - User must be authenticated (valid session cookie)
@@ -1817,6 +1818,12 @@ Location: https://app.example.com/callback?error=access_denied&error_description
 - **400 Bad Request** (invalid client_id, or a redirect_uri the client hasn't registered — pre-trust, no redirect):
 ```json
 {"error": "Invalid client_id or redirect_uri"}
+```
+
+- **400 Bad Request** (the user has to sign in or finish MFA, and the request is too long to come
+  back to — no redirect, since nobody has signed in):
+```json
+{"error": "The request is too long to sign in with"}
 ```
 
 - **302 Found** (post-trust validation error — redirects with OAuth2 error, once the user has

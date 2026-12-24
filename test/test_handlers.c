@@ -589,9 +589,9 @@ static int test_authorization_code_flow(void) {
     if (status != 400 || !said) FAIL("/token with resource=%%FF answered %d", status);
     printf("✓ a parameter that doesn't decode to text is refused, on a query or a form\n");
 
-    /* A request too long to come back to after sign-in is the request's fault, at its
-       redirect URI: too long as it is, or once encoded for the login page, which triples
-       each '&' and '='. No session, so it's on its way to sign in. */
+    /* A request too long to come back to after sign-in: too long as it is, or once encoded
+       for the login page, which triples each '&' and '='. Nobody has signed in, so it's
+       refused here: padding would else send anyone from this server to any client's. */
     static const int empty_params[] = { 560, 640 };
     for (int i = 0; i < 2; i++) {
         char target[4096];
@@ -603,15 +603,14 @@ static int test_authorization_code_flow(void) {
         }
         bad = request("GET", target, NULL, NULL, NULL, NULL);
         status = bad.status;
-        said = bad.location && strstr(bad.location, "error=invalid_request") &&
-               strstr(bad.location, "state=st8");
+        said = !bad.location && strstr(bad.body, "too long to sign in with");
         reply_free(&bad);
-        if (status != 302 || !said) {
+        if (status != 400 || !said) {
             FAIL("/authorize with %d empty parameters, on its way to sign in, answered %d",
                  empty_params[i], status);
         }
     }
-    printf("✓ a request too long to sign in with, as it is or encoded, is refused at its redirect URI\n");
+    printf("✓ a request too long to sign in with, as it is or encoded, is refused here, not at its redirect URI\n");
 
     /* Anything else wrong with a request is the app's to hear, at its redirect URI, once the
        user has signed in: before that, a request broken on purpose would send anyone from
