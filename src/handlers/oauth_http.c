@@ -61,10 +61,10 @@ static HttpResponse *response_bearer_error(const char *error_code,
  * JSON/Form Parsing Helpers
  * ========================================================================== */
 
-/* Parse form-urlencoded parameter (application/x-www-form-urlencoded)
- * OAuth2-specific: automatically URL-decodes values.
- * Kept local since form parsing is only needed for /token endpoint. */
-static char *form_get_param(const char *body, const char *key) {
+/* A form-urlencoded parameter, URL-decoded (application/x-www-form-urlencoded): NULL if it
+ * isn't there, "" if it was sent without a value.
+ * Kept local: only the OAuth endpoints use it. */
+static char *form_value(const char *body, const char *key) {
     if (!body || !key) return NULL;
 
     char search[128];
@@ -119,6 +119,17 @@ static char *form_get_param(const char *body, const char *key) {
 
     OPENSSL_cleanse(value_encoded, len);
     free(value_encoded);
+    return value;
+}
+
+/* As form_value, with one sent without a value NULL too, as if it were left out (RFC 6749
+ * Section 3.2) */
+static char *form_get_param(const char *body, const char *key) {
+    char *value = form_value(body, key);
+    if (value && !value[0]) {
+        free(value);
+        return NULL;
+    }
     return value;
 }
 
@@ -1338,12 +1349,16 @@ done:
 /*
  * A query parameter, decoded into out. Returns 1, or 0 if it isn't there, or -1 if it's
  * longer than out holds: the only way a decode fails here, since the router refuses a
- * query that doesn't decode to text. out is "" unless it returns 1.
+ * query that doesn't decode to text. out is "" unless it returns 1. One sent without a
+ * value is as if it were left out (RFC 6749 Section 3.1).
  */
 static int query_param(const char *query, const char *name, char *out, size_t size) {
     char *encoded = http_query_get_param(query, name);
     out[0] = '\0';
-    if (!encoded) return 0;
+    if (!encoded || !encoded[0]) {
+        free(encoded);
+        return 0;
+    }
     int fits = str_url_decode(out, size, encoded) >= 0;
     free(encoded);
     if (!fits) out[0] = '\0';
@@ -1453,10 +1468,7 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
             return response_json_error(400, "Invalid client_id or redirect_uri");
         }
         char resource[2048];
-        char *resource_enc = http_query_get_param(query_string, "resource");
-        int decoded = resource_enc ? str_url_decode(resource, sizeof(resource), resource_enc) : -1;
-        free(resource_enc);
-        if (decoded < 0) {
+        if (query_param(query_string, "resource", resource, sizeof(resource)) != 1) {
             return response_json_error(400, "A client_id that is a URL needs resource: the address "
                                             "of the server it signs in to");
         }
@@ -2027,7 +2039,7 @@ HttpResponse *revoke_handler(const HttpRequest *req) {
     HttpResponse *cred_err = client_credentials(req, body, &client_id_str, &client_key_id_str,
                                                 &client_secret);
     if (cred_err) return cred_err;
-    char *token = form_get_param(body, "token");
+    char *token = form_value(body, "token");  /* an empty one is a token nobody has */
 
     /* Parse optional parameter */
     char *token_type_hint = form_get_param(body, "token_type_hint");
@@ -2171,8 +2183,9 @@ HttpResponse *introspect_handler(const HttpRequest *req) {
 
     const char *body = req->body ? req->body : "";
 
-    /* Parse required parameters */
-    char *token = form_get_param(body, "token");
+    /* Parse required parameters. An empty token is one that isn't active: a resource server
+       passes on what it was sent, and an error would be about its own request. */
+    char *token = form_value(body, "token");
     char *resource_server_id_str = form_get_param(body, "resource_server_id");
     char *resource_server_key_id_str = form_get_param(body, "resource_server_key_id");
     char *resource_server_secret = form_get_param(body, "resource_server_secret");

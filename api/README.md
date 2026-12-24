@@ -1552,6 +1552,8 @@ already issued stay valid until they expire.
 - `refresh_token` - Refresh access token
 - `client_credentials` - Machine-to-machine authentication
 
+A parameter sent without a value, `scope=` say, is as if it were left out (RFC 6749 Section 3.2).
+
 #### Client authentication
 
 A confidential client authenticates by any of these, at `/token` and `/revoke`, one per
@@ -1768,6 +1770,8 @@ OAuth2 authorization endpoint (RFC 6749 Section 3.1). Initiates authorization co
 | state                 | string        | No          | CSRF protection token, given back as it came: at most 1023 bytes, before URL-encoding |
 | code_challenge        | string        | Yes         | PKCE challenge (required for all authorization_code clients) |
 | code_challenge_method | string        | Yes         | Must be "S256"                                               |
+
+A parameter sent without a value, `scope=` say, is as if it were left out (RFC 6749 Section 3.1).
 
 A user who has to sign in first, or finish MFA, is sent to a page that comes back to this
 request, so for them all of it has to fit too: its path and query, as sent, at most 2047

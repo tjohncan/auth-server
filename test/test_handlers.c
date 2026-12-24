@@ -626,6 +626,7 @@ static int test_authorization_code_flow(void) {
         const char *says;
     } asks[] = {
         { "code", "openid", 1023, NULL, NULL, 302, "code=" },
+        { "code", "", 1023, NULL, NULL, 302, "code=" },  /* no value: as if left out */
         { "code", "openid", 1024, NULL, NULL, 302, "error=invalid_request&error_description=state%20cannot" },
         { "code", "a%5Cb", 1023, NULL, NULL, 302, "error=invalid_scope" },
         { "token", "openid", 1023, NULL, NULL, 302, "error=unsupported_response_type" },
@@ -1391,6 +1392,7 @@ static int test_client_credentials(void) {
     if (!refused) FAIL("a wrong resource server secret at /introspect answered %d: %s", r.status, r.body);
     reply_free(&r);
     printf("✓ a resource server whose credentials don't authenticate gets 401 at /introspect\n");
+    if (introspect_active("", rs_a, ka, sa) != 0) FAIL("an empty token wasn't answered as inactive");
 
     /* 1b. The standard methods, as off-the-shelf libraries send them. A generated secret
            begins with its key's ID, so client_secret_post needs no client_key_id, and
@@ -2844,6 +2846,15 @@ static int test_database_failures(void) {
     got = field(&r, "refresh_token", rt, sizeof(rt)) == 0;
     reply_free(&r);
     if (status != 200 || !got) FAIL("the same token, without the scope, answered %d", status);
+
+    /* Sent without a value, a parameter is as if left out (RFC 6749 Section 3.2) */
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s"
+             "&scope=&resource=&client_key_id=&client_secret=", rt, g_ui_client);
+    r = post_form("/token", form);
+    status = r.status;
+    got = field(&r, "refresh_token", rt, sizeof(rt)) == 0;
+    reply_free(&r);
+    if (status != 200 || !got) FAIL("a refresh with empty parameters answered %d", status);
 
     /* A second resource server linked, so a refresh that names none has no one to fall
        back on: invalid_target, and the same token works when it names one */
