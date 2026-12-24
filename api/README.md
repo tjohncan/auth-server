@@ -1136,9 +1136,7 @@ Update client configuration.
 Query: `id` (required)
 Body: `display_name`, `note`, TTL/MFA settings, `is_active` (all optional)
 
-The durations follow the same rules as on create. The console's edit form sends the stored
-TTL back with every change, so a client stored over the access-token limit can't be edited
-there until its TTL is lowered.
+The durations follow the same rules as on create.
 
 A client registered from its document ([`POST /api/admin/client-documents`](#post-apiadminclient-documents)) is the operator's to change, by registering the document again: an update to one answers `409`, unless it only sets `is_active`. Deactivating it
 is how an organization keeps an agent out of its resource server. The operator withdraws one

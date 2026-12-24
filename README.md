@@ -185,7 +185,7 @@ Examples:
 - `org_exists(db, code_name)` - Check if organization exists
 - `user_create(db, username, email, password, out_id)` - Create user with hashed password
 - `client_link_resource_server_bootstrap(db, org_code_name, client_id, address)` - Link client to API
-- `oauth_session_create(db, user_pin, token, auth_method, ttl, out_id)` - Create browser session
+- `oauth_session_create(db, user_pin, user_id, token, auth_method, ip, ua, ttl, out_id)` - Create browser session
 - `oauth_auth_code_consume(db, code, out_data)` - Atomically consume auth code with replay detection
 - `oauth_token_rotate_refresh(db, old_token, new_token, ttl, out_data, out_id)` - Refresh token rotation
 
@@ -240,7 +240,7 @@ Business logic for user authentication and session management.
 - **Design**: Coordinates password verification with session creation in single operation
 
 Examples:
-- `session_authenticate_and_create(db, username, password, ip, ua, ttl, out_token, out_pin)` - Verify credentials and create session
+- `session_authenticate_and_create(db, username, password, ip, ua, ttl, out_token, out_pin, out_require_mfa)` - Verify credentials and create session
 
 ### 5. Session HTTP Handler Layer (`src/handlers/session_http.c`)
 HTTP endpoints for user authentication and management.
@@ -270,8 +270,8 @@ Business logic for OAuth2 token operations.
 - **Security**: Replay attack detection via return codes (0=success, 1=replay, -1=refused, -2=server failure, and for a resource, scope or grant type the credential doesn't cover -3, -4 and -5)
 
 Examples:
-- `oauth_exchange_authorization_code(db, client_id, code, redirect_uri, verifier, resource, out_response)` - Exchange auth code for tokens
-- `oauth_refresh_access_token(db, client_id, refresh_token, scope, resource, out_response)` - Rotate refresh token and issue new access token
+- `oauth_exchange_authorization_code(db, client, code, redirect_uri, verifier, resource, out_response)` - Exchange auth code for tokens
+- `oauth_refresh_access_token(db, client, refresh_token, scope, resource, out_response)` - Rotate refresh token and issue new access token
 
 ### 7. OAuth2 HTTP Handler Layer (`src/handlers/oauth_http.c`)
 HTTP endpoint for OAuth2 token operations.
@@ -657,7 +657,8 @@ See **[sql/README.md](sql/README.md)** for full schema documentation. Key design
 
 **Token Security**
 - All tokens (session, auth code, refresh, access) stored as SHA-256 hashes — database compromise yields no usable credentials. 
-    Tokens are 256-bit CSPRNG output; reversing the hash is 2^256 work, identical to guessing the token blind. 
+    Session and refresh tokens are 256-bit CSPRNG output; reversing the hash is 2^256 work, identical to guessing the token blind. 
+    Authorization codes and access tokens are JWTs, and it's their signature that can't be made up, which the hash doesn't give away. 
     Collision probability at 1 billion active tokens: p ~ 10^-59
 - Partial unique indexes enforce single-use semantics
 - Refresh token rotation with chain tracking for replay detection
@@ -841,6 +842,17 @@ behaves the same way, in smaller measure: a write that meets another's SQLite wr
 waits for it (up to the 2.2 s busy timeout, then fails), and on PostgreSQL every query is a
 round trip the worker spends waiting, for about 20 seconds at most when the database's host
 stops answering; that request then fails.
+
+**On SQLite, a power cut can undo the last commits.**
+The server sets `synchronous = NORMAL` on its write-ahead log, where SQLite's default is `FULL`:
+a commit is written but not waited for on its way to the disk, which would cost each write
+milliseconds. If the server stops or crashes, nothing is lost. If the machine loses power or its
+system crashes, the database is whole and the last commits may not be in it, as far back as the
+system hadn't written them out, by default about half a minute on Linux. Something the server has
+answered for can come undone with them: a revoked token or a closed session live again, a
+recovery code unspent, a changed password the old one. After such a crash, look at what was
+revoked or changed in the minute before it. On PostgreSQL each commit waits for its disk, but for
+the log of client and resource server key use.
 
 ## Design Philosophy
 

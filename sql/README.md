@@ -22,7 +22,7 @@ This schema supports:
 - **OAuth2 flows**: Authorization Code + PKCE, Client Credentials, Refresh Token Rotation
 - **Enterprise features**: Multi-tenant organizations, SSO across clients, session management
 - **Security**: MFA (TOTP), passwordless login, recovery codes, email verification
-- **Audit**: History tables track all changes, usage logs for security monitoring
+- **Audit**: History tables track changes to accounts, organizations, clients and their keys; usage logs for security monitoring
 
 ## Design Principles
 
@@ -35,7 +35,8 @@ This schema supports:
 - `updated_at` - Must be set explicitly in every UPDATE query
 
 **History Tables:**
-- Companion `history__*` tables track all UPDATEs and DELETEs
+- Companion `history__*` tables track all UPDATEs and DELETEs of each table whose primary key is `pin`
+- The others have none: sessions, tokens, emailed links, usage logs, and the server's own signing and encryption keys
 - Populated automatically via triggers
 - Retain original column types for accurate historical records
 
@@ -49,7 +50,7 @@ This schema supports:
 **Soft vs Hard Delete:**
 - `is_active` flag for soft-delete where foreign keys or audit require row retention
 - Hard DELETE for tokens and other high-volume transient data
-- All deletes captured in history tables before removal
+- Deletes from a table with history are captured there before removal; those of tokens and other transient data leave no trace
 
 ## Schema Organization
 
@@ -83,7 +84,7 @@ Authentication sessions, OAuth flows, and verification tokens.
 - `authorization_code` - Short-lived codes exchanged for tokens
 - `refresh_token` - Long-lived tokens for obtaining new access tokens
 - `access_token` - Bearer tokens for API access
-- `passwordless_login_token` - One-time codes for email-based login
+- `passwordless_login_token` - One-time links for email-based login
 - `email_verification_token` - Confirm email ownership
 - `password_reset_token` - Self-service password reset
 - `invitation_token` - RS-provisioned user invitation (password set, and the address verified when the invitation was emailed)
@@ -228,7 +229,7 @@ Organizations own both resource servers and clients. The `client_resource_server
 
 Users can authenticate via:
 1. **Password** - Traditional email/username + password
-2. **Passwordless** - One-time code sent to email
+2. **Passwordless** - One-time link sent to email
 3. **Both** - User choice at login time
 
 MFA requirements are enforced at authorization time depending on client's policy and user's preference.
