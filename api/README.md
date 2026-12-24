@@ -609,7 +609,8 @@ deactivated stays deactivated.
   client would take, `doc-` and 32 hex digits). An organization sets its resource servers'
   addresses itself, so for a URL that is one the answer names the server and its organization,
   and the operator can change it: `POST /api/admin/organization-keys` for that organization, then
-  `PUT /api/admin/resource-servers` with the key
+  `PUT /api/admin/resource-servers` with the key. A deactivated organization can't be given a key,
+  or use one, so activate it first (`POST /api/admin/organizations/activate`)
 - **500 Internal Server Error** (the server failed; nothing is left made)
 
 **Example**:
@@ -2020,9 +2021,10 @@ leave them permanently unable to revoke their own tokens, so a "logged out" user
 would stay alive until it expired. Clients can only revoke their own tokens.
 
 Because a public `client_id` is not a secret, this endpoint is effectively open — which grants an
-attacker nothing. Revocation requires the exact token string, tokens are 256-bit CSPRNG output,
-and anyone able to supply a valid token could simply *use* it rather than destroy it. The endpoint
-is rate-limited at the edge (see `deployment/nginx/`) so it cannot be hammered.
+attacker nothing. Revocation requires the exact token string, which can't be guessed (a refresh
+token is 256 random bits, and an access token is signed), and anyone able to supply a valid token
+could simply *use* it rather than destroy it. The endpoint is rate-limited at the edge (see
+`deployment/nginx/`) so it cannot be hammered.
 
 **Request**:
 ```http

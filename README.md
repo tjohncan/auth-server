@@ -852,7 +852,7 @@ system hadn't written them out, by default about half a minute on Linux. Somethi
 answered for can come undone with them: a revoked token or a closed session live again, a
 recovery code unspent, a changed password the old one. After such a crash, look at what was
 revoked or changed in the minute before it. On PostgreSQL each commit waits for its disk, but for
-the log of client and resource server key use.
+the log of key use.
 
 ## Design Philosophy
 
