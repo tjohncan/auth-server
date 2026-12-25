@@ -4129,10 +4129,13 @@ static int url_sign_in_checks(void) {
     /* 1b. A redirect over https to this computer gets the warning too, however its address
            is spelled, as a browser reads it: the document is registered for a second
            resource server, with an https redirect URI for each spelling, and one elsewhere,
-           which the page names instead */
+           which the page names instead. This server's address puts another host where a
+           user's name goes, and past a backslash, where a browser ends a host: the page
+           shows the one it's at */
     char rs2[33], doc2[1024], query2[320], body2[4096], target2[2048];
     snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"signin_mcp2\","
-             "\"display_name\":\"Signin MCP 2\",\"address\":\"https://mcp2.signin.example/mcp\"}", g_org_id);
+             "\"display_name\":\"Signin MCP 2\",\"address\":\"https://mcp.signin.example@"
+             "mcp2.signin.example\\\\@mcp.signin.example/mcp\"}", g_org_id);
     if (admin_create("/api/admin/resource-servers", json, "id", rs2, sizeof(rs2)) != 0) return 1;
     static const struct { const char *uri, *encoded; int computer; } https_redirects[] = {
         { "https://localhost:8443/callback", "https%3A%2F%2Flocalhost%3A8443%2Fcallback", 1 },
@@ -4160,9 +4163,9 @@ static int url_sign_in_checks(void) {
     }
     for (size_t i = 0; i < sizeof(https_redirects) / sizeof(https_redirects[0]); i++) {
         snprintf(target2, sizeof(target2), SIGNIN_QUERY, SIGNIN_URL_ENC, https_redirects[i].encoded,
-                 "https%3A%2F%2Fmcp2.signin.example%2Fmcp");
+                 "https%3A%2F%2Fmcp.signin.example%40mcp2.signin.example%5C%40mcp.signin.example%2Fmcp");
         r = request("GET", target2, g_admin_cookie, NULL, NULL, NULL);
-        int page = r.status == 200 && r.body != NULL;
+        int page = r.status == 200 && r.body && strstr(r.body, "(<code>mcp2.signin.example</code>)");
         int warned = page && strstr(r.body, "a program on this computer") != NULL;
         reply_free(&r);
         if (!page || warned != https_redirects[i].computer) {

@@ -1070,12 +1070,18 @@ static const char *escaped(const char *text, char *out, size_t size) {
     return out;
 }
 
-/* Where a resource server is, by its address: the host, and the port if it has one. An
-   address is text its organization chose, so one with no "://" is read from its start. */
+/* Where a resource server is, by its address: the host, and the port if it has one, as a
+   browser reads them. An address is text its organization chose, so one with no "://" is read
+   from its start, a host ends at '\\' as it does at '/', and what stands before an '@' is a
+   user's name, which could be another host's. */
 static void address_host(const char *address, char *out, size_t size) {
-    const char *at = strstr(address, "://");
-    at = at ? at + 3 : address;
-    snprintf(out, size, "%.*s", (int)strcspn(at, "/?#"), at);
+    const char *host = strstr(address, "://");
+    host = host ? host + 3 : address;
+    const char *end = host + strcspn(host, "/\\?#");
+    for (const char *c = host; c < end; c++) {
+        if (*c == '@') host = c + 1;
+    }
+    snprintf(out, size, "%.*s", (int)(end - host), host);
 }
 
 /* The scopes a request names, as a consent page lists them: one to a line, each in a box of
