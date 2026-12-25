@@ -1034,6 +1034,13 @@ static void handle_connection_event(EventLoop *loop, Connection *conn, uint32_t 
     }
 }
 
+/* Seconds on a clock nobody sets */
+static time_t steady_seconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec;
+}
+
 /*
  * close_idle_connections - Check for and close timed-out connections
  *
@@ -1121,7 +1128,7 @@ int event_loop_run(EventLoop *loop, RequestHandler handler, void *context) {
     struct epoll_event events[MAX_EPOLL_EVENTS];
 
     /* Track last timeout check to avoid excessive scanning under load */
-    time_t last_timeout_check = time(NULL);
+    time_t last_timeout_check = steady_seconds();
     int rc = 0;
 
     /* Main loop */
@@ -1165,9 +1172,10 @@ int event_loop_run(EventLoop *loop, RequestHandler handler, void *context) {
             }
         }
 
-        /* Check for idle connections every 5 seconds (wall-clock time)
-         * This ensures timeouts are enforced even under sustained load */
-        time_t now = time(NULL);
+        /* Check for idle connections every 5 seconds, by the clock their timeouts are
+         * measured on, so that a wall clock set back doesn't stop the checks until it has
+         * caught up. This ensures timeouts are enforced even under sustained load */
+        time_t now = steady_seconds();
         if (now - last_timeout_check >= 5) {
             close_idle_connections(loop);
             last_timeout_check = now;

@@ -183,15 +183,19 @@ int email_send(const config_t *config,
      * (malloc mutex may be held by another thread). _exit() reclaims all memory. */
     OPENSSL_cleanse(jb->buf, jb->len);
 
-    /* Wait for grandchild with timeout */
-    time_t deadline = time(NULL) + EMAIL_TIMEOUT_SECONDS;
+    /* Wait for grandchild with timeout, by a clock nobody sets: one put forward would end a
+     * command that's still sending */
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    time_t deadline = now.tv_sec + EMAIL_TIMEOUT_SECONDS;
     int status;
     pid_t result;
 
     for (;;) {
         result = waitpid(email_pid, &status, WNOHANG);
         if (result != 0) break;
-        if (time(NULL) >= deadline) break;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec >= deadline) break;
         struct timespec ts = {0, 100000000};
         nanosleep(&ts, NULL);
     }
