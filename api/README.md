@@ -1617,7 +1617,7 @@ code_verifier=<pkce_verifier>
 | client_id     | Yes         | Client UUID (hex-encoded)                                   |
 | code_verifier | Yes         | PKCE verifier (required for all authorization_code clients): 43 to 128 of `A-Z a-z 0-9 - . _ ~` (RFC 7636); any other is refused with `invalid_grant` |
 | resource      | No          | Resource server address (RFC 8707)                          |
-| client_key_id | Conditional | Client key UUID (required for confidential clients)         |
+| client_key_id | Conditional | Client key UUID: only with a secret the caller chose (see [Client authentication](#client-authentication)) |
 | client_secret | Conditional | Client secret (required for confidential clients)           |
 
 **Success Response** (200 OK):
@@ -1648,7 +1648,6 @@ Content-Type: application/x-www-form-urlencoded
 grant_type=refresh_token&
 refresh_token=<refresh_token>&
 client_id=<client_id>&
-client_key_id=<client_key_id>&        # confidential clients only
 client_secret=<client_secret>&        # confidential clients only
 scope=<optional_scope>
 ```
@@ -1660,7 +1659,7 @@ scope=<optional_scope>
 | grant_type    | Yes                | Must be `refresh_token`                      |
 | refresh_token | Yes                | Valid refresh token                          |
 | client_id     | Yes                | Client UUID (hex-encoded)                    |
-| client_key_id | Confidential only  | Client key UUID (hex-encoded)                |
+| client_key_id | Conditional        | Client key UUID: only with a secret the caller chose |
 | client_secret | Confidential only  | Client secret                                |
 | scope         | No                 | Requested scope (must be subset of original) |
 | resource      | No                 | Resource server address (RFC 8707)           |
@@ -1726,7 +1725,7 @@ resource=<resource_address>
 |---------------|------------|--------------------------------------------------------|
 | grant_type    | Yes        | Must be `client_credentials`                           |
 | client_id     | Yes        | Client UUID (hex-encoded)                              |
-| client_key_id | Yes        | Client key UUID (hex-encoded, identifies which secret) |
+| client_key_id | Conditional | Client key UUID: only with a secret the caller chose |
 | client_secret | Yes        | Client secret (plaintext)                              |
 | scope         | No         | Requested scopes (space-separated); not checked against any list, see below |
 | resource      | No         | Resource server address (RFC 8707)                     |
@@ -1747,7 +1746,7 @@ resource=<resource_address>
   by scope (README, Deliberate Tradeoffs).
 - No refresh token issued (machine clients re-authenticate when token expires)
 - Only available for confidential clients with `grant_type=client_credentials`
-- Requires client authentication with client_key_id + client_secret
+- Requires client authentication, by any of the methods under [Client authentication](#client-authentication)
 - Successful authentications logged to `client_key_usage` table
 
 **Example**:
@@ -2019,7 +2018,7 @@ answered as any token that isn't the client's: 200, with nothing revoked. Revoki
 access away, so an agent may revoke its tokens by its URL or its client ID, with
 `client_id_documents` on or off, and after its registration is withdrawn.
 
-**Security**: Confidential clients must authenticate (`client_key_id` + `client_secret`). Public
+**Security**: Confidential clients must authenticate, as at [`/token`](#client-authentication). Public
 clients identify themselves with `client_id` alone — they hold no secret, and requiring one would
 leave them permanently unable to revoke their own tokens, so a "logged out" user's refresh token
 would stay alive until it expired. Clients can only revoke their own tokens.
@@ -2049,7 +2048,7 @@ client_secret=<client_secret>         # confidential clients only
 | token           | Yes                | The token to revoke (access or refresh token)                           |
 | token_type_hint | No                 | Hint about token type: `access_token` or `refresh_token` (optimization) |
 | client_id       | Yes                | Client UUID (hex-encoded)                                               |
-| client_key_id   | Confidential only  | Client key UUID (hex-encoded)                                           |
+| client_key_id   | Conditional        | Client key UUID: only with a secret the caller chose                    |
 | client_secret   | Confidential only  | Client secret for authentication                                        |
 
 **Success Response** (200 OK):

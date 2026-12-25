@@ -133,6 +133,10 @@ static char *form_get_param(const char *body, const char *key) {
     return value;
 }
 
+/* What a client that has to authenticate hears when it doesn't, at /token and /revoke */
+#define NO_CLIENT_CREDENTIALS "Client authentication required: HTTP Basic, or client_secret in " \
+                              "the form, where a secret the client chose also needs client_key_id"
+
 /* Whether the client sent its credentials by HTTP Basic */
 static int sent_basic(const HttpRequest *req) {
     const char *auth = http_request_get_header(req, "Authorization");
@@ -250,7 +254,7 @@ static HttpResponse *authenticate_token_client(db_handle_t *db,
     if (!client_key_id_str || !client_secret) {
         log_info("Confidential client without a key at %s", operation);
         return client_unauthenticated(req,
-            "client_key_id and client_secret required for confidential clients");
+            NO_CLIENT_CREDENTIALS);
     }
 
     unsigned char client_key_id[16];
@@ -767,7 +771,7 @@ HttpResponse *token_handler(const HttpRequest *req) {
              * are a failure to authenticate, not a malformed request (RFC 6749 §5.2).
              * All three grants must answer the same way to the same mistake. */
             return client_unauthenticated(req,
-                                         "client_key_id and client_secret required for client_credentials grant");
+                                         NO_CLIENT_CREDENTIALS);
         }
 
         char scope_err[256];
