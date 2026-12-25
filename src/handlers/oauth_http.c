@@ -1214,13 +1214,19 @@ static int consent_check(db_handle_t *db, signing_key_t **key, const char *value
     return strcmp(verdict, "allow") == 0 ? 1 : -1;
 }
 
-/* Whether this request is a user's own click on a page of this server's, in a browser
-   that says so: Fetch Metadata, sent on a real click and not on a script's navigation or
-   a prefetch */
+/* Whether this request follows a link on a page of this server's, as the browser says in
+   its Fetch Metadata: a navigation from this origin, and no prefetch. Sec-Fetch-User, which
+   tells a click from a script's navigation, has to say a click where there is one. Safari
+   sends none, and nor does any browser on an iPhone or iPad, all built on WebKit (its bug
+   247697), so a request without it passes: the only scripts on this origin are this
+   server's own, and the consent's token is what ties it to this session and request. */
 static int user_clicked(const HttpRequest *req) {
     const char *site = http_request_get_header(req, "Sec-Fetch-Site");
+    const char *mode = http_request_get_header(req, "Sec-Fetch-Mode");
+    const char *dest = http_request_get_header(req, "Sec-Fetch-Dest");
     const char *user = http_request_get_header(req, "Sec-Fetch-User");
-    return site && strcmp(site, "same-origin") == 0 && user && strcmp(user, "?1") == 0 &&
+    return site && strcmp(site, "same-origin") == 0 && mode && strcmp(mode, "navigate") == 0 &&
+           dest && strcmp(dest, "document") == 0 && (!user || strcmp(user, "?1") == 0) &&
            !http_request_get_header(req, "Sec-Purpose") && !http_request_get_header(req, "Purpose");
 }
 

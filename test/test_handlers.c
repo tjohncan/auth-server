@@ -958,7 +958,9 @@ static int test_authorization_code_flow(void) {
  * ============================================================================ */
 
 /* The headers of a user's own click on a link, which a consent link needs */
-#define CLICKED "Sec-Fetch-Site: same-origin\r\nSec-Fetch-User: ?1\r\n"
+#define FOLLOWED(site) "Sec-Fetch-Site: " site "\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n"
+#define CLICKED FOLLOWED("same-origin") "Sec-Fetch-User: ?1\r\n"
+#define CLICKED_IN_SAFARI FOLLOWED("same-origin")
 
 /* The link on a consent page whose token carries verdict, its &amp; unescaped: 0 or -1 */
 static int consent_link(const char *page, const char *verdict, char *out, size_t size) {
@@ -4207,7 +4209,10 @@ static int url_sign_in_checks(void) {
     struct { const char *target, *cookie, *headers; } refused[] = {
         { tampered, g_admin_cookie, CLICKED },
         { link, g_admin_cookie, "Sec-Fetch-Site: same-origin\r\n" },
-        { link, g_admin_cookie, CLICKED "Sec-Purpose: prefetch\r\n" },
+        { link, g_admin_cookie, FOLLOWED("same-origin") "Sec-Fetch-User: ?0\r\n" },
+        { link, g_admin_cookie, FOLLOWED("cross-site") },
+        { link, g_admin_cookie, FOLLOWED("none") },
+        { link, g_admin_cookie, CLICKED_IN_SAFARI "Sec-Purpose: prefetch\r\n" },
         { after, g_admin_cookie, CLICKED },
         { link, "__Host-session=0123456789abcdef", CLICKED },
         { plus, g_admin_cookie, CLICKED },
@@ -4222,8 +4227,9 @@ static int url_sign_in_checks(void) {
                                               redirected ? " with a redirect" : "");
     }
 
-    /* 3. Deny: access_denied at the redirect URI */
-    r = request("GET", deny, g_admin_cookie, CLICKED, NULL, NULL);
+    /* 3. Deny: access_denied at the redirect URI. Safari, and any browser on an iPhone, sends
+          no Sec-Fetch-User */
+    r = request("GET", deny, g_admin_cookie, CLICKED_IN_SAFARI, NULL, NULL);
     int denied = r.status == 302 && r.location && strstr(r.location, "error=access_denied");
     reply_free(&r);
     if (!denied) FAIL("Deny didn't answer access_denied");
@@ -4245,7 +4251,7 @@ static int url_sign_in_checks(void) {
         if (allow_link_aged(link, g_admin_cookie, i ? 700 : 500, aged, sizeof(aged)) != 0) {
             FAIL("could not make an older Allow link");
         }
-        r = request("GET", aged, g_admin_cookie, CLICKED, NULL, NULL);
+        r = request("GET", aged, g_admin_cookie, CLICKED_IN_SAFARI, NULL, NULL);
         aged_status[i] = r.status;
         reply_free(&r);
     }

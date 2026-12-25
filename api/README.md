@@ -1872,9 +1872,11 @@ server and the scopes asked for.
 
 Allow and Deny are links back to the same request with `consent=<token>` appended. The token
 holds for this browser's session, this exact request and ten minutes. It must be the request's
-last parameter, and its only `consent`, and the request must come from a click: `Sec-Fetch-Site: same-origin` and
-`Sec-Fetch-User: ?1`, with no `Sec-Purpose`, which current browsers send on a user's click and
-not on a script's navigation or a prefetch. Allow answers with a code as usual; Deny with
+last parameter, and its only `consent`, and the request must come from the page's own link:
+`Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`, with no
+`Sec-Purpose`, as current browsers send them (Safari from 16.4), and not for a prefetch or a link on
+another site. `Sec-Fetch-User`, which marks a user's click, must be `?1` where it's sent. Safari and
+the browsers on an iPhone or iPad don't send it. Allow answers with a code as usual; Deny with
 `error=access_denied`. A second click on Allow within the ten minutes gets a second code, for
 the same client, redirect URI and PKCE challenge, so only the verifier the first one needs can
 redeem it.
