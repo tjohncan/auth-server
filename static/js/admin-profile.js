@@ -422,7 +422,9 @@ function showChangePassword() {
 async function changePassword(currentPassword, newPassword) {
     try {
         await apiPost('/user/password', { current_password: currentPassword, new_password: newPassword });
-        showAlert('Password changed successfully!');
+        showAlert('Password changed. Other places you\'re signed in, and apps you\'ve connected, ' +
+                  'stay signed in. If someone else may have been using your account, ask your ' +
+                  'administrator to close them.');
     } catch (error) {
         showAlert('Failed to change password: ' + error.message);
     }
