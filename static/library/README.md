@@ -241,13 +241,15 @@ Removes tokens and PKCE data from storage, and cancels any scheduled refresh.
 client.clearTokens();
 ```
 
-This only makes this browser forget the tokens. The refresh token stays valid at the server until it expires. To end a session, call `logout()`.
+This only makes this browser forget the tokens. The refresh token stays valid at the server until it expires. To end the app's session, call `logout()`.
 
 ---
 
 #### `logout()`
 
-Logs out: clears local state as `clearTokens()` does, then revokes at the server the refresh token, which revokes its whole grant, or, for a client that issues no refresh token, the access token. A refresh in flight finds the tokens gone and stores nothing. Until a session is stored again, this instance doesn't call `onSessionExpired`: a refresh or request still in flight that finds the tokens gone just fails. The revocation is sent with `keepalive`, so it goes out even if the page navigates away before it's answered. If it can't be sent (offline, server down), the user is still logged out on this device.
+Logs out: clears local state as `clearTokens()` does, then revokes at the server the refresh token, which revokes its whole grant, or, for a client that issues no refresh token, the access token. A refresh in flight finds the tokens gone and stores nothing. Until a session is stored again, this instance doesn't call `onSessionExpired`: a refresh or request still in flight that finds the tokens gone just fails. The revocation is sent with `keepalive`, so it goes out even if the page navigates away before it's answered. If it can't be sent (offline, server down), the app is still logged out on this device.
+
+The user's session at the auth server stays open, as single sign-on has it: the next `authorize()`, by this app or another, goes straight through as the same user, with no password. On a shared computer, tell the user to log out at the server too, with Log Out in its console (`/admin`).
 
 ```javascript
 await client.logout();

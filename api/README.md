@@ -199,7 +199,8 @@ Reactivate it by its username (`POST /api/admin/users/activate`).
 
 The public base URL comes from `server_host` and `server_port`: `http://localhost:PORT` while
 `server_host` is `localhost`, `https://HOST` otherwise. Set `server_host` before bootstrapping,
-since bootstrap can't be re-run to change these.
+since bootstrap can't be re-run to change these. To change it later, see
+[Changing `server_host`](../deployment/README.md#changing-server_host).
 
 The management UI client is created with `require_mfa` off, and should stay that way: the
 console is where users enroll their first MFA method, and `/authorize` turns away a user

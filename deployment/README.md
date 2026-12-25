@@ -95,7 +95,7 @@ cp .env.example .env && chmod 600 .env    # it holds the database's password
 # refuses to start on. Before the first start, set in auth.conf:
 #   server_host = auth.yourdomain.com   (bootstrap stores the console's URLs from it, tokens
 #                                        carry it as their issuer, and emailed links use it;
-#                                        bootstrap can't be re-run to change them)
+#                                        to change it later, see Changing server_host)
 #   encryption_key = <a long random secret>
 #   password_min_length = 8             (or more, up to 43)
 #   strict = true                       (then the server refuses to start on the placeholder
@@ -225,7 +225,8 @@ last entry. (Putting nginx between the ALB and the server, with `real_ip` config
 2. Create a service user: `useradd -r -s /bin/false authserver`
 3. Place the project in `/opt/auth-server` and configure `auth.conf`. Set `server_host` to the
    public hostname and `encryption_key` before the first start: bootstrap stores the console's
-   URLs from `server_host`, and can't be re-run to change them. Set `password_min_length` (8 to
+   URLs from `server_host` ([Changing `server_host`](#changing-server_host) says how to change
+   them later). Set `password_min_length` (8 to
    43) and `strict = true`, so the server refuses to start on the placeholder key, a shorter
    password minimum, or passwords hashed with too few PBKDF2 iterations
 4. Give `data/` and `auth.conf`, which hold the accounts and the encryption key, to the service
@@ -263,6 +264,40 @@ systemctl enable auth-server
 systemctl start auth-server
 systemctl status auth-server
 ```
+
+## Changing `server_host`
+
+Bootstrap stores the console's API address and redirect URI, made from `server_host`. Once the
+server has another name, `/admin` tells everyone "No management setups found" until both are
+changed as well. With the server running under its new name, make a key for the console's
+organization, on the server's host (`system`, unless bootstrap was given another code name; with
+Docker Compose, `docker exec auth-server ./auth-server ...`):
+
+```bash
+./auth-server --admin POST /api/admin/organization-keys '{"organization_code_name": "system"}'
+```
+
+Then, with the `key_id` and `secret` it answers, and the ids each call answers:
+
+```bash
+NEW=https://auth.new.example
+call() { curl -s -H "X-Org-Key-Id: <key_id>" -H "X-Org-Key-Secret: <secret>" \
+              -H "Content-Type: application/json" "$@"; echo; }
+call "$NEW/api/admin/organizations"                                # the organization's id
+call "$NEW/api/admin/resource-servers?organization_id=<its id>"    # management_api's id
+call "$NEW/api/admin/clients?organization_id=<its id>"             # management_ui's id
+call -X PUT "$NEW/api/admin/resource-servers?id=<management_api's id>" \
+     -d "{\"address\": \"$NEW/api\"}"
+call -X POST "$NEW/api/admin/client-redirect-uris" \
+     -d "{\"client_id\": \"<management_ui's id>\", \"redirect_uri\": \"$NEW/callback\"}"
+```
+
+The console opens again. What's left is to take away its redirect URI under the name before, in
+the console, and to revoke the key (`DELETE /api/admin/organization-keys`, on the admin listener).
+
+The name is also the issuer (`iss`) in every token, which resource servers and apps check; the
+`authUrl` given to apps on the bundled library; and the address in links already emailed, which
+stop working when the name does.
 
 ## Backups
 

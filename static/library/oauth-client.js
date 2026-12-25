@@ -394,8 +394,9 @@ class OAuthClient {
      * Local state goes first, so a refresh in flight finds its token gone and leaves
      * storage alone (_executeRefresh). The revocation is best-effort: if it fails
      * (offline, server down), the user is logged out here all the same. A user who asks
-     * to log out must always end up logged out on the device in front of them, whatever
-     * the network is doing.
+     * to log out must always end up logged out of the app on the device in front of them,
+     * whatever the network is doing. Their session at the server isn't the app's to end, so
+     * the next authorize() goes straight through (README.md, logout()).
      *
      * @returns {Promise<void>}
      */

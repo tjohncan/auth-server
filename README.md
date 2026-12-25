@@ -703,7 +703,9 @@ the secret, both get in. Single-use doesn't stop an attacker who *has* the secre
 proxying, so the attacker gets in regardless and the *victim* is the one who gets rejected.
 What it reliably produces is a race between legitimate co-holders of the same seed. Guessing,
 as opposed to observing, is capped: 5 failures a minute per method, and 10 a day per user
-across methods, which leaves someone holding the password about a 1% chance a year.
+across methods, which leaves someone holding the password about a 1% chance a year. Guesses sent
+at the same instant are judged before any of them is counted, so a burst can pass either cap, by
+one for each worker at most.
 
 **The email caps can be spent by someone else.**
 Each account gets at most five reset links and five sign-in links an hour, and each address at
@@ -749,6 +751,14 @@ The same holds after a reset. A user who loses every factor and every recovery c
 manage factors any more, so an operator resets them (`POST /api/admin/users/reset-mfa`,
 localhost-only), which returns them to this starting point: confirm who is asking first.
 
+**Logging out of an app does not log out of this server.**
+An app's logout ends what the app holds: its tokens, and the grant they came from. The user's
+session here goes on, as single sign-on has it, so the next sign-in to that app, or to any other
+on this server, goes straight through with no password, on a shared computer too. Log Out in the
+console (`/admin`) ends the session. An app can't end it, or ask for a fresh sign-in:
+`/authorize` takes neither `prompt` nor `max_age`. A client's `maximum_session_seconds` limits how
+old a session it takes.
+
 **Changing a password does not sign you out everywhere.**
 A password change rotates the credential and nothing else; live sessions and refresh chains
 survive it. Compromise recovery has stronger, explicit paths here — account deactivation
@@ -789,8 +799,8 @@ incompatibility: a legacy client that omits `code_challenge` is refused, not dow
 For a client the operator or an organization registered by its ID, `/authorize` issues a code
 immediately for an authenticated, authorized user: these are first-party apps. Authorization is
 enforced structurally instead. A user must be linked to the client (`client_user`) before
-`/authorize` will issue anything, unless the client is universal, and only a resource server
-or an org admin can create that link. Two kinds of sign-in ask the user first, on a page with
+`/authorize` will issue anything, unless the client is universal, and only a resource server,
+by its key, can create that link. Two kinds of sign-in ask the user first, on a page with
 Allow and Deny:
 - an MCP agent signing in by its document's URL, every time: the operator vouches for the URL,
   and the user says whether this sign-in is theirs;
