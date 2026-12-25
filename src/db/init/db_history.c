@@ -1069,7 +1069,9 @@ static int add_missing_history_columns_postgresql(db_handle_t *db, const char *b
                                          history_columns, history_count);
     free(table_columns);
     free(history_columns);
-    return rc;
+    /* A column just added samples like any other until it's told not to */
+    return rc != 0 ? rc : keep_statistics_off_postgresql(db, base_schema, base_table_name,
+                                                         history_schema);
 }
 
 /* A PostgreSQL history table's two triggers, on update and on delete, and the function each
