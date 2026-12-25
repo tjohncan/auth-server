@@ -1,29 +1,24 @@
 #!/bin/bash
 # Send email via AWS SES CLI.
-# Requires: aws cli configured with appropriate credentials and region.
+# Requires: jq, and the aws cli configured with appropriate credentials and region.
+#
+# Each part reaches aws on a descriptor of its own, not as an argument: any user on the
+# machine can read a command's arguments in ps, and these hold a live reset or sign-in link.
+# (printf is part of bash, so it isn't a command there.) The parts can't go together as
+# --cli-input-json: aws opens that one's file twice, and a pipe is empty the second time.
+payload=$(cat)
+part() { printf '%s' "$payload" | jq -j "$1"; }
 
-read -r payload
-
-# Extract fields using jq (handles JSON escapes correctly)
-field() { echo "$payload" | jq -r ".$1 // empty"; }
-
-TO=$(field to)
-FROM=$(field from)
-FROM_NAME=$(field from_name)
-SUBJECT=$(field subject)
-BODY_HTML=$(field body_html)
-BODY_TEXT=$(field body_text)
-
-SENDER="$FROM"
-[ -n "$FROM_NAME" ] && SENDER="$FROM_NAME <$FROM>"
-
-MSG=$(jq -n \
-  --arg subj "$SUBJECT" \
-  --arg html "$BODY_HTML" \
-  --arg text "$BODY_TEXT" \
-  '{Subject:{Data:$subj,Charset:"UTF-8"},Body:{Html:{Data:$html,Charset:"UTF-8"},Text:{Data:$text,Charset:"UTF-8"}}}')
+# aws reads the files in the locale's encoding, and a service may have no locale set
+export AWS_CLI_FILE_ENCODING=UTF-8
 
 aws ses send-email \
-  --from "$SENDER" \
-  --destination "ToAddresses=$TO" \
-  --message "$MSG"
+  --from file://<(part 'if (.from_name // "") == "" then .from else "\(.from_name) <\(.from)>" end') \
+  --destination file://<(part '{ToAddresses: [.to]}') \
+  --message file://<(part '{
+    Subject: {Data: .subject, Charset: "UTF-8"},
+    Body: {
+      Html: {Data: .body_html, Charset: "UTF-8"},
+      Text: {Data: .body_text, Charset: "UTF-8"}
+    }
+  }')

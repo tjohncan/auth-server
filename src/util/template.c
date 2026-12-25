@@ -13,8 +13,9 @@
 /* --------------------------------------------------------------------
  * In-memory template cache
  *
- * All files under ./templates/ are read into memory at startup.
- * Templates are never modified — each render clones and substitutes.
+ * All files under ./templates/ are read into memory at startup, and
+ * rewritten then or never (template_rewrite): each render clones and
+ * substitutes.
  * -------------------------------------------------------------------- */
 
 typedef struct {
@@ -164,6 +165,17 @@ int template_init(const char *templates_dir) {
 
     log_info("Cached %d template%s (%zu bytes)",
              count, count == 1 ? "" : "s", total_bytes);
+    return 0;
+}
+
+int template_rewrite(char *(*rewrite)(const char *content)) {
+    for (int i = 0; i < template_count; i++) {
+        char *content = rewrite(templates[i].content);
+        if (!content) return -1;
+        free(templates[i].content);
+        templates[i].content = content;
+        templates[i].length = strlen(content);
+    }
     return 0;
 }
 

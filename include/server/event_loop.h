@@ -36,15 +36,11 @@ typedef struct EventLoopPool EventLoopPool;
 
 /*
  * Connection states. A connection goes READING_HEADERS → WRITING_RESPONSE and
- * closes: one request each (HTTP/1.0, no keep-alive). The states marked Reserved
- * aren't used.
+ * closes: one request each (HTTP/1.0, no keep-alive).
  */
 typedef enum {
     CONN_STATE_READING_HEADERS,   /* Reading HTTP request (headers + body) */
-    CONN_STATE_READING_BODY,      /* Reserved */
-    CONN_STATE_PROCESSING,        /* Reserved */
-    CONN_STATE_WRITING_RESPONSE,  /* Writing response back to client */
-    CONN_STATE_CLOSED             /* Reserved */
+    CONN_STATE_WRITING_RESPONSE   /* Writing response back to client */
 } ConnectionState;
 
 /*
@@ -161,23 +157,19 @@ int admin_socket_dir_private(const char *path, int owner_too, char *reason, size
  * Workers run in background threads, main thread waits. A worker whose loop
  * can't run stops them all.
  *
+ * A worker still in a request a few seconds after the stop isn't waited for. *busy says how
+ * many were: if any, they go on using what the caller set up, so nothing may be freed, and
+ * the process has to end by _exit.
+ *
  * Returns: 0 on clean shutdown, -1 if a worker couldn't run (or couldn't start)
  */
-int event_loop_pool_start(EventLoopPool *pool);
+int event_loop_pool_start(EventLoopPool *pool, int *busy);
 
 /*
- * event_loop_pool_stop_signal_safe - Signal all workers to stop (async-signal-safe)
+ * event_loop_pool_stop - Stop all workers
  *
- * Safe to call from signal handlers. Sets running flags only, no logging.
- * Workers will finish current requests and shut down gracefully.
- */
-void event_loop_pool_stop_signal_safe(EventLoopPool *pool);
-
-/*
- * event_loop_pool_stop - Signal all workers to stop
- *
- * Sets running flags and logs. NOT signal-safe (uses logging).
- * Workers will finish current requests and shut down gracefully.
+ * Safe to call from a signal handler. New connections are refused at once, and each worker
+ * finishes the request it's in, sends the responses already made, and ends.
  */
 void event_loop_pool_stop(EventLoopPool *pool);
 

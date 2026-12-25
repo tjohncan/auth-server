@@ -392,7 +392,9 @@ int client_list_all(db_handle_t *db, long long user_account_pin,
     }
 
     build_rc |= str_appendf(sql, sizeof(sql), &pos,
-        "ORDER BY c.code_name "
+        /* A retired client keeps its code name, so names repeat, and pages would
+           overlap or skip rows wherever the order between equals isn't fixed */
+        "ORDER BY c.code_name, c.pin "
         "LIMIT " P"%d OFFSET " P"%d", param_count, param_count + 1);
 
     if (build_rc != 0) {
@@ -887,7 +889,7 @@ int client_update(db_handle_t *db, const unsigned char *client_id,
 
     /* Prepare statement */
     db_stmt_t *stmt = NULL;
-    if (db_prepare(db, &stmt, sql) != 0) {
+    if (db_prepare_once(db, &stmt, sql) != 0) {
         log_error("Failed to prepare client_update statement");
         return -1;
     }
@@ -1293,7 +1295,7 @@ int client_resource_server_list(db_handle_t *db, long long user_account_pin,
             "WHERE c.id = " P"1 "
             "AND ok.pin = " P"2 "
             "AND ok.is_active = " BOOL_TRUE " "
-            "ORDER BY rs.code_name "
+            "ORDER BY rs.code_name, rs.pin "
             "LIMIT " P"3 OFFSET " P"4";
     } else {
         /* Session authentication - verify user is org admin */
@@ -1308,7 +1310,7 @@ int client_resource_server_list(db_handle_t *db, long long user_account_pin,
             "WHERE c.id = " P"1 "
             "AND oa.user_account_pin = " P"2 "
             "AND ua.is_active = " BOOL_TRUE " "
-            "ORDER BY rs.code_name "
+            "ORDER BY rs.code_name, rs.pin "
             "LIMIT " P"3 OFFSET " P"4";
     }
 
@@ -1442,7 +1444,7 @@ int resource_server_client_list(db_handle_t *db, long long user_account_pin,
             "WHERE rs.id = " P"1 "
             "AND ok.pin = " P"2 "
             "AND ok.is_active = " BOOL_TRUE " "
-            "ORDER BY c.code_name "
+            "ORDER BY c.code_name, c.pin "
             "LIMIT " P"3 OFFSET " P"4";
     } else {
         /* Session authentication - verify user is org admin */
@@ -1457,7 +1459,7 @@ int resource_server_client_list(db_handle_t *db, long long user_account_pin,
             "WHERE rs.id = " P"1 "
             "AND oa.user_account_pin = " P"2 "
             "AND ua.is_active = " BOOL_TRUE " "
-            "ORDER BY c.code_name "
+            "ORDER BY c.code_name, c.pin "
             "LIMIT " P"3 OFFSET " P"4";
     }
 
@@ -1751,14 +1753,15 @@ int client_resource_server_delete(db_handle_t *db, long long user_account_pin,
 
     /* Unlinking withdraws the client's access to the server. Introspection reads
      * the link, but linking the pair again would bring back every access token
-     * the client held for it, so those are revoked as the link goes. Refresh
-     * tokens stay: they aren't tied to one server, and a refresh can't mint a
-     * token for a server the client isn't linked to. */
+     * the client held for it, so those are revoked as the link goes: the ones still
+     * in date, which are few beside the expired ones kept until the cleaner takes
+     * them. Refresh tokens stay: they aren't tied to one server, and a refresh can't
+     * mint a token for a server the client isn't linked to. */
     const char *revoke_sql =
         "UPDATE " TBL_ACCESS_TOKEN " "
         "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
         "WHERE client_pin = " P"1 AND resource_server_pin = " P"2 "
-        "AND is_revoked = " BOOL_FALSE;
+        "AND is_revoked = " BOOL_FALSE " AND expected_expiry > " NOW;
 
     if (db_prepare(db, &stmt, revoke_sql) != 0) {
         log_error("Failed to prepare the unlinked pair's token revocation");
@@ -1796,33 +1799,11 @@ int client_key_create(db_handle_t *db,
                       long long user_account_pin,
                       long long organization_key_pin,
                       const unsigned char *client_id,
+                      const unsigned char *key_id,
                       const char *secret,
-                      const char *note,
-                      unsigned char *out_key_id) {
-    if (!out_key_id) {
-        log_error("Invalid arguments to client_key_create");
-        return -1;
-    }
-    unsigned char key_id[16];
-    if (crypto_random_bytes(key_id, sizeof(key_id)) != 0) {
-        log_error("Failed to generate key_id");
-        return -1;
-    }
-    int rc = client_key_create_with_id(db, user_account_pin, organization_key_pin, client_id,
-                                       key_id, secret, note);
-    if (rc == 0) memcpy(out_key_id, key_id, 16);
-    return rc;
-}
-
-int client_key_create_with_id(db_handle_t *db,
-                              long long user_account_pin,
-                              long long organization_key_pin,
-                              const unsigned char *client_id,
-                              const unsigned char *key_id,
-                              const char *secret,
-                              const char *note) {
+                      const char *note) {
     if (!db || !client_id || !key_id || !secret) {
-        log_error("Invalid arguments to client_key_create_with_id");
+        log_error("Invalid arguments to client_key_create");
         return -1;
     }
 
@@ -1957,7 +1938,7 @@ int client_key_list(db_handle_t *db,
     if (is_org_key_auth) {
         /* Org key authentication - verify key is active */
         build_rc |= str_appendf(sql, sizeof(sql), &pos,
-            "SELECT ck.id, ck.is_active, ck.generated_at, ck.note, "
+            "SELECT ck.id, ck.is_active, " TIMESTAMP_TEXT("ck.generated_at") ", ck.note, "
             "COUNT(*) OVER() as total_count "
             "FROM " TBL_CLIENT_KEY " ck "
             "JOIN " TBL_CLIENT " c ON c.pin = ck.client_pin "
@@ -1968,7 +1949,7 @@ int client_key_list(db_handle_t *db,
     } else {
         /* Session authentication - verify user is org admin */
         build_rc |= str_appendf(sql, sizeof(sql), &pos,
-            "SELECT ck.id, ck.is_active, ck.generated_at, ck.note, "
+            "SELECT ck.id, ck.is_active, " TIMESTAMP_TEXT("ck.generated_at") ", ck.note, "
             "COUNT(*) OVER() as total_count "
             "FROM " TBL_CLIENT_KEY " ck "
             "JOIN " TBL_CLIENT " c ON c.pin = ck.client_pin "

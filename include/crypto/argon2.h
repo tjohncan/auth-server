@@ -33,7 +33,6 @@
 #define ARGON2_PARALLELISM       1         /* Number of threads */
 
 /* Output string lengths (hex encoded: 2 chars per byte, plus null terminator) */
-#define ARGON2_SALT_HEX_LENGTH   ((ARGON2_SALT_LENGTH * 2) + 1)   /* 33 bytes */
 #define ARGON2_HASH_HEX_LENGTH   ((ARGON2_HASH_LENGTH * 2) + 1)   /* 65 bytes */
 
 /*

@@ -256,31 +256,9 @@ static EVP_PKEY *load_private_key_pem(const char *pem_string) {
 }
 
 /*
- * Load public key from PEM string
- */
-static EVP_PKEY *load_public_key_pem(const char *pem_string) {
-    BIO *bio = BIO_new_mem_buf(pem_string, -1);
-    if (!bio) {
-        log_error("Failed to create BIO for public key");
-        return NULL;
-    }
-
-    EVP_PKEY *pkey = PEM_read_bio_PUBKEY(bio, NULL, NULL, NULL);
-    BIO_free(bio);
-
-    if (!pkey) {
-        log_error("Failed to parse public key PEM");
-        return NULL;
-    }
-
-    return pkey;
-}
-
-/*
- * Thread-local cache for parsed ES256 public keys.
- * Avoids re-parsing PEM text on every token verification.
- * Each worker thread independently caches current and prior keys;
- * cache auto-invalidates when the PEM text changes (key rotation).
+ * Thread-local cache of the parsed ES256 signing key.
+ * Avoids re-parsing PEM text for every token signed.
+ * Cache auto-invalidates when the PEM text changes (key rotation).
  */
 #define ES256_PEM_CACHE_SIZE 512
 
@@ -289,26 +267,7 @@ typedef struct {
     EVP_PKEY *pkey;
 } es256_key_cache_t;
 
-static _Thread_local es256_key_cache_t es256_pub_cache[2];   /* [0]=current, [1]=prior */
-static _Thread_local es256_key_cache_t es256_priv_cache;     /* signing key (single slot) */
-
-static EVP_PKEY *get_cached_public_key(const char *pem_string, int slot) {
-    es256_key_cache_t *entry = &es256_pub_cache[slot];
-
-    if (entry->pkey && strcmp(entry->pem, pem_string) == 0)
-        return entry->pkey;
-
-    /* Cache miss — parse and replace */
-    EVP_PKEY *pkey = load_public_key_pem(pem_string);
-    if (!pkey) return NULL;
-
-    if (entry->pkey)
-        EVP_PKEY_free(entry->pkey);
-
-    str_copy(entry->pem, sizeof(entry->pem), pem_string);
-    entry->pkey = pkey;
-    return pkey;
-}
+static _Thread_local es256_key_cache_t es256_priv_cache;
 
 static EVP_PKEY *get_cached_private_key(const char *pem_string) {
     es256_key_cache_t *entry = &es256_priv_cache;
@@ -329,12 +288,6 @@ static EVP_PKEY *get_cached_private_key(const char *pem_string) {
 }
 
 void crypto_jwt_thread_cleanup(void) {
-    for (int i = 0; i < 2; i++) {
-        if (es256_pub_cache[i].pkey) {
-            EVP_PKEY_free(es256_pub_cache[i].pkey);
-            es256_pub_cache[i].pkey = NULL;
-        }
-    }
     if (es256_priv_cache.pkey) {
         EVP_PKEY_free(es256_priv_cache.pkey);
         es256_priv_cache.pkey = NULL;
@@ -342,10 +295,6 @@ void crypto_jwt_thread_cleanup(void) {
     OPENSSL_cleanse(es256_priv_cache.pem, sizeof(es256_priv_cache.pem));
 }
 
-/*
- * Sign data with ECDSA private key
- * Returns signature length on success, -1 on error
- */
 /*
  * Convert DER-encoded ECDSA signature to raw R||S (RFC 7518 Section 3.4).
  * P-256: R and S are each 32 bytes, zero-padded to fixed width.
@@ -379,41 +328,9 @@ static int ecdsa_der_to_raw(const unsigned char *der_sig, size_t der_len,
 }
 
 /*
- * Convert raw R||S signature to DER-encoded ECDSA signature.
- * Returns DER length on success, -1 on error.
+ * Sign data with ECDSA private key
+ * Returns 0 on success, -1 on error
  */
-static int ecdsa_raw_to_der(const unsigned char *raw_sig, size_t raw_len,
-                             unsigned char *der_sig, size_t der_size) {
-    if (raw_len != 64) {
-        log_error("Invalid raw ES256 signature length: %zu", raw_len);
-        return -1;
-    }
-
-    ECDSA_SIG *sig = ECDSA_SIG_new();
-    if (!sig) return -1;
-
-    BIGNUM *r = BN_bin2bn(raw_sig, 32, NULL);
-    BIGNUM *s = BN_bin2bn(raw_sig + 32, 32, NULL);
-    if (!r || !s || ECDSA_SIG_set0(sig, r, s) != 1) {
-        BN_free(r);
-        BN_free(s);
-        ECDSA_SIG_free(sig);
-        return -1;
-    }
-    /* r and s now owned by sig — do not free separately */
-
-    int der_len = i2d_ECDSA_SIG(sig, NULL);
-    if (der_len < 0 || (size_t)der_len > der_size) {
-        ECDSA_SIG_free(sig);
-        return -1;
-    }
-
-    unsigned char *out = der_sig;
-    i2d_ECDSA_SIG(sig, &out);
-    ECDSA_SIG_free(sig);
-    return der_len;
-}
-
 static int ecdsa_sign(EVP_PKEY *pkey, const unsigned char *data, size_t data_len,
                        unsigned char *out_sig, size_t *out_sig_len) {
     EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
@@ -438,39 +355,6 @@ static int ecdsa_sign(EVP_PKEY *pkey, const unsigned char *data, size_t data_len
 
     EVP_MD_CTX_free(mdctx);
     return 0;
-}
-
-/*
- * Verify ECDSA signature
- * Returns 1 if valid, 0 if invalid, -1 on error
- */
-static int ecdsa_verify(EVP_PKEY *pkey, const unsigned char *data, size_t data_len,
-                         const unsigned char *sig, size_t sig_len) {
-    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
-    if (!mdctx) {
-        log_error("Failed to create EVP_MD_CTX for verification");
-        return -1;
-    }
-
-    /* Initialize verification context */
-    if (EVP_DigestVerifyInit(mdctx, NULL, EVP_sha256(), NULL, pkey) <= 0) {
-        log_error("Failed to initialize digest verify");
-        EVP_MD_CTX_free(mdctx);
-        return -1;
-    }
-
-    /* Verify signature */
-    int result = EVP_DigestVerify(mdctx, sig, sig_len, data, data_len);
-    EVP_MD_CTX_free(mdctx);
-
-    if (result == 1) {
-        return 1;  /* Valid signature */
-    } else if (result == 0) {
-        return 0;  /* Invalid signature (not an error, just doesn't match) */
-    } else {
-        log_error("Error during signature verification");
-        return -1;  /* Error */
-    }
 }
 
 int jwt_encode_es256(const jwt_claims_t *claims,
@@ -581,130 +465,6 @@ int jwt_encode_es256(const jwt_claims_t *claims,
                                 header_b64, payload_b64, signature_b64);
     if (token_written < 0 || (size_t)token_written >= token_len) {
         log_error("JWT token buffer overflow");
-        return -1;
-    }
-
-    return 0;
-}
-
-int jwt_decode_es256(const char *token,
-                     const char *current_public_pem,
-                     const char *prior_public_pem,
-                     jwt_claims_t *out_claims) {
-    if (!token || !current_public_pem || !out_claims) {
-        log_error("Invalid arguments to jwt_decode_es256");
-        return -1;
-    }
-
-    /* Find separators (header.payload.signature) */
-    const char *dot1 = strchr(token, '.');
-    if (!dot1) {
-        log_debug("Invalid JWT format: missing first dot");
-        return -1;
-    }
-
-    const char *dot2 = strchr(dot1 + 1, '.');
-    if (!dot2) {
-        log_debug("Invalid JWT format: missing second dot");
-        return -1;
-    }
-
-    /* Extract parts */
-    size_t header_len = dot1 - token;
-    size_t payload_len = dot2 - (dot1 + 1);
-    size_t signature_len = strlen(dot2 + 1);
-
-    /* Build signing input for verification */
-    char signing_input[3072];
-    int signing_len = snprintf(signing_input, sizeof(signing_input),
-                              "%.*s.%.*s",
-                              (int)header_len, token,
-                              (int)payload_len, dot1 + 1);
-    if (signing_len < 0 || (size_t)signing_len >= sizeof(signing_input)) {
-        log_debug("JWT signing input too large");
-        return -1;
-    }
-
-    /* Decode raw R||S signature (RFC 7518: always 64 bytes for P-256) */
-    unsigned char raw_signature[64];
-    int decoded_sig_len = crypto_base64url_decode(
-        dot2 + 1, signature_len,
-        raw_signature, sizeof(raw_signature));
-    if (decoded_sig_len != 64) {
-        log_debug("Invalid ES256 signature length: expected 64, got %d", decoded_sig_len);
-        return -1;
-    }
-
-    /* Convert raw R||S to DER for OpenSSL verification */
-    unsigned char der_signature[256];
-    int der_sig_len = ecdsa_raw_to_der(raw_signature, 64, der_signature, sizeof(der_signature));
-    if (der_sig_len < 0) {
-        log_error("Failed to convert raw R||S to DER");
-        return -1;
-    }
-
-    /* Try current public key first (cached per worker thread) */
-    EVP_PKEY *pkey = get_cached_public_key(current_public_pem, 0);
-    if (!pkey) {
-        return -1;
-    }
-
-    int valid = ecdsa_verify(pkey, (unsigned char *)signing_input, signing_len,
-                            der_signature, der_sig_len);
-
-    /* If current key fails and prior key exists, try prior key */
-    if (valid != 1 && prior_public_pem) {
-        log_debug("Current ES256 public key failed, trying prior key");
-        pkey = get_cached_public_key(prior_public_pem, 1);
-        if (!pkey) {
-            return -1;
-        }
-
-        valid = ecdsa_verify(pkey, (unsigned char *)signing_input, signing_len,
-                            der_signature, der_sig_len);
-    }
-
-    if (valid != 1) {
-        log_info("JWT ES256 signature verification failed");
-        return -1;
-    }
-
-    /* Decode payload */
-    unsigned char payload_json[2048];
-    int payload_json_len = crypto_base64url_decode(
-        dot1 + 1, payload_len,
-        payload_json, sizeof(payload_json) - 1);
-    if (payload_json_len < 0) {
-        log_error("Failed to decode JWT payload");
-        return -1;
-    }
-    payload_json[payload_json_len] = '\0';
-
-    /* Parse claims from JSON */
-    memset(out_claims, 0, sizeof(jwt_claims_t));
-
-    if (parse_json_string((char *)payload_json, "iss", out_claims->iss, sizeof(out_claims->iss)) != 0 ||
-        parse_json_string((char *)payload_json, "sub", out_claims->sub, sizeof(out_claims->sub)) != 0 ||
-        parse_json_string((char *)payload_json, "aud", out_claims->aud, sizeof(out_claims->aud)) != 0 ||
-        parse_json_string((char *)payload_json, "scope", out_claims->scope, sizeof(out_claims->scope)) != 0 ||
-        parse_json_string((char *)payload_json, "client_id", out_claims->client_id, sizeof(out_claims->client_id)) != 0) {
-        log_error("Failed to parse JWT claims");
-        return -1;
-    }
-
-    long exp, iat;
-    if (parse_json_long((char *)payload_json, "exp", &exp) != 0 ||
-        parse_json_long((char *)payload_json, "iat", &iat) != 0) {
-        log_error("Failed to parse JWT timestamps");
-        return -1;
-    }
-    out_claims->exp = (time_t)exp;
-    out_claims->iat = (time_t)iat;
-
-    /* Check expiration */
-    time_t now = time(NULL);
-    if (now >= out_claims->exp + jwt_clock_skew_seconds) {
-        log_debug("JWT token expired (exp=%ld, now=%ld)", (long)out_claims->exp, (long)now);
         return -1;
     }
 

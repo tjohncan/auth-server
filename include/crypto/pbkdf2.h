@@ -20,7 +20,6 @@
 #define PBKDF2_HASH_LENGTH       32        /* Hash output length in bytes (SHA256) */
 
 /* Output string lengths (hex encoded: 2 chars per byte, plus null terminator) */
-#define PBKDF2_SALT_HEX_LENGTH   ((PBKDF2_SALT_LENGTH * 2) + 1)   /* 33 bytes */
 #define PBKDF2_HASH_HEX_LENGTH   ((PBKDF2_HASH_LENGTH * 2) + 1)   /* 65 bytes */
 
 /*

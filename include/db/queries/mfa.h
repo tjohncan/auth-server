@@ -13,7 +13,9 @@ typedef struct {
     long long pin;                  /* Internal PK */
     long long user_account_pin;
     char mfa_method[16];            /* "TOTP", "SMS" */
-    char display_name[128];         /* User-chosen name: "My Phone", "Work Laptop", etc. */
+    char display_name[201];         /* User-chosen name: "My Phone", "Work Laptop", etc.
+                                       Whole: validate_display_name allows 200 bytes, and a
+                                       name cut short could end inside a character */
     char secret[256];               /* Base32-encoded for TOTP, phone number for SMS */
     int is_confirmed;
     char confirmed_at[32];
@@ -27,7 +29,10 @@ typedef struct {
 /* Create new MFA method (always unconfirmed initially)
  * For TOTP: secret is base32-encoded random bytes
  * For SMS: secret is phone number
- * Returns: 0 on success, -1 on error */
+ * Up to USER_MFA_METHODS_MAX of them, unconfirmed ones included: nothing else limits
+ * the setups a user starts, and the list of them is read, and answered, whole.
+ * Returns: 0 on success, 1 if the account has its most already, -1 on error */
+#define USER_MFA_METHODS_MAX 10
 int mfa_method_create(db_handle_t *db,
                       long long user_account_pin,
                       const char *mfa_method,
@@ -36,7 +41,7 @@ int mfa_method_create(db_handle_t *db,
                       unsigned char *out_method_id);
 
 /* Confirm MFA method (mark is_confirmed = 1, set confirmed_at), and mark the
- * user as having MFA. Used by both TOTP and SMS flows.
+ * user as having MFA.
  *
  * recovery_codes (NULL for none, else code_count of them): the codes a first
  * confirmed method comes with, stored as the user's active set in the same
@@ -108,12 +113,13 @@ int recovery_code_set_get_active(db_handle_t *db,
 /* Verify recovery code. A valid one is marked used and the session's MFA marked
  * complete in one transaction, so a failure leaves the code unused. Checking and
  * marking the code are one statement, so a code submitted twice at once is
- * accepted once.
+ * accepted once. source_ip (NULL if not known) is kept with the code it used.
  * Returns: 1 if valid, 0 if invalid, -1 on error */
 int recovery_code_verify(db_handle_t *db,
                          long long user_account_pin,
                          const unsigned char *session_id,
-                         const char *code);
+                         const char *code,
+                         const char *source_ip);
 
 /* Revoke recovery code set (set is_active = 0)
  * Returns: 0 on success, -1 on error */

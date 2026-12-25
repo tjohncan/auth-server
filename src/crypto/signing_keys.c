@@ -77,9 +77,6 @@ static char *generate_hmac_secret(void) {
     return secret;
 }
 
-/*
- * Export EVP_PKEY to PEM string (private or public)
- */
 /* Cleanse BIO internal buffer and free (for private key export) */
 static void bio_cleanse_free(BIO *bio) {
     BUF_MEM *bptr;
@@ -89,6 +86,7 @@ static void bio_cleanse_free(BIO *bio) {
     BIO_free(bio);
 }
 
+/* An EVP_PKEY as a PEM string, private or public (caller must free) */
 static char *export_key_to_pem(EVP_PKEY *pkey, int is_private) {
     BIO *bio = BIO_new(BIO_s_mem());
     if (!bio) {
@@ -235,9 +233,9 @@ static int seal_key_material(const char *plaintext, char *out, size_t out_size) 
 /* Returns a heap copy of the plaintext (caller cleanses and frees), or NULL. */
 static char *open_key_material(const char *stored, const char *table, const char *column) {
     if (strncmp(stored, SIGNING_KEY_SEALED_PREFIX, SIGNING_KEY_SEALED_PREFIX_LEN) != 0) {
-        log_error("Signing key %s.%s is stored unencrypted (no e1: prefix). Token issuance, "
-                  "/userinfo and JWKS will fail until it is removed: delete the rows in %s "
-                  "and %s; new keys are generated on next use.",
+        log_error("Signing key %s.%s is stored unencrypted (no e1: prefix). Token issuance and "
+                  "JWKS will fail until it is removed: delete the rows in %s and %s; new keys "
+                  "are generated on next use.",
                   table, column, TBL_ACCESS_TOKEN_SIGNING, TBL_AUTH_REQUEST_SIGNING);
         return NULL;
     }
@@ -245,9 +243,9 @@ static char *open_key_material(const char *stored, const char *table, const char
     char plaintext[ENCRYPT_FIELD_MAX_LENGTH + 1];
     if (decrypt_field(stored + SIGNING_KEY_SEALED_PREFIX_LEN, plaintext, sizeof(plaintext)) != 0) {
         log_error("Signing key %s.%s cannot be decrypted: encryption_key is not the one that "
-                  "stored it. Restore that key: until then token issuance, /userinfo and JWKS "
-                  "fail, and so does sign-in, which needs it too. Only if it is lost for good, "
-                  "delete the rows in %s and %s; new signing keys are generated on next use.",
+                  "stored it. Restore that key: until then token issuance and JWKS fail, and so "
+                  "does sign-in, which needs it too. Only if it is lost for good, delete the "
+                  "rows in %s and %s; new signing keys are generated on next use.",
                   table, column, TBL_ACCESS_TOKEN_SIGNING, TBL_AUTH_REQUEST_SIGNING);
         OPENSSL_cleanse(plaintext, sizeof(plaintext));
         return NULL;
@@ -662,9 +660,9 @@ static int rotate_key(db_handle_t *db, signing_key_type_t type,
  *
  * The cache below is validated against the database on every single use rather
  * than trusted for an interval. It holds the generated_at columns as raw text;
- * a bare SELECT of those same two columns either matches, in which case the
- * cached material is still the row, or it does not, in which case we take the
- * write lock and reload.
+ * those same two columns, read for this request (signing_key_stamp_t), either
+ * match, in which case the cached material is still the row, or they do not, in
+ * which case we take the write lock and reload.
  *
  * The invariant that makes the pair sufficient is that current_generated_at
  * strictly increases across every write this code performs, and every one of
@@ -699,10 +697,7 @@ static _Thread_local signing_key_cache_t g_key_cache[2];  /* indexed by signing_
  *
  * Callers own what signing_key_get_or_rotate() hands them and release it with
  * signing_key_free(), and the cache keeps the original, so the cache returns a
- * copy rather than changing that contract. Rewriting ownership semantics at
- * seven call sites on a branch that also changes token issuance is how a double
- * free ships; a calloc and a few str_dups is nothing against the write-lock
- * round trip being removed.
+ * copy: a calloc and a few str_dups, nothing against the round trip it saves.
  */
 static signing_key_t *clone_signing_key(const signing_key_t *src) {
     if (!src) {
@@ -747,8 +742,26 @@ static void cache_invalidate(signing_key_cache_t *entry) {
     entry->has_prior = 0;
 }
 
+void signing_key_read_stamp(db_stmt_t *stmt, int col, signing_key_stamp_t *out) {
+    memset(out, 0, sizeof(*out));
+    const char *current = db_column_type(stmt, col) != DB_NULL ? db_column_text(stmt, col) : NULL;
+    size_t current_len = current ? strlen(current) : 0;
+    if (current_len == 0 || current_len >= sizeof(out->current)) return;
+    memcpy(out->current, current, current_len + 1);
+
+    const char *prior = db_column_type(stmt, col + 1) != DB_NULL ? db_column_text(stmt, col + 1) : NULL;
+    if (!prior) return;
+    out->has_prior = 1;
+    /* One too long to compare in full matches nothing, cut short or not */
+    if (strlen(prior) >= sizeof(out->prior)) {
+        out->current[0] = '\0';
+        return;
+    }
+    strcpy(out->prior, prior);
+}
+
 /*
- * Does the cached entry still describe the row in the database?
+ * The row's stamp, as it is in the database now.
  *
  * A bare SELECT with no BEGIN: in WAL mode that takes a shared read lock, blocks
  * nothing, and is never blocked by a writer. It selects the same two columns raw,
@@ -756,13 +769,9 @@ static void cache_invalidate(signing_key_cache_t *entry) {
  * UNIX_TS(), say — would compare epoch text against "YYYY-MM-DD HH:MM:SS", the
  * cache would never once hit, and the symptom would be that the change appeared
  * to do nothing rather than anything resembling a bug.
- *
- * Anything that is not a matching row is a miss, deliberately including no row
- * at all: a deleted row has to route to the reload path rather than fall through
- * on the strength of a copy of something that is gone.
  */
-static int cache_matches_db(db_handle_t *db, signing_key_type_t type,
-                            const signing_key_cache_t *entry) {
+static void ask_stamp(db_handle_t *db, signing_key_type_t type, signing_key_stamp_t *out) {
+    memset(out, 0, sizeof(*out));
     const char *table = (type == SIGNING_KEY_AUTH_REQUEST)
                         ? TBL_AUTH_REQUEST_SIGNING
                         : TBL_ACCESS_TOKEN_SIGNING;
@@ -773,29 +782,23 @@ static int cache_matches_db(db_handle_t *db, signing_key_type_t type,
              "FROM %s WHERE singleton = " BOOL_TRUE, table);
 
     db_stmt_t *stmt = NULL;
-    if (db_prepare(db, &stmt, sql) != 0) {
-        return 0;
-    }
-
-    if (db_step(stmt) != DB_ROW) {
-        db_finalize(stmt);
-        return 0;
-    }
-
-    /* Compared in place: the column pointers stay valid until finalize on both
-       backends, so this neither copies nor risks truncating a long timestamp
-       into a false match. */
-    const char *current_ts = (const char *)db_column_text(stmt, 0);
-    const char *prior_ts = (const char *)db_column_text(stmt, 1);
-    int has_prior = (prior_ts && db_column_type(stmt, 1) != DB_NULL);
-
-    int matches = current_ts
-                  && strcmp(current_ts, entry->current_generated_at) == 0
-                  && has_prior == entry->has_prior
-                  && (!has_prior || strcmp(prior_ts, entry->prior_generated_at) == 0);
-
+    if (db_prepare(db, &stmt, sql) != 0) return;
+    if (db_step(stmt) == DB_ROW) signing_key_read_stamp(stmt, 0, out);
     db_finalize(stmt);
-    return matches;
+}
+
+/*
+ * Does the cached entry still describe the row a stamp was read from?
+ *
+ * Anything that is not a matching row is a miss, deliberately including no row
+ * at all: a deleted row has to route to the reload path rather than fall through
+ * on the strength of a copy of something that is gone.
+ */
+static int cache_matches(const signing_key_cache_t *entry, const signing_key_stamp_t *stamp) {
+    return stamp->current[0]
+        && strcmp(stamp->current, entry->current_generated_at) == 0
+        && stamp->has_prior == entry->has_prior
+        && (!stamp->has_prior || strcmp(stamp->prior, entry->prior_generated_at) == 0);
 }
 
 /*
@@ -833,6 +836,11 @@ static void cache_store_and_return(signing_key_type_t type, signing_key_t *key,
 
 int signing_key_get_or_rotate(db_handle_t *db, signing_key_type_t type,
                                 signing_key_t **out_key) {
+    return signing_key_get_stamped(db, type, NULL, out_key);
+}
+
+int signing_key_get_stamped(db_handle_t *db, signing_key_type_t type,
+                            const signing_key_stamp_t *stamp, signing_key_t **out_key) {
     if (!db || !out_key) {
         log_error("Invalid arguments to signing_key_get_or_rotate");
         return -1;
@@ -847,11 +855,16 @@ int signing_key_get_or_rotate(db_handle_t *db, signing_key_type_t type,
 
     /*
      * Validate the cached row against the database before using it.
-     * current_generated_at is read fresh on every call, so a cached key never
+     * current_generated_at is read fresh for every request, so a cached key never
      * delays the rotation check below.
      */
     signing_key_cache_t *entry = &g_key_cache[type];
-    if (entry->key && cache_matches_db(db, type, entry)
+    signing_key_stamp_t asked;
+    if (entry->key && (!stamp || !stamp->current[0])) {
+        ask_stamp(db, type, &asked);
+        stamp = &asked;
+    }
+    if (entry->key && cache_matches(entry, stamp)
         && time(NULL) - entry->key->current_generated_at < rotation_interval) {
         signing_key_t *copy = clone_signing_key(entry->key);
         if (copy) {

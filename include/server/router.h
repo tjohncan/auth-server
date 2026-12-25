@@ -95,8 +95,9 @@ HttpResponse *router_dispatch(Router *router, const HttpRequest *req);
  * cookie-authenticated endpoint. Adding an endpoint here means editing one
  * greppable array and the test that pins it.
  *
- * All four authenticate by PKCE, by bearer token, or by a client secret in the
- * request body. None reads a cookie, which is the thing `*` would be dangerous
+ * The key set and the metadata are public. The others authenticate by PKCE, by
+ * bearer token, or by a client's credentials, in the body or by HTTP Basic.
+ * None reads a cookie, which is the thing `*` would be dangerous
  * with — and the Fetch standard refuses a `*` response to any request made with
  * credentials, so this cannot expose cookie-authenticated data even by mistake.
  */

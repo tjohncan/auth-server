@@ -2,11 +2,13 @@
 # Send email via HTTP API.
 # Adapt the URL, headers, and body to your provider (SendGrid, Mailgun, etc.).
 # Requires: EMAIL_API_KEY and EMAIL_API_URL environment variables.
+#
+# The key and the message reach curl through a descriptor and standard input, not as
+# arguments: any user on the machine can read a command's arguments in ps, and the message
+# holds a live reset or sign-in link. (printf is part of bash, so it isn't a command there.)
 
-read -r payload
-
-# Pass the JSON payload directly — reshape if your provider expects a different schema
-curl -sf -X POST "$EMAIL_API_URL" \
-  -H "Authorization: Bearer $EMAIL_API_KEY" \
+# The JSON payload as it comes: reshape it if your provider expects a different schema
+exec curl -sf -X POST "$EMAIL_API_URL" \
+  -K <(printf 'header = "Authorization: Bearer %s"\n' "$EMAIL_API_KEY") \
   -H "Content-Type: application/json" \
-  -d "$payload"
+  --data-binary @-

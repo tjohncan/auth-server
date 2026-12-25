@@ -95,7 +95,7 @@ static HttpResponse *rs_authenticate(const HttpRequest *req,
     }
 
     log_key_usage(out->db, KEY_USAGE_RESOURCE_SERVER, rs_key_pin, operation,
-                  http_request_get_client_ip(req, NULL),
+                  http_request_get_client_ip(req),
                   http_request_get_user_agent(req));
 
     return NULL;
@@ -134,6 +134,8 @@ static HttpResponse *rs_error_response(int rc, const char *context) {
     case 3: return response_json_error(403, "User provisioning not enabled");
     case 4: return response_json_error(400, "username required: this server can't email an "
                                             "invitation, so an account needs a username");
+    case 6: return response_json_error(429, "This address has had five invitations in the "
+                                            "last hour: try again later");
     default:
         log_error("RS handler error: %s", context);
         return response_json_error(500, "Internal error");
@@ -183,17 +185,18 @@ HttpResponse *rs_provision_user_handler(const HttpRequest *req) {
     /* Accepting an invitation verifies the address it was sent to, as proof
      * of control. So when the server can email the link, only the mailbox
      * gets it: a resource server holding it could verify an address it
-     * doesn't control. A server with no email command configured can't email,
-     * and is treated as a build without email support. */
+     * doesn't control. A link handed back names no address, and verifies
+     * nothing (rs_handler_provision_user). A server with no email command
+     * configured can't email, and is treated as a build without email support. */
     int by_email = 0;
 #ifdef EMAIL_SUPPORT
-    by_email = email && g_config->email_command && g_config->email_command[0];
+    by_email = email && email_configured(g_config);
 #endif
 
     rs_user_info_t info = {0};
     int rc = rs_handler_provision_user(auth.db, auth.rs_pin, username, email,
                                         g_config->invitation_token_ttl_seconds,
-                                        http_request_get_client_ip(req, NULL),
+                                        http_request_get_client_ip(req),
                                         by_email, creatable, &info);
 
     if (rc != 0) {
@@ -226,7 +229,7 @@ HttpResponse *rs_provision_user_handler(const HttpRequest *req) {
                                                "URL", invite_url, NULL);
 
             int sent = body_text && body_html &&
-                       email_send(g_config, email, "Set up your account",
+                       email_send(g_config, info.invitation_email, "Set up your account",
                                   body_text, body_html) == 0;
             if (sent && user_void_earlier_invitations(auth.db, info.invitation_token) != 0) {
                 log_error("Invitation emailed, but the account's earlier ones are still valid");

@@ -21,11 +21,16 @@ function attachMFAConfirmHandler(formId, methodId, closeModal) {
         try {
             const data = await apiPost('/user/mfa/totp/confirm', { method_id: methodId, code });
             closeModal();
+            /* The methods' own dialog, when this was opened from it, is still under this one */
+            const method = shownMFAMethods.find(m => m.id === methodId);
+            if (method) {
+                method.is_confirmed = true;
+                renderMFAContent(shownMFAMethods);
+            }
             if (data.recovery_codes) {
                 showMFARecoveryCodes(data.recovery_codes, 'MFA Enabled \u2014 Save Your Recovery Codes');
             } else {
-                const profile = await loadProfile();
-                if (profile) renderSecuritySection(profile);
+                await loadProfile();
             }
         } catch (error) {
             submitBtn.disabled = false;
@@ -37,14 +42,12 @@ function attachMFAConfirmHandler(formId, methodId, closeModal) {
 // ===== Profile =====
 
 let cachedProfile = null;
+let cachedEmails = [];
 let cachedHasVerifiedEmail = false;
 
 async function loadProfile() {
     try {
-        const response = await fetch(`${API_URL}/user/profile`, { credentials: 'include' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-        const profile = await response.json();
+        const profile = await apiGet('/user/profile');
         const username = profile.username || '(not set)';
         const formattedUserId = formatUUID(profile.user_id);
 
@@ -85,7 +88,6 @@ function renderSecuritySection(profile) {
     let toggleButton = '';
     if (profile.has_mfa) {
         const toggleText = profile.require_mfa ? 'Disable MFA Requirement' : 'Enable MFA Requirement';
-        const toggleColor = profile.require_mfa ? '#555f55' : '#1e7a3a';
         toggleButton = `
             <button data-action="toggle-mfa-require" class="btn-toggle">${toggleText}</button>
         `;
@@ -94,9 +96,7 @@ function renderSecuritySection(profile) {
     let passwordlessBox = '';
     if (cachedHasVerifiedEmail) {
         const plStatus = profile.allow_passwordless_login ? 'Allowed' : 'Not allowed';
-        const plColor = profile.allow_passwordless_login ? '#28a745' : '#999';
         const plToggleText = profile.allow_passwordless_login ? 'Disable Passwordless Access' : 'Allow Passwordless Access';
-        const plToggleColor = profile.allow_passwordless_login ? '#555f55' : '#1e7a3a';
         passwordlessBox = `
             <div class="settings-panel">
                 <div><strong>Passwordless Access:</strong> <span id="plStatusText">${plStatus}</span></div>
@@ -168,10 +168,7 @@ async function fetchUserInfo() {
 async function loadEmails() {
     if (!document.getElementById('emailsContent')) return;
     try {
-        const response = await fetch(`${API_URL}/user/emails`, { credentials: 'include' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-        const data = await response.json();
+        const data = await apiGet('/user/emails');
         const container = document.getElementById('emailsContent');
 
         if (data.emails.length === 0) {
@@ -223,6 +220,7 @@ async function loadEmails() {
             container.innerHTML = html;
         }
 
+        cachedEmails = data.emails;
         const hadVerified = cachedHasVerifiedEmail;
         cachedHasVerifiedEmail = data.emails.some(e => e.is_verified);
         if (cachedHasVerifiedEmail !== hadVerified && cachedProfile) {
@@ -243,9 +241,7 @@ async function loadConnectedApps() {
     if (!container) return;
     container.innerHTML = '<p>Loading connected apps...</p>';
     try {
-        const response = await fetch(`${API_URL}/user/connected-apps`, { credentials: 'include' });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await response.json();
+        const data = await apiGet('/user/connected-apps');
         if (data.connected_apps.length === 0) {
             container.innerHTML = '<p class="text-muted text-italic">No connected apps.</p>';
             return;
@@ -281,16 +277,7 @@ async function loadConnectedApps() {
 async function disconnectApp(clientId, host) {
     if (!(await showConfirm(`Disconnect ${host}? It loses access until you sign in to it again.`))) return;
     try {
-        const response = await fetch(`${API_URL}/user/connected-apps`, {
-            method: 'DELETE',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
-            body: JSON.stringify({ client_id: clientId })
-        });
-        if (!response.ok) {
-            const error = await response.json().catch(() => ({ error: 'Unknown error' }));
-            throw new Error(error.error || `HTTP ${response.status}`);
-        }
+        await apiDelete('/user/connected-apps', { client_id: clientId });
         loadConnectedApps();
     } catch (error) {
         showAlert('Failed to disconnect the app: ' + error.message);
@@ -323,18 +310,18 @@ function addEmail() {
 }
 
 async function deleteEmail(email) {
+    /* A user signs in by username or by a verified address, and nobody can give an account
+       either: not the operator, who can set only a password */
+    const verified = cachedEmails.filter(e => e.is_verified);
+    if (cachedProfile && !cachedProfile.username &&
+        verified.length === 1 && verified[0].email_address === email) {
+        showAlert('This address is the only way you can sign in. To delete it, set a username ' +
+                  'first (Change Username), or verify another address.');
+        return;
+    }
     if (!(await showConfirm(`Delete email address: ${email}?`))) return;
     try {
-        const response = await fetch(`${API_URL}/user/emails`, {
-            method: 'DELETE',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
-            body: JSON.stringify({ email })
-        });
-        if (!response.ok) {
-            const error = await response.json().catch(() => ({ error: 'Unknown error' }));
-            throw new Error(error.error || `HTTP ${response.status}`);
-        }
+        await apiDelete('/user/emails', { email });
         loadEmails();
     } catch (error) {
         showAlert('Failed to delete email: ' + error.message);
@@ -361,10 +348,7 @@ async function requestEmailVerification(email) {
             credentials: 'include',
             body: JSON.stringify({ email })
         });
-        if (!response.ok) {
-            const error = await response.json().catch(() => ({ error: 'Unknown error' }));
-            throw new Error(error.error || `HTTP ${response.status}`);
-        }
+        if (!response.ok) await apiFail(response);
         showModal('Verification Email Sent', `
             <p>A verification email has been sent to <strong>${escapeHtml(email)}</strong>.</p>
             <p class="mt-md">Check your inbox and click the verification link.</p>
@@ -402,17 +386,11 @@ function showChangeUsername() {
 
 async function changeUsername(newUsername) {
     try {
-        const response = await fetch(`${API_URL}/user/username`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
-            body: JSON.stringify({ new_username: newUsername })
-        });
-        if (response.ok) { showAlert('Username changed successfully!'); loadProfile(); }
-        else { const error = await response.json(); showAlert(`Failed to change username: ${error.error || 'Unknown error'}`); }
+        await apiPost('/user/username', { new_username: newUsername });
+        showAlert('Username changed successfully!');
+        loadProfile();
     } catch (error) {
-        console.error('Failed to change username:', error);
-        showAlert(`Error: ${error.message}`);
+        showAlert('Failed to change username: ' + error.message);
     }
 }
 
@@ -443,17 +421,12 @@ function showChangePassword() {
 
 async function changePassword(currentPassword, newPassword) {
     try {
-        const response = await fetch(`${API_URL}/user/password`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'include',
-            body: JSON.stringify({ current_password: currentPassword, new_password: newPassword })
-        });
-        if (response.ok) { showAlert('Password changed successfully!'); }
-        else { const error = await response.json(); showAlert(`Failed to change password: ${error.error || 'Unknown error'}`); }
+        await apiPost('/user/password', { current_password: currentPassword, new_password: newPassword });
+        showAlert('Password changed. Other places you\'re signed in, and apps you\'ve connected, ' +
+                  'stay signed in. If someone else may have been using your account, ask your ' +
+                  'administrator to close them.');
     } catch (error) {
-        console.error('Failed to change password:', error);
-        showAlert(`Error: ${error.message}`);
+        showAlert('Failed to change password: ' + error.message);
     }
 }
 
@@ -599,14 +572,7 @@ function showMFAConfirm(methodId, secret, qrUrl) {
         </details>
         <form id="mfaConfirmForm">
             <label class="form-label text-center">Enter 6-digit code from app</label>
-            <div class="totp-container">
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="0" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="1" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="2" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="3" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="4" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="5" required>
-            </div>
+            ${totpBoxes()}
             <div class="modal-actions">
                 <button type="submit" class="btn-green btn-modal">Confirm</button>
                 <button type="button" data-action="close-modal" class="btn-gray btn-modal">Cancel</button>
@@ -660,14 +626,7 @@ function showMFAResumeConfirm(methodId) {
         <p class="text-md mb-lg">Enter the 6-digit code from your authenticator app to finish registration.</p>
         <form id="mfaResumeConfirmForm">
             <label class="form-label text-center">Enter 6-digit code from app</label>
-            <div class="totp-container">
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="0" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="1" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="2" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="3" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="4" required>
-                <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="5" required>
-            </div>
+            ${totpBoxes()}
             <div class="modal-actions">
                 <button type="submit" class="btn-green btn-modal">Confirm</button>
                 <button type="button" data-action="close-modal" class="btn-gray btn-modal">Cancel</button>
@@ -683,16 +642,17 @@ function showMFARecoveryCodes(codes, title) {
     const codeList = codes.map(c =>
         `<div class="recovery-code">${escapeHtml(c)}</div>`
     ).join('');
-    const { modal, close } = showModal(title || 'Recovery Codes', `
+    const { onClose } = showModal(title || 'Recovery Codes', `
         <p class="text-warning mb-md">Save these codes now. Each code works once and cannot be retrieved again.</p>
         <div class="settings-panel mb-lg">
             ${codeList}
         </div>
         <div class="flex-row">
             <button type="button" id="copyCodesBtn" class="btn-blue btn-modal nowrap">Copy All</button>
-            <button type="button" id="doneBtn" class="btn-green btn-modal">Done</button>
+            <button type="button" data-action="close-modal" class="btn-green btn-modal">Done</button>
         </div>
-    `);
+    `, { showsOnce: true });
+    onClose(loadProfile);
 
     document.getElementById('copyCodesBtn').addEventListener('click', () => {
         navigator.clipboard.writeText(codes.join('\n')).then(() => {
@@ -703,12 +663,6 @@ function showMFARecoveryCodes(codes, title) {
             setTimeout(() => { document.getElementById('copyCodesBtn').textContent = 'Copy All'; }, 2000);
         });
     });
-
-    document.getElementById('doneBtn').addEventListener('click', async () => {
-        close();
-        const profile = await loadProfile();
-        if (profile) renderSecuritySection(profile);
-    });
 }
 
 async function mfaDeleteMethod(methodId) {
@@ -716,7 +670,7 @@ async function mfaDeleteMethod(methodId) {
     try {
         const currentData = await apiGet('/user/mfa/methods');
         const confirmedMethods = currentData.methods.filter(m => m.is_confirmed);
-        if (confirmedMethods.length === 1) {
+        if (confirmedMethods.length === 1 && confirmedMethods[0].id === methodId) {
             confirmMessage = 'Remove this MFA method? This is your last method, so your recovery codes will also be deleted. You will need to re-enroll to use MFA again.';
         }
     } catch (error) { console.error('Failed to check method count:', error); }
@@ -727,8 +681,7 @@ async function mfaDeleteMethod(methodId) {
         await apiDelete(`/user/mfa/methods?id=${methodId}`);
         const data = await apiGet('/user/mfa/methods');
         renderMFAContent(data.methods);
-        const profile = await loadProfile();
-        if (profile) renderSecuritySection(profile);
+        await loadProfile();
     } catch (error) {
         showAlert('Failed to remove MFA method: ' + error.message);
     }

@@ -60,7 +60,7 @@ int try_org_key_auth(const HttpRequest *req, const char *operation,
     }
 
     log_key_usage(db, KEY_USAGE_ORGANIZATION, key_pin, operation,
-                  http_request_get_client_ip(req, NULL),
+                  http_request_get_client_ip(req),
                   http_request_get_user_agent(req));
 
     *out_org_pin = org_pin;
@@ -245,9 +245,9 @@ HttpResponse *admin_get_organizations_handler(const HttpRequest *req) {
         free(id_str);
 
         admin_organization_t org;
-        if (admin_get_organization(db, ctx.user_account_pin, ctx.organization_key_pin, org_id, &org) != 0) {
-            return response_json_error(404, "Organization not found or access denied");
-        }
+        int found = admin_get_organization(db, ctx.user_account_pin, ctx.organization_key_pin, org_id, &org);
+        if (found > 0) return response_json_error(404, "Organization not found or access denied");
+        if (found < 0) return response_json_error(500, "Internal server error");
 
         /* Build JSON response */
         char org_id_hex[33];
@@ -395,8 +395,10 @@ HttpResponse *admin_update_organization_handler(const HttpRequest *req) {
     /* Call update handler */
     int result = admin_update_organization(db, ctx.user_account_pin, ctx.organization_key_pin, org_id, display_name, note, is_active);
 
-    if (result != 0) {
-        resp = response_json_error(404, "Organization not found or update failed");
+    if (result == 1) {
+        resp = response_json_error(404, "Organization not found or access denied");
+    } else if (result != 0) {
+        resp = response_json_error(500, "Failed to update the organization");
     } else {
         resp = response_json_ok("{\"message\":\"Organization updated successfully\"}");
     }
@@ -455,9 +457,9 @@ HttpResponse *admin_get_resource_servers_handler(const HttpRequest *req) {
         free(id_str);
 
         admin_resource_server_t server;
-        if (admin_get_resource_server(db, ctx.user_account_pin, ctx.organization_key_pin, server_id, &server) != 0) {
-            return response_json_error(404, "Resource server not found or access denied");
-        }
+        int found = admin_get_resource_server(db, ctx.user_account_pin, ctx.organization_key_pin, server_id, &server);
+        if (found > 0) return response_json_error(404, "Resource server not found or access denied");
+        if (found < 0) return response_json_error(500, "Internal server error");
 
         char server_id_hex[33];
         bytes_to_hex(server.id, 16, server_id_hex, sizeof(server_id_hex));
@@ -747,8 +749,10 @@ HttpResponse *admin_update_resource_server_handler(const HttpRequest *req) {
     } else if (result == 5) {
         resp = response_json_error(409, "An MCP agent registered for this resource server is registered "
                                         "for another one at that address");
+    } else if (result == 3) {
+        resp = response_json_error(404, "Resource server not found or access denied");
     } else if (result != 0) {
-        resp = response_json_error(404, "Resource server not found or update failed");
+        resp = response_json_error(500, "Failed to update the resource server");
     } else {
         resp = response_json_ok("{\"message\":\"Resource server updated successfully\"}");
     }
@@ -796,9 +800,9 @@ HttpResponse *admin_get_clients_handler(const HttpRequest *req) {
         free(id_str);
 
         admin_client_t client;
-        if (admin_get_client(db, ctx.user_account_pin, ctx.organization_key_pin, client_id, &client) != 0) {
-            return response_json_error(404, "Client not found or access denied");
-        }
+        int found = admin_get_client(db, ctx.user_account_pin, ctx.organization_key_pin, client_id, &client);
+        if (found > 0) return response_json_error(404, "Client not found or access denied");
+        if (found < 0) return response_json_error(500, "Internal server error");
 
         char client_id_hex[33];
         bytes_to_hex(client.id, 16, client_id_hex, sizeof(client_id_hex));
@@ -1170,8 +1174,10 @@ HttpResponse *admin_update_client_handler(const HttpRequest *req) {
         resp = response_json_error(409, "Another active client in this organization has this code name");
     } else if (result == 3) {
         resp = response_json_error(409, "This client is registered from its document: the operator changes it by registering the document again");
+    } else if (result == 2) {
+        resp = response_json_error(404, "Client not found or access denied");
     } else if (result != 0) {
-        resp = response_json_error(404, "Client not found or update failed");
+        resp = response_json_error(500, "Failed to update the client");
     } else {
         resp = response_json_ok("{\"message\":\"Client updated successfully\"}");
     }

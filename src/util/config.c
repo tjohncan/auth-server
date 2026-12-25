@@ -41,6 +41,7 @@
 #define DEFAULT_MAX_ACCESS_TOKEN_TTL_SECONDS (59 * 24 * 3600)
 #define DEFAULT_JWT_CLOCK_SKEW_SECONDS 0  /* Strict validation by default */
 #define DEFAULT_LOG_LEVEL "info"  /* Log level: debug, info, warn, error */
+#define DEFAULT_ENCRYPTION_KEY "customize_me"  /* Published: auth.conf.example has it */
 
 /* Database cleaner defaults */
 #define DEFAULT_CLEANER_ENABLED 1  /* Enabled by default */
@@ -1243,12 +1244,37 @@ static void apply_env_overrides(config_t *config) {
     }
 }
 
+/* Whether text is what a browser has after "https://" in an origin: a host name or an IPv4
+ * address, in lower case, or an IPv6 one in brackets, and a :port unless it's 443, which a
+ * browser leaves out. The issuer, and the console's redirect URI and API address that
+ * bootstrap stores, are compared with what browsers send, character by character. */
+static int is_origin_host(const char *text) {
+    static const char word[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    const char *end;
+    if (text[0] == '[') {
+        end = text + 1 + strspn(text + 1, "0123456789abcdef:.");
+        if (end == text + 1 || *end++ != ']') return 0;
+    } else {
+        end = text + strspn(text, "abcdefghijklmnopqrstuvwxyz0123456789.-_");
+        if (text + strcspn(text, word) >= end) return 0;  /* only dots and dashes */
+    }
+    if (*end == ':') {
+        const char *port = end + 1;
+        end = port + strspn(port, "0123456789");
+        long number = end - port <= 5 ? strtol(port, NULL, 10) : 0;
+        if (*port == '0' || number < 1 || number > 65535 || number == 443) return 0;
+    }
+    return *end == '\0';
+}
+
 /*
  * Derive public_base_url (see config.h) once host and port are final. localhost
  * is a development setup reached directly, so http and the listen port; any other
- * host is reached through the TLS-terminating proxy, on the default port. An empty
- * host refuses the start: token issuers, links in emails and the console's
- * addresses (stored at bootstrap) would all be "https://".
+ * host is reached through the TLS-terminating proxy, on the default port. A host that's
+ * empty, an address in full, or spelled as no browser spells it refuses the start: token
+ * issuers, links in emails and the console's addresses (stored at bootstrap, for good) would
+ * all be "https://", "https://https://auth.example.com", or an address nobody's browser is
+ * ever at. So does localhost with a port: it's server_port's to give, and http.
  */
 static int set_public_base_url(config_t *config) {
     if (config->host[0] == '\0') {
@@ -1257,10 +1283,19 @@ static int set_public_base_url(config_t *config) {
                   config->server_host_env ? config->server_host_env : "AUTH_SERVER_HOST");
         return -1;
     }
+    if (!is_origin_host(config->host) || strncmp(config->host, "localhost:", 10) == 0) {
+        log_error("server_host is '%s': write what a browser shows after https://, such as "
+                  "auth.example.com, in lower case, without a path, and with a :port only if it "
+                  "isn't 443. localhost goes alone: server_port gives its port", config->host);
+        return -1;
+    }
+    /* A browser leaves out the scheme's own port: 443, refused above, and http's 80 */
     size_t size = sizeof(config->public_base_url);
-    int n = strcmp(config->host, "localhost") == 0
-        ? snprintf(config->public_base_url, size, "http://localhost:%d", config->port)
-        : snprintf(config->public_base_url, size, "https://%s", config->host);
+    int n = strcmp(config->host, "localhost") != 0
+        ? snprintf(config->public_base_url, size, "https://%s", config->host)
+        : config->port == 80
+        ? snprintf(config->public_base_url, size, "http://localhost")
+        : snprintf(config->public_base_url, size, "http://localhost:%d", config->port);
     if (n < 0 || (size_t)n >= size) {
         log_error("server_host is too long: the server's public address, https:// and "
                   "the host, may be at most %d characters", PUBLIC_BASE_URL_MAX);
@@ -1330,7 +1365,7 @@ config_t *config_load(const char *config_file) {
     config->mothership_url = NULL;
 
     /* Encryption default */
-    config->encryption_key = str_dup("customize_me");
+    config->encryption_key = str_dup(DEFAULT_ENCRYPTION_KEY);
     if (!config->encryption_key) {
         log_error("Failed to allocate default encryption_key");
         config_free(config);
@@ -1458,7 +1493,25 @@ config_t *config_load(const char *config_file) {
 
             /* Remove newline */
             size_t len = strlen(line);
-            if (len > 0 && line[len - 1] == '\n') line[--len] = '\0';
+            if (len > 0 && line[len - 1] == '\n') {
+                line[--len] = '\0';
+            } else if (len == sizeof(line) - 1) {
+                /* The line goes on past the buffer: refused, rather than read as pieces,
+                   the first a setting whose value is cut short (a key sealing the
+                   database under part of itself), as a value that can't be read is */
+                int next = fgetc(file);
+                if (next != '\n' && next != EOF) {
+                    log_error("Line %d of config file '%s' is longer than %d bytes, so it "
+                              "can't be read whole: shorten it, or set a value that long "
+                              "through its AUTH_ environment variable",
+                              line_num, config_file, MAX_LINE_LENGTH - 1);
+                    fclose(file);
+                    OPENSSL_cleanse(line, sizeof(line));
+                    OPENSSL_cleanse(value, sizeof(value));
+                    config_free(config);
+                    return NULL;
+                }
+            }
             if (len > 0 && line[len - 1] == '\r') line[--len] = '\0';
 
             /* Trim whitespace */
@@ -1491,6 +1544,10 @@ config_t *config_load(const char *config_file) {
             config_free(config);
             return NULL;
         }
+
+        config->secrets_in_file = strcmp(config->encryption_key, DEFAULT_ENCRYPTION_KEY) != 0 ||
+                                  config->encryption_key_previous ||
+                                  (config->db_password && config->db_password[0]);
     }
 
     /* Apply environment variable overrides */
@@ -1595,18 +1652,39 @@ static int pg_quote_append(char *dst, size_t dst_size, size_t pos, const char *v
     return (int)(i - pos);
 }
 
+int config_check_password_hashing(const config_t *config) {
+    if (config->secret_hashing_algorithm != PASSWORD_HASH_PBKDF2_SHA256 ||
+        config->secret_hash_min_iterations >= STRICT_PBKDF2_MIN_ITERATIONS) {
+        return 0;
+    }
+    /* argon2id's counts, 4 by default, left in place for pbkdf2-sha256 make passwords, and
+     * the encryption key's stretch, nearly as cheap to guess as an unhashed one */
+    const char *advice = "set secret_hash_min_iterations and secret_hash_max_iterations to "
+                         "600000 or more for pbkdf2-sha256";
+    if (config->strict) {
+        log_error("strict: passwords are hashed with pbkdf2-sha256 at %d iterations: %s",
+                  config->secret_hash_min_iterations, advice);
+        return -1;
+    }
+    log_warn("Passwords are hashed with pbkdf2-sha256 at %d iterations: %s",
+             config->secret_hash_min_iterations, advice);
+    return 0;
+}
+
 int config_check_weak_defaults(const config_t *config) {
     int weak = 0;
-    if (strcmp(config->encryption_key, "customize_me") == 0) {
+    if (strcmp(config->encryption_key, DEFAULT_ENCRYPTION_KEY) == 0) {
         weak = 1;
         if (config->strict) {
-            log_error("strict: encryption_key is the shipped default, customize_me, which anyone "
-                      "can read: set encryption_key in auth.conf, or AUTH_ENCRYPTION_KEY");
+            log_error("strict: encryption_key is the shipped default, " DEFAULT_ENCRYPTION_KEY
+                      ", which anyone can read: set encryption_key in auth.conf, or "
+                      "AUTH_ENCRYPTION_KEY");
         } else {
             log_warn("Using default encryption key: set encryption_key in auth.conf or "
                      "AUTH_ENCRYPTION_KEY env");
         }
     }
+    if (config_check_password_hashing(config) != 0) weak = 1;
     if (config->strict && config->password_min_length < STRICT_PASSWORD_MIN_LENGTH) {
         weak = 1;
         log_error("strict: password_min_length is %d, under %d", config->password_min_length,
@@ -1646,8 +1724,36 @@ int config_build_pg_connection_string(const config_t *config, char *out, size_t 
 
     q = pg_quote_append(out, out_size, pos, config->db_password);
     if (q < 0) return -1;
+    pos += q;
+
+    /* When the database's host stops answering without closing its connections (a
+     * failover that loses the old host, a network partition), nothing comes back, and
+     * the kernel's own timers would hold every worker, /health included, for a quarter
+     * of an hour. So a connection gives up after about 10 seconds of unacknowledged data,
+     * or 15 of unanswered probes when idle, and a reconnect after 5. A live host
+     * acknowledges both while a long statement runs, so none is cut short. On a Unix
+     * socket only connect_timeout applies. */
+    n = snprintf(out + pos, out_size - pos,
+                 " connect_timeout=5 tcp_user_timeout=10000"
+                 " keepalives_idle=10 keepalives_interval=5 keepalives_count=3");
+    if (n < 0 || (size_t)n >= out_size - pos) return -1;
 
     return 0;
+}
+
+/* unsetenv leaves the value where the kernel put it when the process started, which is
+ * what /proc/<pid>/environ shows to anything running as the same user */
+static void drop_secret_env(const char *name) {
+    char *value = getenv(name);
+    if (value) OPENSSL_cleanse(value, strlen(value));
+    unsetenv(name);
+}
+
+void config_unset_secret_env(const config_t *config) {
+    drop_secret_env(config->db_password_env ? config->db_password_env : "AUTH_DB_PASSWORD");
+    drop_secret_env(config->encryption_key_env ? config->encryption_key_env : "AUTH_ENCRYPTION_KEY");
+    drop_secret_env(config->encryption_key_previous_env ? config->encryption_key_previous_env
+                                                        : "AUTH_ENCRYPTION_KEY_PREVIOUS");
 }
 
 void config_free(config_t *config) {

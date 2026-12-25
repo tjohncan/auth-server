@@ -122,7 +122,7 @@ static bool parse_request_line(char *line, HttpRequest *req) {
 }
 
 /*
- * Parse a single header line: "Name: Value\r\n"
+ * Parse a single header line: "Name: Value", cut at its CRLF
  *
  * A name with a space, a tab or another control character in it is refused, as
  * nginx refuses it. A space before the colon is the 400 RFC 9112 §5.1 requires:
@@ -147,9 +147,10 @@ static bool parse_header_line(char *line, HttpHeader *header) {
     char *value = colon + 1;
     while (*value == ' ' || *value == '\t') value++;
 
-    /* Remove trailing CRLF */
-    char *crlf = strstr(value, "\r\n");
-    if (crlf) *crlf = '\0';
+    /* Nor is whitespace after it the value's (RFC 9110 Section 5.5) */
+    size_t len = strlen(value);
+    while (len > 0 && (value[len - 1] == ' ' || value[len - 1] == '\t')) len--;
+    value[len] = '\0';
 
     header->value = value;
     return true;
@@ -442,13 +443,13 @@ const char *http_request_get_user_agent(const HttpRequest *req) {
     return stored;
 }
 
-const char *http_request_get_client_ip(const HttpRequest *req, const char *socket_ip) {
+const char *http_request_get_client_ip(const HttpRequest *req) {
     /* X-Real-IP, as the shipped nginx sets it: overwritten with the real peer. No
      * falling back to X-Forwarded-For when it's absent, since its first entry is
      * whatever the client sent. */
     if (g_client_ip_header == CLIENT_IP_X_REAL_IP) {
         const char *real_ip = http_request_get_header(req, "X-Real-IP");
-        return (real_ip && is_ip_address(real_ip)) ? real_ip : socket_ip;
+        return (real_ip && is_ip_address(real_ip)) ? real_ip : NULL;
     }
 
     /* The last X-Forwarded-For entry: the address the nearest proxy appended to
@@ -461,21 +462,21 @@ const char *http_request_get_client_ip(const HttpRequest *req, const char *socke
                 forwarded = req->headers[i].value;
             }
         }
-        if (!forwarded) return socket_ip;
+        if (!forwarded) return NULL;
 
         const char *comma = strrchr(forwarded, ',');
         const char *last = comma ? comma + 1 : forwarded;
         while (*last == ' ' || *last == '\t') last++;
         size_t len = strlen(last);
         while (len > 0 && (last[len - 1] == ' ' || last[len - 1] == '\t')) len--;
-        if (len == 0) return socket_ip;
+        if (len == 0) return NULL;
 
         /* Thread-local buffer for the extracted address (one per thread) */
         static __thread char last_ip[INET6_ADDRSTRLEN];
         if (len >= sizeof(last_ip)) len = sizeof(last_ip) - 1;
         memcpy(last_ip, last, len);
         last_ip[len] = '\0';
-        return is_ip_address(last_ip) ? last_ip : socket_ip;
+        return is_ip_address(last_ip) ? last_ip : NULL;
     }
 
     /* DESIGN DECISION: no proxy header means no client IP, and we do NOT substitute
@@ -483,15 +484,12 @@ const char *http_request_get_client_ip(const HttpRequest *req, const char *socke
      * through the reverse proxy (it terminates TLS), which sets one of the headers
      * above; behind that proxy the socket peer is the proxy's own address, so logging
      * it as the client would record a wrong, misleading value (often 127.0.0.1) rather
-     * than an honest "unknown". Every caller passes NULL for socket_ip and every audit
-     * sink treats a NULL source_ip as unknown (binds SQL NULL), so unknown is
-     * representable. Direct-connection identity, where the socket peer IS the client, is
-     * needed only for localhost-only endpoints and is enforced separately by
-     * is_localhost() on req->remote_ip — which cannot be spoofed by these headers.
-     *
-     * TODO: socket_ip is therefore vestigial — every caller passes NULL, so this
-     * always returns NULL. The parameter could be dropped. */
-    return socket_ip;
+     * than an honest "unknown". Every audit sink treats a NULL source_ip as unknown
+     * (binds SQL NULL), so unknown is representable. Direct-connection identity, where
+     * the socket peer IS the client, is needed only for localhost-only endpoints and is
+     * enforced separately by is_localhost() on req->remote_ip — which cannot be spoofed
+     * by these headers. */
+    return NULL;
 }
 
 size_t http_find_header_end(const char *buffer, size_t length, size_t already_scanned) {
@@ -685,20 +683,18 @@ HttpResponse *http_response_new(int status_code) {
     resp->body = NULL;
     resp->body_length = 0;
 
+    /* The security headers that belong to what the server serves, from the server
+     * itself, on every response it makes, so they hold whatever is in front of it: the
+     * documented load-balancer topology has no nginx. The shipped nginx adds only what
+     * belongs to its own layer (HSTS, Referrer-Policy, Permissions-Policy), so each
+     * header reaches the browser once. The CSP is the pages' own <meta> policy plus
+     * frame-ancestors, which browsers ignore in a <meta> tag; nothing in the app frames
+     * itself. A handler that sets its own Content-Security-Policy with
+     * http_response_set_header replaces this one, so it has to carry frame-ancestors
+     * itself. */
     http_response_set_header(resp, "X-Content-Type-Options", "nosniff");
-
-    /* Anti-framing, from the server itself rather than only the shipped nginx
-     * config: the documented load-balancer topology has no nginx, and the pages'
-     * CSP arrives in a <meta> tag, where browsers ignore frame-ancestors by
-     * design. The values are nginx's: the same X-Frame-Options, and the
-     * frame-ancestors directive of its CSP. Behind nginx both copies then reach
-     * the browser, which is harmless: identical X-Frame-Options values collapse,
-     * and multiple CSPs are all enforced, so this one cannot loosen nginx's.
-     * Nothing in the app frames itself. A handler that sets its own
-     * Content-Security-Policy with http_response_set_header replaces this one,
-     * so it has to carry frame-ancestors itself. */
     http_response_set_header(resp, "X-Frame-Options", "SAMEORIGIN");
-    http_response_set_header(resp, "Content-Security-Policy", "frame-ancestors 'self'");
+    http_response_set_header(resp, "Content-Security-Policy", HTTP_RESPONSE_CSP);
 
     return resp;
 }

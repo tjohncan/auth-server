@@ -18,6 +18,7 @@
 #include "db/queries/mfa.h"
 #include "crypto/password.h"
 #include "crypto/encrypt.h"
+#include "crypto/random.h"
 #include "crypto/sha256.h"
 #include "db/queries/user.h"
 #include "db/queries/secret.h"
@@ -110,6 +111,15 @@ static int read_digest(db_handle_t *db, const char *sql, char *out, size_t out_s
                            "(SELECT sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name)"
 #endif
 
+/* What a start that failed between a history table and its triggers leaves: the
+   organization table's history table, without its update trigger */
+#ifdef DB_BACKEND_POSTGRESQL
+#define DROP_ORG_UPDATE_TRIGGER \
+    "DROP TRIGGER \"tg_organization_before_update\" ON security.organization"
+#else
+#define DROP_ORG_UPDATE_TRIGGER "DROP TRIGGER \"tg_organization_before_update\""
+#endif
+
 /* One organization, resource server and confidential client, the client linked
  * to the server as it must be to get tokens for it; pins are all 1. A test whose
  * tokens have users links each user to the client too (client_user). */
@@ -166,13 +176,13 @@ static int test_storage_at_rest(const config_t *config) {
     /* 2. Login finds the user through the blind index, whatever the case, and
        the password verifies only as itself */
     long long user_pin = 0;
-    if (user_verify_password(sdb, "alice", "correct horse", &user_pin, NULL) != 1 ||
-        user_verify_password(sdb, "ALICE", "correct horse", NULL, NULL) != 1) {
+    if (user_verify_password(sdb, "alice", "correct horse", &user_pin, NULL, NULL) != 1 ||
+        user_verify_password(sdb, "ALICE", "correct horse", NULL, NULL, NULL) != 1) {
         log_error("Storage: login by username failed");
         goto done;
     }
-    if (user_verify_password(sdb, "Alice", "correct horsE", NULL, NULL) != 0 ||
-        user_verify_password(sdb, "Alicia", "correct horse", NULL, NULL) != 0) {
+    if (user_verify_password(sdb, "Alice", "correct horsE", NULL, NULL, NULL) != 0 ||
+        user_verify_password(sdb, "Alicia", "correct horse", NULL, NULL, NULL) != 0) {
         log_error("Storage: a wrong password or an unknown username verified");
         goto done;
     }
@@ -298,7 +308,7 @@ static int test_credential_lifetimes(const config_t *config) {
         int want = (i == 0), active = -1;
         if (oauth_introspect_token(sdb, tokens[i], NULL, 1, &active,
                                    NULL, NULL, NULL, NULL, NULL, NULL) != 0 ||
-            active != want || oauth_access_token_is_active(sdb, tokens[i]) != want) {
+            active != want || oauth_access_token_user(sdb, tokens[i], NULL) != want) {
             log_error("Lifetimes: %s should be %s", tokens[i], want ? "active" : "inactive");
             goto done;
         }
@@ -499,7 +509,12 @@ done:
  * a table keyed by pin copies the row as it was into its history table (SQLite's
  * history__<table>, PostgreSQL's <schema>_history.<table>), marked 'U' or 'D'.
  * Running the init again on a database that already has them must not stack a
- * second set of triggers, which would write every change twice.
+ * second set of triggers, which would write every change twice. A history table
+ * found without its triggers gets them: the table alone doesn't mean history is on.
+ * It gets any column its table gained since it was made, too, or triggers built from
+ * the table's columns would fail every update of the table. Both triggers are made
+ * again, the one still there included, so the update's and the delete's rows each
+ * keep that column.
  *
  * Returns 0 on success.
  */
@@ -520,10 +535,17 @@ static int test_history_tables(const config_t *config) {
         log_error("History: could not create the history tables");
         goto done;
     }
+    if (db_execute_direct(sdb, "ALTER TABLE " TBL_ORGANIZATION " ADD COLUMN gained text") != 0 ||
+        db_execute_direct(sdb, DROP_ORG_UPDATE_TRIGGER) != 0 ||
+        db_init_history_tables(sdb, SCRATCH_DB_TYPE, 0) != 0) {
+        log_error("History: could not add a column, drop a trigger and start again");
+        goto done;
+    }
 
     if (db_execute_direct(sdb,
-            "INSERT INTO " TBL_ORGANIZATION " (id, code_name, display_name) "
-            "  VALUES (" ID_FROM_HEX("00000000000000000000000000000001") ", 'org', 'Before');"
+            "INSERT INTO " TBL_ORGANIZATION " (id, code_name, display_name, gained) "
+            "  VALUES (" ID_FROM_HEX("00000000000000000000000000000001") ", 'org', 'Before', "
+            "          'kept');"
             "UPDATE " TBL_ORGANIZATION " SET display_name = 'After' WHERE pin = 1;"
             "DELETE FROM " TBL_ORGANIZATION " WHERE pin = 1;") != 0) {
         log_error("History: could not change the row");
@@ -538,7 +560,17 @@ static int test_history_tables(const config_t *config) {
         log_error("History: expected 'U:Before D:After', got '%s'", value);
         goto done;
     }
-    log_info("  an update and a delete each keep the row as it was, once (OK)");
+    if (read_column_list(sdb,
+            "SELECT history_triggering_action_code || ':' || COALESCE(gained, '') "
+            "FROM " HISTORY_OF("security", "organization") " ORDER BY history_pin",
+            value, sizeof(value)) != 0 ||
+        strcmp(value, "U:kept D:kept") != 0) {
+        log_error("History: expected 'U:kept D:kept' for the column the table gained, got '%s'",
+                  value);
+        goto done;
+    }
+    log_info("  an update and a delete each keep the row as it was, once, a trigger a "
+             "failed start left out made again, with a column its table gained (OK)");
 
     failed = 0;
 
@@ -1115,8 +1147,8 @@ static config_t *config_from(const char *lines) {
  * out takes the password setting's value, so an auth.conf from before they existed
  * hashes every secret as it did. Set, they're the machine secrets' alone, held to
  * the method's iteration limit like the password ones. Then a config file that
- * can't be read, the admin API's listeners, strict, and the settings that can't be
- * empty.
+ * can't be read, the admin API's listeners, strict, a line too long to read whole,
+ * and the settings that can't be empty.
  *
  * Returns 0 on success.
  */
@@ -1260,12 +1292,19 @@ static int test_config(void) {
         lax->strict = 1;
         lax->password_min_length = 8;
         ok_strict = ok_strict && config_check_weak_defaults(lax) == -1;
+
+        /* pbkdf2-sha256 left at argon2id's counts: refused, and at its own, not */
+        strict->password_min_length = 8;
+        strict->secret_hashing_algorithm = PASSWORD_HASH_PBKDF2_SHA256;
+        ok_strict = ok_strict && config_check_weak_defaults(strict) == -1;
+        strict->secret_hash_min_iterations = strict->secret_hash_max_iterations = 600000;
+        ok_strict = ok_strict && config_check_weak_defaults(strict) == 0;
     }
     config_free(lax);
     config_free(strict);
     if (!ok_strict) {
-        log_error("Config: strict didn't refuse the shipped key or a short password "
-                  "minimum, or refused what it shouldn't");
+        log_error("Config: strict didn't refuse the shipped key, a short password minimum or "
+                  "a weak PBKDF2 count, or refused what it shouldn't");
         return 1;
     }
 
@@ -1282,6 +1321,20 @@ static int test_config(void) {
     log_info("  password_min_length: 43 loads, 44 refuses the start (OK)");
     log_info("  strict: off by default; on, the shipped key or a password minimum under 8 "
              "refuses the start (OK)");
+
+    /* A line too long to read whole refuses the start: read in pieces, its setting
+       would take part of its value (a key sealing the database under part of itself) */
+    char long_line[1200];
+    int n = snprintf(long_line, sizeof(long_line), "encryption_key = ");
+    memset(long_line + n, 'k', 1100);
+    snprintf(long_line + n + 1100, sizeof(long_line) - (size_t)n - 1100, "\n");
+    config_t *cut = config_from(long_line);
+    if (cut) {
+        config_free(cut);
+        log_error("Config: a line longer than the reader's buffer loaded, read in pieces");
+        return 1;
+    }
+    log_info("  a line too long to read whole refuses the start (OK)");
 
     /* A strict value it can't read refuses the start, in the file or in
        AUTH_STRICT, which wins over the file; strict_env renames the variable, and
@@ -1310,7 +1363,9 @@ static int test_config(void) {
 
     /* An empty server_host refuses the start, from the file or from AUTH_SERVER_HOST,
        which is trimmed as the file's value is: the server's public address is built
-       from it, and an empty text variable is a value */
+       from it, and an empty text variable is a value. So does anything but a host, and a
+       port, as a browser's origin has them: the console's address, which bootstrap stores
+       from it for good, would be one no browser sends. */
     config_t *blank = config_from("server_host =\n");
     setenv("AUTH_SERVER_HOST", "  ", 1);
     config_t *env_blank = config_from("server_host = auth.example.com\n");
@@ -1322,13 +1377,33 @@ static int test_config(void) {
     config_free(blank);
     config_free(env_blank);
     config_free(padded);
+    static const struct { const char *line; const char *url; } host_lines[] = {
+        { "server_host = https://auth.example.com\n", NULL },
+        { "server_host = auth.example.com/\n", NULL },
+        { "server_host = auth example.com\n", NULL },
+        { "server_host = auth.example.com:\n", NULL },
+        { "server_host = Auth.Example.com\n", NULL },
+        { "server_host = auth.example.com:443\n", NULL },
+        { "server_host = auth.example.com:99999\n", NULL },
+        { "server_host = localhost:8080\n", NULL },
+        { "server_host = localhost\nserver_port = 8081\n", "http://localhost:8081" },
+        { "server_host = localhost\nserver_port = 80\n", "http://localhost" },
+        { "server_host = auth.example.com:8443\n", "https://auth.example.com:8443" },
+        { "server_host = [2001:db8::1]:8443\n", "https://[2001:db8::1]:8443" },
+    };
+    for (size_t i = 0; i < sizeof(host_lines) / sizeof(host_lines[0]); i++) {
+        config_t *c = config_from(host_lines[i].line);
+        ok_host = ok_host && (host_lines[i].url ? c && strcmp(c->public_base_url, host_lines[i].url) == 0
+                                                : c == NULL);
+        config_free(c);
+    }
     if (!ok_host) {
-        log_error("Config: an empty server_host didn't refuse the start, or AUTH_SERVER_HOST "
-                  "wasn't trimmed");
+        log_error("Config: a server_host that's empty or that no browser would send didn't refuse "
+                  "the start, one with a port did, or AUTH_SERVER_HOST wasn't trimmed");
         return 1;
     }
-    log_info("  server_host: empty refuses the start, in the file or AUTH_SERVER_HOST, which is "
-             "trimmed (OK)");
+    log_info("  server_host: empty, or not as a browser's origin has it, refuses the start, in "
+             "the file or AUTH_SERVER_HOST, which is trimmed (OK)");
 
     /* An empty db_path refuses the start with SQLite, which would open a temporary
        database; a PostgreSQL configuration doesn't use it. Any other path is taken
@@ -1439,8 +1514,8 @@ static int test_rehash(const config_t *config) {
         goto done;
     }
     if (organization_key_create(sdb, "org", "a new machine secret", NULL, new_id) != 0 ||
-        client_key_create(sdb, -1, 2, FIXTURE_CLIENT_ID, "a new machine secret", NULL,
-                          new_id) != 0 ||
+        client_key_create(sdb, -1, 2, FIXTURE_CLIENT_ID, new_id, "a new machine secret",
+                          NULL) != 0 ||
         resource_server_key_create(sdb, -1, 2, rs_id, "a new machine secret", NULL,
                                    new_id) != 0) {
         log_error("Re-hash: could not make new keys");
@@ -1461,14 +1536,14 @@ static int test_rehash(const config_t *config) {
     /* 2. Under another method, at an iteration count within the range: signs in,
           and is stored under the configured method; signing in again stores nothing */
     if (plant_hash(sdb, "user_account", 1, "pbkdf2-sha256", 1, "a password") != 0 ||
-        user_verify_password(sdb, "rehash", "a password", NULL, NULL) != 1 ||
+        user_verify_password(sdb, "rehash", "a password", NULL, NULL, NULL) != 1 ||
         stored_method(sdb, "user_account", 1, seen, sizeof(seen)) != 0 ||
         strcmp(seen, "argon2id/1") != 0) {
         log_error("Re-hash: a password under another method wasn't stored again (%s)", seen);
         goto done;
     }
     if (read_stored_value(sdb, hash_sql, before, sizeof(before)) != 0 ||
-        user_verify_password(sdb, "rehash", "a password", NULL, NULL) != 1 ||
+        user_verify_password(sdb, "rehash", "a password", NULL, NULL, NULL) != 1 ||
         read_stored_value(sdb, hash_sql, after, sizeof(after)) != 0 || strcmp(before, after) != 0) {
         log_error("Re-hash: a password within the configured settings was stored again");
         goto done;
@@ -1485,7 +1560,7 @@ static int test_rehash(const config_t *config) {
 
     /* 3. The same method at an iteration count outside the range: stored again */
     if (plant_hash(sdb, "user_account", 1, "argon2id", 2, "a password") != 0 ||
-        user_verify_password(sdb, "rehash", "a password", NULL, NULL) != 1 ||
+        user_verify_password(sdb, "rehash", "a password", NULL, NULL, NULL) != 1 ||
         stored_method(sdb, "user_account", 1, seen, sizeof(seen)) != 0 ||
         strcmp(seen, "argon2id/1") != 0) {
         log_error("Re-hash: a password at iterations outside the range wasn't stored again (%s)",
@@ -1498,7 +1573,7 @@ static int test_rehash(const config_t *config) {
           label fails, changing nothing */
     if (plant_hash(sdb, "user_account", 1, "pbkdf2-sha256", 1000, "a password") != 0 ||
         read_stored_value(sdb, hash_sql, before, sizeof(before)) != 0 ||
-        user_verify_password(sdb, "rehash", "not the password", NULL, NULL) != 0 ||
+        user_verify_password(sdb, "rehash", "not the password", NULL, NULL, NULL) != 0 ||
         read_stored_value(sdb, hash_sql, after, sizeof(after)) != 0 || strcmp(before, after) != 0) {
         log_error("Re-hash: a wrong password stored something");
         goto done;
@@ -1507,7 +1582,7 @@ static int test_rehash(const config_t *config) {
         db_execute_direct(sdb, "UPDATE user_account SET secret_hash = "
                                "substr(secret_hash, instr(secret_hash, '$') + 1) WHERE pin = 1") != 0 ||
         read_stored_value(sdb, hash_sql, before, sizeof(before)) != 0 ||
-        user_verify_password(sdb, "rehash", "a password", NULL, NULL) != -1 ||
+        user_verify_password(sdb, "rehash", "a password", NULL, NULL, NULL) != -1 ||
         read_stored_value(sdb, hash_sql, after, sizeof(after)) != 0 || strcmp(before, after) != 0) {
         log_error("Re-hash: a hash with no label didn't fail, or changed");
         goto done;
@@ -1523,7 +1598,7 @@ static int test_rehash(const config_t *config) {
         }
     }
     if (oauth_client_authenticate(sdb, FIXTURE_CLIENT_ID, key_id[0], "a machine secret",
-                                  &pin, &key_pin) != 1 ||
+                                  NULL, &key_pin) != 1 ||
         oauth_resource_server_authenticate(sdb, rs_id, key_id[1], "a machine secret",
                                            &pin, &key_pin) != 1 ||
         organization_key_verify(sdb, key_id[2], "a machine secret", &pin, &key_pin) != 0) {
@@ -1551,7 +1626,7 @@ static int test_rehash(const config_t *config) {
         read_stored_value(sdb, "SELECT group_concat(DISTINCT substr(secret_hash, 1, "
                                "instr(secret_hash, '$') - 1)) FROM recovery_code",
                           seen, sizeof(seen)) != 0 || strcmp(seen, "pbkdf2-sha256") != 0 ||
-        recovery_code_verify(sdb, 1, session_id, codes[0]) != 1) {
+        recovery_code_verify(sdb, 1, session_id, codes[0], NULL) != 1) {
         log_error("Re-hash: a new recovery code set isn't under the machine method (%s), "
                   "or its code didn't verify", seen);
         goto done;
@@ -1571,20 +1646,20 @@ static int test_rehash(const config_t *config) {
                                    "WHERE plaintext_last4 = '%s'", hash, codes[i] + 15);
         if (db_execute_direct(sdb, sql) != 0) goto done;
     }
-    if (recovery_code_verify(sdb, 1, session_id, codes[1]) != 1) {
+    if (recovery_code_verify(sdb, 1, session_id, codes[1], NULL) != 1) {
         log_error("Re-hash: a code of a set made under another method didn't verify");
         goto done;
     }
     if (db_execute_direct(sdb, "UPDATE recovery_code SET secret_hash = "
                                "substr(secret_hash, instr(secret_hash, '$') + 1)") != 0 ||
-        recovery_code_verify(sdb, 1, session_id, codes[2]) != -1 ||
+        recovery_code_verify(sdb, 1, session_id, codes[2], NULL) != -1 ||
         read_count(sdb, "SELECT count(*) FROM recovery_code WHERE is_used = 1") != 2) {
         log_error("Re-hash: a code with no label didn't fail, or was used");
         goto done;
     }
     /* Only an unused code can match, so with every code used the labels don't matter */
     if (db_execute_direct(sdb, "UPDATE recovery_code SET is_used = 1") != 0 ||
-        recovery_code_verify(sdb, 1, session_id, codes[2]) != 0) {
+        recovery_code_verify(sdb, 1, session_id, codes[2], NULL) != 0) {
         log_error("Re-hash: a set with every code used didn't answer no match");
         goto done;
     }
@@ -1718,7 +1793,7 @@ static int test_rekey(const config_t *config) {
     encrypt_params_t params, params_salt, params_c, stored;
     signing_key_t *es = NULL, *hmac = NULL, *es_after = NULL, *hmac_after = NULL;
     unsigned char user_id[16], method_id[16];
-    char token[64], sealed_totp[256], before[512], after[512];
+    char token[64], mailed_to[USER_EMAIL_SIZE], sealed_totp[256], before[512], after[512];
     char code[SHA256_HEX_LENGTH], code_after[SHA256_HEX_LENGTH];
     rekey_report_t report;
     const char *totp = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
@@ -1793,7 +1868,7 @@ static int test_rekey(const config_t *config) {
                                "verified_at = " NOW) != 0 ||
         user_update_allow_passwordless_login(sdb, 2, 1) != 0 ||
         user_create_passwordless_login_token(sdb, "bob@example.com", 600, NULL, NULL,
-                                             token) != 0 ||
+                                             token, mailed_to) != 0 ||
         encrypt_field(totp, sealed_totp, sizeof(sealed_totp)) != 0 ||
         mfa_method_create(sdb, 1, "TOTP", "phone", sealed_totp, method_id) != 0 ||
         signing_key_get_or_rotate(sdb, SIGNING_KEY_ACCESS_TOKEN, &es) != 0 ||
@@ -1856,9 +1931,9 @@ static int test_rekey(const config_t *config) {
     passwordless_login_lookup_t link;
     mfa_method_t method;
     char opened[64];
-    if (user_verify_password(sdb, "ALICE", "a password", NULL, NULL) != 1 ||
-        user_verify_password_by_email(sdb, "alice@EXAMPLE.com", "a password", NULL, NULL) != 1 ||
-        user_verify_password_by_email(sdb, "BOB@example.com", "a password", NULL, NULL) != 1) {
+    if (user_verify_password(sdb, "ALICE", "a password", NULL, NULL, NULL) != 1 ||
+        user_verify_password_by_email(sdb, "alice@EXAMPLE.com", "a password", NULL, NULL, NULL) != 1 ||
+        user_verify_password_by_email(sdb, "BOB@example.com", "a password", NULL, NULL, NULL) != 1) {
         log_error("Re-key: a username or address isn't found under the new key");
         goto done;
     }
@@ -1961,6 +2036,69 @@ done:
  *
  * Returns 0 on success.
  */
+/*
+ * A write outside a transaction gives a row only once it's committed. SQLite's own
+ * RETURNING rows come before that, so a full disk would show after a caller had read its
+ * row and answered 200. A constraint checked at the commit stands for the disk here.
+ */
+static int test_write_outcome(const config_t *config) {
+    log_info("=== Write outcome tests");
+
+    db_handle_t *sdb = open_test_db(config);
+    if (!sdb) {
+        log_error("Write outcome: could not open a test database");
+        return 1;
+    }
+    int failed = 1;
+    db_stmt_t *stmt = NULL;
+    if (db_execute_direct(sdb, "CREATE TABLE zz_none (id INTEGER PRIMARY KEY); "
+                               "CREATE TABLE zz_later (n INTEGER, label TEXT, none INTEGER "
+                               "REFERENCES zz_none (id) DEFERRABLE INITIALLY DEFERRED)") != 0) {
+        log_error("Write outcome: could not make the tables");
+        goto done;
+    }
+
+    /* Refused at its commit: no row given, none kept */
+    if (db_prepare(sdb, &stmt, "INSERT INTO zz_later VALUES (1, 'x', 7) RETURNING n") != 0) goto done;
+    int refused = db_step(stmt);
+    db_finalize(stmt);
+    stmt = NULL;
+    if (db_prepare(sdb, &stmt, "SELECT COUNT(*) FROM zz_later") != 0) goto done;
+    int kept = db_step(stmt) == DB_ROW ? db_column_int(stmt, 0) : -1;
+    db_finalize(stmt);
+    stmt = NULL;
+    if (refused >= 0 || kept != 0) {
+        log_error("Write outcome: a write refused at its commit returned %d, and left %d rows",
+                  refused, kept);
+        goto done;
+    }
+
+    /* Allowed, its rows and columns as they were written */
+    if (db_prepare(sdb, &stmt, "INSERT INTO zz_later VALUES (1, 'one', NULL), (2, NULL, NULL) "
+                               "RETURNING n, label") != 0) goto done;
+    for (int i = 1; i <= 2; i++) {
+        const char *label = db_step(stmt) == DB_ROW ? db_column_text(stmt, 1) : "(no row)";
+        if (db_column_int(stmt, 0) != i || db_column_int64(stmt, 0) != i ||
+            (i == 1 ? !label || strcmp(label, "one") != 0 || db_column_bytes(stmt, 1) != 3
+                    : label != NULL || db_column_type(stmt, 1) != DB_NULL)) {
+            log_error("Write outcome: row %d came back as %d, '%s'", i, db_column_int(stmt, 0),
+                      label ? label : "NULL");
+            goto done;
+        }
+    }
+    if (db_step(stmt) != DB_DONE) {
+        log_error("Write outcome: two rows written, and a third came back");
+        goto done;
+    }
+    log_info("✓ a write gives its rows once it's committed, and an error if it isn't");
+    failed = 0;
+
+done:
+    db_finalize(stmt);
+    db_disconnect(sdb);
+    return failed;
+}
+
 static int test_blob_columns(const config_t *config) {
     log_info("=== Blob column tests");
 
@@ -2787,7 +2925,7 @@ static int test_deactivated_user_tokens(const config_t *config) {
     /* 1. Baseline: both live while the account is active. */
     if (oauth_introspect_token(sdb, "deact-user-token", NULL, 1, &active,
                                NULL, NULL, NULL, NULL, NULL, NULL) != 0 || !active ||
-        oauth_access_token_is_active(sdb, "deact-user-token") != 1) {
+        oauth_access_token_user(sdb, "deact-user-token", NULL) != 1) {
         log_error("Deactivation: user token not active before deactivation");
         goto done;
     }
@@ -2804,8 +2942,8 @@ static int test_deactivated_user_tokens(const config_t *config) {
         log_error("Deactivation: introspection still reports the token active");
         goto done;
     }
-    if (oauth_access_token_is_active(sdb, "deact-user-token") != 0) {
-        log_error("Deactivation: oauth_access_token_is_active still reports it active");
+    if (oauth_access_token_user(sdb, "deact-user-token", NULL) != 0) {
+        log_error("Deactivation: /userinfo would still take it");
         goto done;
     }
     log_info("  deactivated account: introspection and liveness both inactive (OK)");
@@ -2814,7 +2952,7 @@ static int test_deactivated_user_tokens(const config_t *config) {
     active = 0;
     if (oauth_introspect_token(sdb, "deact-machine-token", NULL, 1, &active,
                                NULL, NULL, NULL, NULL, NULL, NULL) != 0 || !active ||
-        oauth_access_token_is_active(sdb, "deact-machine-token") != 1) {
+        oauth_access_token_user(sdb, "deact-machine-token", NULL) != 1) {
         log_error("Deactivation: client_credentials token wrongly inactive");
         goto done;
     }
@@ -2840,7 +2978,7 @@ static int test_deactivated_user_tokens(const config_t *config) {
             active = -1;
             if (oauth_introspect_token(sdb, owned_tokens[i], NULL, 1, &active,
                                        NULL, NULL, NULL, NULL, NULL, NULL) != 0 || active != 0 ||
-                oauth_access_token_is_active(sdb, owned_tokens[i]) != 0) {
+                oauth_access_token_user(sdb, owned_tokens[i], NULL) != 0) {
                 log_error("Deactivation: %s still active after its %s was deactivated",
                           owned_tokens[i], owners[o]);
                 goto done;
@@ -2848,8 +2986,8 @@ static int test_deactivated_user_tokens(const config_t *config) {
         }
         snprintf(sql, sizeof(sql), "UPDATE %s SET is_active = 1", owners[o]);
         if (db_execute_direct(sdb, sql) != 0 ||
-            oauth_access_token_is_active(sdb, "deact-user-token") != 1 ||
-            oauth_access_token_is_active(sdb, "deact-machine-token") != 1) {
+            oauth_access_token_user(sdb, "deact-user-token", NULL) != 1 ||
+            oauth_access_token_user(sdb, "deact-machine-token", NULL) != 1) {
             log_error("Deactivation: tokens not active again after the %s was reactivated",
                       owners[o]);
             goto done;
@@ -2963,7 +3101,7 @@ static int test_deactivation_revokes(const config_t *config) {
             "          datetime('now', '+10 minutes'));",
             u + 1, u + 1, reset_hash, u + 1, pwless_hash);
         if (db_execute_direct(sdb, sql) != 0 ||
-            user_create_invitation_token(sdb, u + 1, 0, 3600, NULL, invites[u]) != 0) {
+            user_create_invitation_token(sdb, u + 1, 0, 3600, NULL, invites[u], NULL) != 0) {
             log_error("Revocation: could not create the emailed links");
             goto done;
         }
@@ -2971,8 +3109,6 @@ static int test_deactivation_revokes(const config_t *config) {
 
     oauth_session_info_t session;
     char revoked[8];
-    long long link_pin;
-    unsigned char link_id[16];
     char return_to[64];
 
     /* 1. Deactivate user 1, then reactivate: none of theirs comes back */
@@ -2990,7 +3126,7 @@ static int test_deactivation_revokes(const config_t *config) {
         log_error("Revocation: the refresh token came back with the account");
         goto done;
     }
-    if (oauth_access_token_is_active(sdb, access[0]) != 0) {
+    if (oauth_access_token_user(sdb, access[0], NULL) != 0) {
         log_error("Revocation: the access token came back with the account");
         goto done;
     }
@@ -2998,7 +3134,7 @@ static int test_deactivation_revokes(const config_t *config) {
         log_error("Revocation: the password-reset link came back with the account");
         goto done;
     }
-    if (user_consume_passwordless_login_token(sdb, pwless[0], &link_pin, link_id,
+    if (user_consume_passwordless_login_token(sdb, pwless[0], "refused-session", NULL, NULL, 3600,
                                                return_to, sizeof(return_to)) != 1) {
         log_error("Revocation: the passwordless-login link came back with the account");
         goto done;
@@ -3013,7 +3149,7 @@ static int test_deactivation_revokes(const config_t *config) {
     if (oauth_session_get_by_token(sdb, sessions[1], &session) != 0 ||
         read_stored_value(sdb, "SELECT is_revoked FROM refresh_token WHERE user_account_pin = 2",
                           revoked, sizeof(revoked)) != 0 || strcmp(revoked, "0") != 0 ||
-        oauth_access_token_is_active(sdb, access[1]) != 1) {
+        oauth_access_token_user(sdb, access[1], NULL) != 1) {
         log_error("Revocation: another user's session or tokens were touched");
         goto done;
     }
@@ -3041,9 +3177,9 @@ static int test_deactivation_revokes(const config_t *config) {
     if (oauth_session_get_by_token(sdb, sessions[1], &session) == 0 ||
         read_stored_value(sdb, "SELECT is_revoked FROM refresh_token WHERE user_account_pin = 2",
                           revoked, sizeof(revoked)) != 0 || strcmp(revoked, "1") != 0 ||
-        oauth_access_token_is_active(sdb, access[1]) != 0 ||
+        oauth_access_token_user(sdb, access[1], NULL) != 0 ||
         user_consume_password_reset_token(sdb, resets[1], "a-new-password") != 1 ||
-        user_consume_passwordless_login_token(sdb, pwless[1], &link_pin, link_id,
+        user_consume_passwordless_login_token(sdb, pwless[1], "refused-session", NULL, NULL, 3600,
                                               return_to, sizeof(return_to)) != 1 ||
         user_consume_invitation_token(sdb, invites[1], "a-new-password") != 1) {
         log_error("Revocation: deactivating an already-inactive account left something open");
@@ -3084,7 +3220,7 @@ static int test_deactivation_revokes(const config_t *config) {
         read_stored_value(sdb, "SELECT MIN(is_revoked) FROM refresh_token "
                                "WHERE user_account_pin = 1",
                           revoked, sizeof(revoked)) != 0 || strcmp(revoked, "1") != 0 ||
-        oauth_access_token_is_active(sdb, "escaped-access") != 0) {
+        oauth_access_token_user(sdb, "escaped-access", NULL) != 0) {
         log_error("Revocation: what escaped the deactivation survived reactivation");
         goto done;
     }
@@ -3114,7 +3250,7 @@ static int token_live(db_handle_t *db, const char *token, long long resource_ser
                                NULL, NULL, NULL, NULL, NULL, NULL) != 0) {
         return -1;
     }
-    return oauth_access_token_is_active(db, token) == active ? active : -1;
+    return oauth_access_token_user(db, token, NULL) == active ? active : -1;
 }
 
 /* 1 if the user's refresh token is revoked, 0 if not, -1 if it can't be read */
@@ -3557,13 +3693,13 @@ static int test_single_use(const config_t *config) {
 
     /* 2. An invitation, the same */
     char invite[64], expired_invite[64], expired_hash[SHA256_HEX_LENGTH], sql[256];
-    if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, invite) != 0 ||
+    if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, invite, NULL) != 0 ||
         user_consume_invitation_token(sdb, invite, "second password") != 0 ||
         stored_password(sdb, second, sizeof(second)) != 0 || strcmp(second, first) == 0) {
         log_error("Single-use: a good invitation didn't set the password");
         goto done;
     }
-    if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, expired_invite) != 0 ||
+    if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, expired_invite, NULL) != 0 ||
         crypto_sha256_hex(expired_invite, strlen(expired_invite),
                           expired_hash, sizeof(expired_hash)) != 0) {
         log_error("Single-use: could not create an invitation to expire");
@@ -3585,7 +3721,7 @@ static int test_single_use(const config_t *config) {
 
     /* 2b. An email-verification link, the same: good, revoked, expired, and one
            more good one for when the account is inactive */
-    char verify[4][64];
+    char verify[4][64], mailed_to[USER_EMAIL_SIZE];
     email_verification_result_t verified;
     if (user_add_email(sdb, 1, "single@example.com") != 0) {
         log_error("Single-use: could not add an address");
@@ -3594,7 +3730,7 @@ static int test_single_use(const config_t *config) {
     for (int i = 0; i < 4; i++) {
         char verify_hash[SHA256_HEX_LENGTH];
         if (user_create_email_verification_token(sdb, 1, "single@example.com", 3600, NULL,
-                                                 verify[i]) != 0 ||
+                                                 verify[i], mailed_to) != 0 ||
             crypto_sha256_hex(verify[i], strlen(verify[i]), verify_hash, sizeof(verify_hash)) != 0) {
             log_error("Single-use: could not create a verification link");
             goto done;
@@ -3630,7 +3766,7 @@ static int test_single_use(const config_t *config) {
     const char *issued[4] = { "-1 hour", "-0 seconds", "-2 hours", "-2 hours" };
     for (int i = 0; i < 4; i++) {
         char invite_hash[SHA256_HEX_LENGTH];
-        if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, invites[i]) != 0 ||
+        if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, invites[i], NULL) != 0 ||
             crypto_sha256_hex(invites[i], strlen(invites[i]), invite_hash, sizeof(invite_hash)) != 0) {
             log_error("Single-use: could not create an invitation");
             goto done;
@@ -3663,7 +3799,7 @@ static int test_single_use(const config_t *config) {
     /* 3. A live link for an account that is inactive, flagged directly, so no
           sweep has voided the link: refused, and the password stays */
     char inactive_invite[64];
-    if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, inactive_invite) != 0 ||
+    if (user_create_invitation_token(sdb, 1, 0, 3600, NULL, inactive_invite, NULL) != 0 ||
         db_execute_direct(sdb, "UPDATE user_account SET is_active = 0 WHERE pin = 1") != 0) {
         log_error("Single-use: could not set up the inactive account");
         goto done;
@@ -3689,22 +3825,22 @@ static int test_single_use(const config_t *config) {
         log_error("Single-use: could not create recovery codes and a session");
         goto done;
     }
-    if (recovery_code_verify(sdb, 1, session_id, codes[0]) != 1 ||
-        recovery_code_verify(sdb, 1, session_id, codes[0]) != 0 ||
-        recovery_code_verify(sdb, 1, session_id, "not-a-recovery-code") != 0) {
+    if (recovery_code_verify(sdb, 1, session_id, codes[0], NULL) != 1 ||
+        recovery_code_verify(sdb, 1, session_id, codes[0], NULL) != 0 ||
+        recovery_code_verify(sdb, 1, session_id, "not-a-recovery-code", NULL) != 0) {
         log_error("Single-use: a recovery code didn't work exactly once");
         goto done;
     }
     if (recovery_code_set_create(sdb, 1, new_codes, 1, set_id) != 0 ||
-        recovery_code_verify(sdb, 1, session_id, codes[1]) != 0 ||
-        recovery_code_verify(sdb, 1, session_id, new_codes[0]) != 1) {
+        recovery_code_verify(sdb, 1, session_id, codes[1], NULL) != 0 ||
+        recovery_code_verify(sdb, 1, session_id, new_codes[0], NULL) != 1) {
         log_error("Single-use: a replaced set's code was accepted, or the new set's refused");
         goto done;
     }
     /* Every code of the new set used, and the used ones purged as the cleaner
        purges them: the set is still active, with nothing left to match */
     if (db_execute_direct(sdb, "DELETE FROM recovery_code WHERE is_used = 1") != 0 ||
-        recovery_code_verify(sdb, 1, session_id, new_codes[0]) != 0) {
+        recovery_code_verify(sdb, 1, session_id, new_codes[0], NULL) != 0) {
         log_error("Single-use: a set with no codes left didn't answer no match");
         goto done;
     }
@@ -3757,8 +3893,7 @@ static int test_email_removal_voids_links(const config_t *config) {
     }
 
     int failed = 1;
-    unsigned char user_id[16], seen_id[16];
-    long long seen_pin;
+    unsigned char user_id[16];
     char return_to[64];
     if (user_create(sdb, "alice", "alice@example.com", "a password", user_id) != 0 ||
         db_execute_direct(sdb, "UPDATE user_account SET allow_passwordless_login = 1") != 0 ||
@@ -3768,16 +3903,16 @@ static int test_email_removal_voids_links(const config_t *config) {
     }
     if (user_delete_email(sdb, 1, "nobody@example.com") != 1 ||
         user_consume_password_reset_token(sdb, "removal-reset-1", "a new password") != 0 ||
-        user_consume_passwordless_login_token(sdb, "removal-pwless-1", &seen_pin, seen_id,
-                                              return_to, sizeof(return_to)) != 0) {
+        user_consume_passwordless_login_token(sdb, "removal-pwless-1", "removal-session", NULL, NULL,
+                                              3600, return_to, sizeof(return_to)) != 0) {
         log_error("Email removal: removing an address the account doesn't have voided its links");
         goto done;
     }
     if (plant_links(sdb, "removal-reset-2", "removal-pwless-2") != 0 ||
         user_delete_email(sdb, 1, "Alice@Example.com") != 0 ||
         user_consume_password_reset_token(sdb, "removal-reset-2", "another password") != 1 ||
-        user_consume_passwordless_login_token(sdb, "removal-pwless-2", &seen_pin, seen_id,
-                                              return_to, sizeof(return_to)) != 1) {
+        user_consume_passwordless_login_token(sdb, "removal-pwless-2", "refused-session", NULL, NULL,
+                                              3600, return_to, sizeof(return_to)) != 1) {
         log_error("Email removal: a link outstanding when the address was removed still worked");
         goto done;
     }
@@ -3794,8 +3929,50 @@ done:
     return failed;
 }
 
+/* A client key under an ID of its own */
+static int make_client_key(db_handle_t *db, long long U, long long K, const unsigned char *client,
+                           const char *secret, unsigned char *out_key_id) {
+    if (crypto_random_bytes(out_key_id, 16) != 0) return -1;
+    return client_key_create(db, U, K, client, out_key_id, secret, NULL);
+}
+
 /*
- * Authorization-scoped writes must report when they matched nothing.
+ * How many of the reads that name an organization's items answer with them: the
+ * organization, a client and a resource server by ID, and the eight lists. This caller is
+ * a user's session (K -1) or an organization's key (U -1), and each read has its own
+ * ownership check for either. app is a client with a redirect URI, client one with a key and
+ * a link.
+ */
+static int reads_answered(db_handle_t *db, long long U, long long K, const unsigned char *org,
+                          const unsigned char *client, const unsigned char *app,
+                          const unsigned char *rs) {
+    org_data_t o, *orgs = NULL;
+    client_data_t c;
+    resource_server_data_t r;
+    int n = 0, total = 0;
+    int seen = (org_get_by_id(db, org, U, K, &o) == 0) +
+               (client_get_by_id(db, client, U, K, &c) == 0) +
+               (resource_server_get_by_id(db, rs, U, K, &r) == 0);
+    if (org_list_all(db, U, K, 9, 0, NULL, &orgs, &n, &total) == 0) {
+        seen += total == 1 && memcmp(orgs[0].id, org, 16) == 0;
+    }
+    free(orgs);
+#define LIST(type, ...) do { type *rows = NULL; n = total = 0; \
+    seen += __VA_ARGS__ == 0 && total > 0; free(rows); } while (0)
+    LIST(client_data_t, client_list_all(db, U, K, org, 9, 0, NULL, &rows, &n, &total));
+    LIST(resource_server_data_t, resource_server_list_all(db, U, K, org, 9, 0, NULL, &rows, &n, &total));
+    LIST(client_key_data_t, client_key_list(db, U, K, client, 9, 0, NULL, &rows, &n, &total));
+    LIST(resource_server_key_data_t, resource_server_key_list(db, U, K, rs, 9, 0, NULL, &rows, &n, &total));
+    LIST(client_redirect_uri_data_t, client_redirect_uri_list(db, U, K, app, 9, 0, &rows, &n, &total));
+    LIST(client_resource_server_data_t, client_resource_server_list(db, U, K, client, 9, 0, &rows, &n, &total));
+    LIST(resource_server_client_data_t, resource_server_client_list(db, U, K, rs, 9, 0, &rows, &n, &total));
+#undef LIST
+    return seen;
+}
+
+/*
+ * Authorization-scoped writes must report when they matched nothing, and reads give one
+ * organization's items to no other's admin or key.
  *
  * These statements carry their authorization in the WHERE clause, so "not
  * found / not yours / not confidential" is a statement that changes zero rows
@@ -3804,8 +3981,8 @@ done:
  * for a key that stays live. Each zero-row case below must return 1.
  *
  * Runs under both auth modes (user 1 administers org 1; org key 1 belongs to
- * org 1), since each write has a separate SQL text per mode, and checks that a
- * revoked key and another org's key are refused. Returns 0 on success.
+ * org 1), since each statement has a separate SQL text per mode, and checks that a
+ * revoked key, another org's key and another org's admin are refused. Returns 0 on success.
  */
 static int test_zero_row_writes(const config_t *config) {
     log_info("=== Zero-row write reporting tests");
@@ -3837,8 +4014,9 @@ static int test_zero_row_writes(const config_t *config) {
         goto done;
     }
     if (db_execute_direct(sdb,
-            "INSERT INTO user_account (id) VALUES (x'20000000000000000000000000000001');"
-            "INSERT INTO organization_admin (organization_pin, user_account_pin) VALUES (1, 1);"
+            "INSERT INTO user_account (id) VALUES (x'20000000000000000000000000000001'), "
+            "  (x'20000000000000000000000000000002');"
+            "INSERT INTO organization_admin (organization_pin, user_account_pin) VALUES (1, 1), (2, 2);"
             "INSERT INTO client (id, organization_pin, code_name, client_type, grant_type, "
             "                    display_name, access_token_ttl_seconds) VALUES "
             "  (x'30000000000000000000000000000001', 1, 'conf', 'confidential', 'client_credentials', 'C', 60),"
@@ -3878,11 +4056,11 @@ static int test_zero_row_writes(const config_t *config) {
         const long long U = auths[a].user_pin, K = auths[a].key_pin;
 
         /* Client keys */
-        EXPECT(client_key_create(sdb, U, K, pub_client, secret, NULL, key_id), 1,
+        EXPECT(make_client_key(sdb, U, K, pub_client, secret, key_id), 1,
                "client key for a public client");
-        EXPECT(client_key_create(sdb, U, K, other_client, secret, NULL, key_id), 1,
+        EXPECT(make_client_key(sdb, U, K, other_client, secret, key_id), 1,
                "client key for another org's client");
-        EXPECT(client_key_create(sdb, U, K, conf_client, secret, NULL, key_id), 0,
+        EXPECT(make_client_key(sdb, U, K, conf_client, secret, key_id), 0,
                "client key for our confidential client");
         EXPECT(client_key_revoke(sdb, U, K, key_id), 0, "revoke our client key");
         EXPECT(client_key_revoke(sdb, U, K, key_id), 1, "revoke it again");
@@ -3922,12 +4100,12 @@ static int test_zero_row_writes(const config_t *config) {
                  auths[a].name);
     }
 
-    /* A revoked org key and another org's key must be refused everywhere --
-       including against objects that exist and that org 1 could change. Set up
-       live ones with session auth, try each denied key, then check they are
-       all still there to be removed by the rightful caller. */
+    /* A revoked org key, another org's key and another org's admin must be refused
+       everywhere -- including against objects that exist and that org 1 could change. Set
+       up live ones with session auth, try each denied caller, then check they are all
+       still there to be removed by the rightful one. */
     unsigned char live_client_key[16], live_rs_key[16];
-    EXPECT(client_key_create(sdb, 1, -1, conf_client, secret, NULL, live_client_key), 0,
+    EXPECT(make_client_key(sdb, 1, -1, conf_client, secret, live_client_key), 0,
            "set up a live client key");
     EXPECT(resource_server_key_create(sdb, 1, -1, our_rs, secret, NULL, live_rs_key), 0,
            "set up a live RS key");
@@ -3936,30 +4114,40 @@ static int test_zero_row_writes(const config_t *config) {
     EXPECT(client_redirect_uri_create(sdb, 1, -1, pub_client, "https://live.example/cb", NULL), 0,
            "set up a live redirect URI");
 
-    const struct { long long key_pin; const char *name; } denied[] = {
-        { 2, "revoked org key" },
-        { 3, "other org's key" },
+    const unsigned char our_org[16] = {0x10,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x01};
+    for (size_t a = 0; a < sizeof(auths) / sizeof(auths[0]); a++) {
+        EXPECT(reads_answered(sdb, auths[a].user_pin, auths[a].key_pin, our_org, conf_client,
+                              pub_client, our_rs), 11, "our own reads answered");
+    }
+
+    const struct { long long user_pin, key_pin; const char *name; } denied[] = {
+        { -1,  2, "revoked org key" },
+        { -1,  3, "other org's key" },
+        {  2, -1, "other org's admin" },
     };
 
     for (size_t d = 0; d < sizeof(denied) / sizeof(denied[0]); d++) {
-        const long long K = denied[d].key_pin;
+        const long long U = denied[d].user_pin, K = denied[d].key_pin;
 
-        EXPECT(client_key_create(sdb, -1, K, conf_client, secret, NULL, key_id), 1,
+        EXPECT(make_client_key(sdb, U, K, conf_client, secret, key_id), 1,
                "denied: create client key");
-        EXPECT(client_key_revoke(sdb, -1, K, live_client_key), 1, "denied: revoke client key");
-        EXPECT(resource_server_key_create(sdb, -1, K, our_rs, secret, NULL, key_id), 1,
+        EXPECT(client_key_revoke(sdb, U, K, live_client_key), 1, "denied: revoke client key");
+        EXPECT(resource_server_key_create(sdb, U, K, our_rs, secret, NULL, key_id), 1,
                "denied: create RS key");
-        EXPECT(resource_server_key_revoke(sdb, -1, K, live_rs_key), 1, "denied: revoke RS key");
-        EXPECT(client_resource_server_create(sdb, -1, K, conf_client, our_rs), 1,
+        EXPECT(resource_server_key_revoke(sdb, U, K, live_rs_key), 1, "denied: revoke RS key");
+        EXPECT(client_resource_server_create(sdb, U, K, conf_client, our_rs), 1,
                "denied: link (already linked, but not the caller's)");
-        EXPECT(client_resource_server_delete(sdb, -1, K, conf_client, our_rs), 1,
+        EXPECT(client_resource_server_delete(sdb, U, K, conf_client, our_rs), 1,
                "denied: unlink");
-        EXPECT(client_redirect_uri_create(sdb, -1, K, pub_client, "https://y.example/cb", NULL), 1,
+        EXPECT(client_redirect_uri_create(sdb, U, K, pub_client, "https://y.example/cb", NULL), 1,
                "denied: create redirect URI");
-        EXPECT(client_redirect_uri_delete(sdb, -1, K, pub_client, "https://live.example/cb"), 1,
+        EXPECT(client_redirect_uri_delete(sdb, U, K, pub_client, "https://live.example/cb"), 1,
                "denied: delete redirect URI");
+        EXPECT(reads_answered(sdb, U, K, our_org, conf_client, pub_client, our_rs), 0,
+               "denied: reads answered");
 
-        log_info("  %s: refused on every write, live objects included (OK)", denied[d].name);
+        log_info("  %s: refused on every read and write, live objects included (OK)",
+                 denied[d].name);
     }
 
     EXPECT(client_key_revoke(sdb, 1, -1, live_client_key), 0, "live client key survived");
@@ -4094,6 +4282,7 @@ static const struct {
     { test_short_id_blobs, 0 },
     { test_zero_row_writes, 0 },
     { test_blob_columns, 1 },
+    { test_write_outcome, 1 },
 #ifdef DB_BACKEND_POSTGRESQL
     { test_pg_params_race, 1 },
     { test_pg_revoke_race, 1 },

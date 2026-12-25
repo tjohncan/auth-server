@@ -38,6 +38,16 @@ int org_create(db_handle_t *db, const char *code_name,
 int org_exists(db_handle_t *db, const char *code_name);
 
 /*
+ * Set an organization active or not by its code name: the operator's switch (the
+ * admin listener), the same is_active its own admins and keys set. Nothing is
+ * written when it's already so.
+ *
+ * Returns: 0 on success (set, or already so), 1 if there's no such
+ *          organization, -1 on error
+ */
+int org_set_active(db_handle_t *db, const char *code_name, int active);
+
+/*
  * Organization data structure for queries
  *
  * Note: Does NOT include created_at/updated_at (database artifacts only)
@@ -60,7 +70,7 @@ typedef struct {
  *   db                   - Database handle
  *   user_account_pin     - User PIN (session) or -1 (org key)
  *   organization_key_pin - Key PIN (org key) or -1 (session)
- *   limit                - Maximum number of results (0 = unlimited)
+ *   limit                - Maximum number of results (1 or more)
  *   offset               - Number of results to skip
  *   filter_is_active     - Filter by active status (NULL = all, &1 = active only, &0 = inactive only)
  *   out_orgs             - Output: array of organizations (caller must free)
@@ -86,7 +96,7 @@ int org_list_all(db_handle_t *db, long long user_account_pin,
  *
  * Parameters:
  *   db               - Database handle
- *   limit            - Maximum number of results (0 = unlimited)
+ *   limit            - Maximum number of results (1 or more)
  *   offset           - Number of results to skip
  *   filter_is_active - Filter by active status (NULL = all, &1 = active only, &0 = inactive only)
  *   out_orgs         - Output: array of organizations (caller must free)
@@ -230,7 +240,7 @@ int organization_key_create(db_handle_t *db,
  * Parameters:
  *   db                   - Database handle
  *   organization_pin     - Organization PIN
- *   limit                - Maximum results (0 = unlimited)
+ *   limit                - Maximum results (1 or more)
  *   offset               - Skip count
  *   filter_is_active     - Filter by status (NULL = all, &1 = active, &0 = inactive)
  *   out_keys             - Output: array of keys (caller must free)

@@ -22,7 +22,7 @@ This schema supports:
 - **OAuth2 flows**: Authorization Code + PKCE, Client Credentials, Refresh Token Rotation
 - **Enterprise features**: Multi-tenant organizations, SSO across clients, session management
 - **Security**: MFA (TOTP), passwordless login, recovery codes, email verification
-- **Audit**: History tables track all changes, usage logs for security monitoring
+- **Audit**: History tables track changes to accounts, organizations, clients and their keys; usage logs for security monitoring
 
 ## Design Principles
 
@@ -35,7 +35,8 @@ This schema supports:
 - `updated_at` - Must be set explicitly in every UPDATE query
 
 **History Tables:**
-- Companion `history__*` tables track all UPDATEs and DELETEs
+- Companion `history__*` tables track all UPDATEs and DELETEs of each table whose primary key is `pin`
+- The others have none: sessions, tokens, emailed links, usage logs, and the server's own signing and encryption keys
 - Populated automatically via triggers
 - Retain original column types for accurate historical records
 
@@ -49,7 +50,7 @@ This schema supports:
 **Soft vs Hard Delete:**
 - `is_active` flag for soft-delete where foreign keys or audit require row retention
 - Hard DELETE for tokens and other high-volume transient data
-- All deletes captured in history tables before removal
+- Deletes from a table with history are captured there before removal; those of tokens and other transient data leave no trace
 
 ## Schema Organization
 
@@ -70,7 +71,7 @@ Organizations, resource servers, clients, and users.
 - `user_account` - Resource owners (people with credentials)
 - `user_email` - Email addresses associated with users
 - `user_mfa` - MFA methods enrolled by users
-- `client_user` - Junction: user membership in public clients
+- `client_user` - Junction: which users may sign in through a client, public or confidential, that isn't universal
 - `recovery_code_set` - MFA backup code generations
 - `recovery_code` - Individual backup codes (hashed)
 - `organization_admin` - Junction: users with admin access to organizations
@@ -83,10 +84,10 @@ Authentication sessions, OAuth flows, and verification tokens.
 - `authorization_code` - Short-lived codes exchanged for tokens
 - `refresh_token` - Long-lived tokens for obtaining new access tokens
 - `access_token` - Bearer tokens for API access
-- `passwordless_login_token` - One-time codes for email-based login
+- `passwordless_login_token` - One-time links for email-based login
 - `email_verification_token` - Confirm email ownership
 - `password_reset_token` - Self-service password reset
-- `invitation_token` - RS-provisioned user invitation (email verify + password set)
+- `invitation_token` - RS-provisioned user invitation (password set, and the address verified when the invitation was emailed)
 
 ### Reference/Lookup Domain
 Lookup tables for valid values.
@@ -119,10 +120,12 @@ Cryptographic signing keys for JWTs with automatic rotation.
 Append-only security event tracking.
 
 **Tables:**
-- `client_key_usage` - Confidential client authentication attempts
-- `resource_server_key_usage` - Resource server authentication attempts
-- `organization_key_usage` - Admin operations tracking
+- `client_key_usage` - Each use of a confidential client's key
+- `resource_server_key_usage` - Each use of a resource server's key
+- `organization_key_usage` - Each use of an organization's key
 - `user_mfa_usage` - MFA submission attempts (success/failure)
+
+A key's use is recorded once it's accepted. One that was refused is only in the server's log.
 
 ## Entity Relationships
 
@@ -226,7 +229,7 @@ Organizations own both resource servers and clients. The `client_resource_server
 
 Users can authenticate via:
 1. **Password** - Traditional email/username + password
-2. **Passwordless** - One-time code sent to email
+2. **Passwordless** - One-time link sent to email
 3. **Both** - User choice at login time
 
 MFA requirements are enforced at authorization time depending on client's policy and user's preference.
@@ -299,7 +302,7 @@ Chain tracking via `origin_refresh_token_id` and `generation` fields.
 
 **Critical Design Decision:** There is **no `authorization_request` table** in this schema.
 
-**Why:** Prevents DoS attacks where unauthenticated users create unlimited DB records. Instead, authorization state is carried in signed JWTs that are verified server-side before creating the `authorization_code` record.
+**Why:** Prevents DoS attacks where unauthenticated users create unlimited DB records. A visitor who isn't signed in is sent to `/login` with the request in the address, and nothing is stored. `/authorize` makes a code, a signed JWT that carries the request, and its `authorization_code` row together, and only for a signed-in user who may use the client; `/token` verifies the JWT and then spends the row.
 
 ### Token Exchange Protection
 
@@ -315,7 +318,7 @@ Partial unique indexes enforce single-use semantics for authorization codes and 
 The `client_redirect_uri` table stores registered OAuth2 callback URLs for each client. Per OAuth2 spec (RFC 6749):
 
 - The `redirect_uri` parameter is **always required** in authorization requests, and must be one of the client's registered URIs: the server never substitutes a registered one, even when the client has only one
-- Validation uses **exact match only** - no prefix matching, no wildcards (prevents authorization code interception attacks)
+- Validation is an **exact match** - no prefix matching, no wildcards (prevents authorization code interception attacks). The one exception is the port of a loopback URI (RFC 8252 §7.3): a native client listens on whatever port the system gives it, so `http://127.0.0.1:<any port>/...` matches one registered with any port or none, and the user is asked first
 
 ### Universal Clients
 
@@ -410,7 +413,7 @@ The `auth_request_signing` and `access_token_signing` tables support automatic k
 
 A background cleaner thread continuously purges old transient data to prevent unbounded database growth:
 
-**Target tables:** Sessions, tokens (access/refresh/auth codes/passwordless/verification/reset), usage logs (client/resource server/organization keys, MFA), unconfirmed MFA methods, used recovery codes, revoked recovery code sets, and history tables.
+**Target tables:** Sessions, tokens (access/refresh/auth codes/passwordless/verification/reset/invitation), usage logs (client/resource server/organization keys, MFA), unconfirmed MFA methods, used recovery codes, revoked recovery code sets, and history tables.
 
 **Retention periods:** Configurable for usage logs (default 60 days), history tables (default 90 days), sessions/tokens grace periods (default 8 days). Short-lived tokens use hardcoded retention (1-7 days).
 
@@ -437,7 +440,7 @@ Cleanup queries filter on timestamp columns to identify purgeable rows. Indexes 
 ```sql
 CREATE INDEX idx_browser_expected_expiry ON browser(expected_expiry);
 CREATE INDEX idx_access_token_expected_expiry ON access_token(expected_expiry);
--- ... (7 total session/token tables)
+-- ... (8 total session/token tables)
 
 CREATE INDEX idx_client_key_usage_authenticated_at ON client_key_usage(authenticated_at);
 -- ... (4 total usage log tables)
@@ -643,11 +646,11 @@ turns it on for an existing database. Enables gradual space reclamation:
 PRAGMA incremental_vacuum(100);  -- Frees 100 pages
 ```
 
-The cleaner runs incremental vacuum after each batch delete, gradually shrinking the database file without blocking operations.
+The cleaner runs incremental vacuum once after each visit to a table it deleted from, gradually shrinking the database file without blocking operations.
 
 ### PostgreSQL-Specific: Manual VACUUM
 
-After each batch delete, the cleaner optionally runs:
+Once after each visit to a table it deleted from, the cleaner optionally runs:
 ```sql
 VACUUM table_name;
 ```

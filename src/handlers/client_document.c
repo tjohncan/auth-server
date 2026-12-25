@@ -6,6 +6,7 @@
 #include "db/queries/client_document.h"
 #include "db/queries/oauth.h"
 #include "crypto/sha256.h"
+#include "util/data.h"
 #include "util/json.h"
 #include "util/log.h"
 #include "util/str.h"
@@ -382,9 +383,15 @@ int client_document_register(db_handle_t *db, const client_document_t *doc,
        would make a token about one look like it's about the other. The issuer, the other
        identifier the draft names, has no path, and a client ID needs one, so it can't be
        equal to a client ID. */
-    rc = client_document_url_is_resource(db, doc->url);
+    unsigned char holder[16];
+    char holder_org[128];
+    rc = client_document_url_is_resource(db, doc->url, holder, holder_org, sizeof(holder_org));
     if (rc == 1) {
-        snprintf(err, err_size, "The URL is a resource server's address");
+        /* Any organization can take a URL so: the operator is told whose it is, to clear it */
+        char holder_hex[33];
+        bytes_to_hex(holder, sizeof(holder), holder_hex, sizeof(holder_hex));
+        snprintf(err, err_size, "The URL is the address of resource server %s, in organization %s",
+                 holder_hex, holder_org);
         rc = 2;
         goto end;
     }

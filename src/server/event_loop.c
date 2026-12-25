@@ -5,6 +5,7 @@
 #include "server/http.h"
 #include "util/log.h"
 #include "util/str.h"
+#include "util/thread.h"
 #include "db/db_pool.h"
 
 #include <stdio.h>
@@ -16,6 +17,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -51,6 +53,10 @@
  * to grow to max_request_size, which is what that limit is for. */
 #define MAX_HEADER_BYTES 32768
 #define MAX_EPOLL_EVENTS 1024                       /* Process up to 1024 events per epoll_wait */
+
+/* How long a stop waits for a worker that's still in a request. With what main allows the
+ * rest (LAST_STOP_SECONDS), it's under the ten seconds the compose file gives the container. */
+#define WORKER_STOP_SECONDS 5
 
 /* ============================================================================
  * Internal Structures
@@ -106,8 +112,8 @@ struct EventLoopPool {
     int num_workers;              /* Number of worker threads */
     pthread_t *worker_threads;    /* Array of worker thread handles */
     EventLoop **event_loops;      /* One EventLoop per worker */
-    atomic_bool running;          /* Set to false to stop all workers */
     atomic_bool failed;           /* A worker's loop couldn't run */
+    sem_t stopping;               /* Posted by a stop, which event_loop_pool_start waits for */
     int admin_fds[3];             /* The admin listener's sockets: a Unix one, and loopback
                                      TCP per family */
     int admin_fd_count;
@@ -602,7 +608,7 @@ EventLoop *event_loop_create(void) {
         return NULL;
     }
 
-    loop->running = false;
+    loop->running = true;  /* from here, so a stop before event_loop_run holds */
     loop->connections_head = NULL;
     loop->connections_tail = NULL;
     loop->public_fd = -1;
@@ -644,8 +650,8 @@ void event_loop_destroy(EventLoop *loop) {
  * Supports both IPv4 and IPv6 connections (dual-stack).
  */
 static void handle_accept(EventLoop *loop, Listener *listener) {
-    /* Loop until no more connections to accept */
-    while (1) {
+    /* Loop until no more connections to accept, or a stop, which shuts the socket down */
+    while (loop->running) {
         struct sockaddr_storage client_addr;  /* Large enough for both IPv4 and IPv6 */
         socklen_t client_len = sizeof(client_addr);
 
@@ -654,7 +660,7 @@ static void handle_accept(EventLoop *loop, Listener *listener) {
         int client_fd = accept4(listener->fd, (struct sockaddr *)&client_addr, &client_len,
                                 SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (client_fd < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || !loop->running) {
                 /* No more connections to accept right now - this is normal */
                 return;
             }
@@ -754,8 +760,8 @@ static void handle_accept(EventLoop *loop, Listener *listener) {
         /* Add to connection list for timeout tracking */
         list_add_connection(loop, conn);
 
-        log_info("Accepted connection %lu from %s (fd=%d)%s", conn->connection_id, remote_ip,
-                 client_fd, listener->admin ? " on the admin listener" : "");
+        log_debug("Accepted connection %lu from %s (fd=%d)%s", conn->connection_id, remote_ip,
+                  client_fd, listener->admin ? " on the admin listener" : "");
     }  /* End of while(1) loop */
 }
 
@@ -996,7 +1002,9 @@ static void handle_connection_event(EventLoop *loop, Connection *conn, uint32_t 
             conn->bytes_written = 0;
             conn->state = CONN_STATE_WRITING_RESPONSE;
 
-            /* Modify epoll to watch for writes */
+            /* Modify epoll to watch for writes. It could be sent here, a pass sooner, but
+               with many requests at once that served a sixth fewer of them: sent in a pass
+               of their own, the responses' network work is done together. */
             struct epoll_event ev;
             ev.events = EPOLLOUT | EPOLLET;
             ev.data.ptr = conn;
@@ -1024,6 +1032,13 @@ static void handle_connection_event(EventLoop *loop, Connection *conn, uint32_t 
             close_connection(loop, conn);
         }
     }
+}
+
+/* Seconds on a clock nobody sets */
+static time_t steady_seconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec;
 }
 
 /*
@@ -1078,7 +1093,6 @@ int event_loop_run(EventLoop *loop, RequestHandler handler, void *context) {
 
     loop->config.handler = handler;
     loop->config.handler_context = context;
-    loop->running = true;
 
     /* Listening sockets, which the pool opened before the server said it was
      * ready: this worker's public one on every interface, then the admin
@@ -1114,7 +1128,8 @@ int event_loop_run(EventLoop *loop, RequestHandler handler, void *context) {
     struct epoll_event events[MAX_EPOLL_EVENTS];
 
     /* Track last timeout check to avoid excessive scanning under load */
-    time_t last_timeout_check = time(NULL);
+    time_t last_timeout_check = steady_seconds();
+    int rc = 0;
 
     /* Main loop */
     while (loop->running) {
@@ -1127,11 +1142,14 @@ int event_loop_run(EventLoop *loop, RequestHandler handler, void *context) {
                 continue;
             }
             log_error("epoll_wait() failed: %s", strerror(errno));
+            rc = -1;
             break;
         }
 
-        /* Process each event */
-        for (int i = 0; i < n; i++) {
+        /* Process each event, until a stop. What's finished by then is sent below, and a
+         * request not begun is safe for its client to send again. Going on through the rest
+         * could outlast the time main gives a worker, and then nothing would be sent. */
+        for (int i = 0; i < n && loop->running; i++) {
             Listener *listener = NULL;
             for (int j = 0; j < listener_count && !listener; j++) {
                 if (events[i].data.ptr == &listeners[j]) listener = &listeners[j];
@@ -1154,17 +1172,29 @@ int event_loop_run(EventLoop *loop, RequestHandler handler, void *context) {
             }
         }
 
-        /* Check for idle connections every 5 seconds (wall-clock time)
-         * This ensures timeouts are enforced even under sustained load */
-        time_t now = time(NULL);
+        /* Check for idle connections every 5 seconds, by the clock their timeouts are
+         * measured on, so that a wall clock set back doesn't stop the checks until it has
+         * caught up. This ensures timeouts are enforced even under sustained load */
+        time_t now = steady_seconds();
         if (now - last_timeout_check >= 5) {
             close_idle_connections(loop);
             last_timeout_check = now;
         }
     }
 
+    /* Stopped with responses still to go out, for requests already handled: what they did is
+     * done, and a client that never hears so tries again. A refresh it repeats is a replay by
+     * then, which revokes the grant and signs the user out. One send that doesn't block is
+     * enough: the socket's buffer takes a response whole, and the kernel delivers what it
+     * holds after the close. */
+    for (Connection *conn = loop->connections_head; conn; conn = conn->next) {
+        if (conn->state == CONN_STATE_WRITING_RESPONSE) {
+            handle_write(conn);
+        }
+    }
+
     log_info("Event loop stopped");
-    return 0;
+    return rc;
 }
 
 /*
@@ -1203,7 +1233,7 @@ static void *worker_thread_func(void *arg) {
         loop->pool) {
         log_error("Worker %d couldn't run its event loop: stopping the server", loop->worker_index);
         atomic_store(&loop->pool->failed, true);
-        event_loop_pool_stop_signal_safe(loop->pool);
+        event_loop_pool_stop(loop->pool);
     }
 
     if (loop->config.on_worker_exit)
@@ -1284,8 +1314,8 @@ EventLoopPool *event_loop_pool_create(EventLoopConfig *config) {
        that can't be had stops the start: the admin listener's once for the
        process (127.0.0.1, and ::1 where the host has it), then each worker's
        public one, once no other process holds its port */
-    int failed = 0;
-    if (pool->config.admin_socket) {
+    int failed = sem_init(&pool->stopping, 0, 0) != 0;
+    if (pool->config.admin_socket && !failed) {
         int fd = create_unix_listen_socket(pool->config.admin_socket,
                                            pool->config.admin_socket_mode, pool->config.backlog);
         pool->admin_socket_path = fd >= 0 ? strdup(pool->config.admin_socket) : NULL;
@@ -1325,27 +1355,25 @@ EventLoopPool *event_loop_pool_create(EventLoopConfig *config) {
         return NULL;
     }
 
-    pool->running = false;
     return pool;
 }
 
 /*
  * event_loop_pool_start - Start all workers
  */
-int event_loop_pool_start(EventLoopPool *pool) {
-    if (!pool) return -1;
-
-    pool->running = true;
+int event_loop_pool_start(EventLoopPool *pool, int *busy) {
+    if (!pool || !busy) return -1;
+    *busy = 0;
 
     log_info("Starting %d worker threads...", pool->num_workers);
 
     /* Start worker threads */
     for (int i = 0; i < pool->num_workers; i++) {
-        if (pthread_create(&pool->worker_threads[i], NULL, worker_thread_func, pool->event_loops[i]) != 0) {
-            log_error("Failed to create worker thread %d: %s", i, strerror(errno));
+        int rc = thread_create(&pool->worker_threads[i], worker_thread_func, pool->event_loops[i]);
+        if (rc != 0) {
+            log_error("Failed to create worker thread %d: %s", i, strerror(rc));
 
             /* Stop already-started threads */
-            pool->running = false;
             for (int j = 0; j < i; j++) {
                 event_loop_stop(pool->event_loops[j]);
             }
@@ -1361,25 +1389,33 @@ int event_loop_pool_start(EventLoopPool *pool) {
 
     log_info("All workers started, listening on port %d", pool->config.port);
 
-    /* Wait for all workers to finish */
-    for (int i = 0; i < pool->num_workers; i++) {
-        pthread_join(pool->worker_threads[i], NULL);
+    /* Until a stop, from a signal, or from a worker that can't run */
+    while (sem_wait(&pool->stopping) != 0 && errno == EINTR) {
     }
 
-    log_info("All workers stopped");
+    /* A worker looks up between requests, and a request can wait: on PostgreSQL, for as long
+     * as someone's schema change holds a lock. The port is shut by now, so waiting it out
+     * would be an outage until Docker or systemd killed the process. */
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += WORKER_STOP_SECONDS;
+    for (int i = 0; i < pool->num_workers; i++) {
+        if (pthread_timedjoin_np(pool->worker_threads[i], NULL, &deadline) != 0) (*busy)++;
+    }
+    if (*busy > 0) {
+        log_warn("%d of %d workers are still in a request: leaving it to the database",
+                 *busy, pool->num_workers);
+    } else {
+        log_info("All workers stopped");
+    }
     return atomic_load(&pool->failed) ? -1 : 0;
 }
 
 /*
- * event_loop_pool_stop_signal_safe - Stop all workers (async-signal-safe)
- *
- * This version does NO logging and can be called from signal handlers.
- * It only sets boolean flags.
+ * event_loop_pool_stop - Stop all workers (async-signal-safe: no logging, no locks)
  */
-void event_loop_pool_stop_signal_safe(EventLoopPool *pool) {
+void event_loop_pool_stop(EventLoopPool *pool) {
     if (!pool) return;
-
-    pool->running = 0;
 
     /* Signal each event loop to stop */
     for (int i = 0; i < pool->num_workers; i++) {
@@ -1387,16 +1423,20 @@ void event_loop_pool_stop_signal_safe(EventLoopPool *pool) {
             pool->event_loops[i]->running = 0;
         }
     }
-}
 
-/*
- * event_loop_pool_stop - Stop all workers
- */
-void event_loop_pool_stop(EventLoopPool *pool) {
-    if (!pool) return;
+    /* From here the kernel refuses connections, where a worker still in a request would leave
+     * them open and unanswered, and the workers waiting for one wake up. Not close(): that
+     * frees the descriptor's number while a worker may still use it. */
+    for (int i = 0; i < pool->num_workers; i++) {
+        if (pool->event_loops[i] && pool->event_loops[i]->public_fd >= 0) {
+            shutdown(pool->event_loops[i]->public_fd, SHUT_RDWR);
+        }
+    }
+    for (int i = 0; i < pool->admin_fd_count; i++) {
+        shutdown(pool->admin_fds[i], SHUT_RDWR);
+    }
 
-    log_info("Stopping event loop pool...");
-    event_loop_pool_stop_signal_safe(pool);
+    sem_post(&pool->stopping);
 }
 
 /*
@@ -1416,6 +1456,7 @@ void event_loop_pool_destroy(EventLoopPool *pool) {
         free(pool->admin_socket_path);
     }
 
+    sem_destroy(&pool->stopping);
     free(pool->worker_threads);
     free(pool->event_loops);
     free(pool);

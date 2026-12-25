@@ -38,6 +38,13 @@ pattern was set or changed still signs in, is still found by provisioning, and s
 and passwordless links. Every value is also checked for length, control characters and
 well-formed UTF-8.
 
+A paged list's `total` counts all its rows, whatever the page. The count comes with the rows, so
+a page past the last one says 0.
+
+A timestamp in a response (`added_at`, `verified_at`, `confirmed_at`, `generated_at`) is UTC,
+written `YYYY-MM-DD HH:MM:SS`, to the second, on SQLite and PostgreSQL alike; one that hasn't
+happened is `null`. `connected_at`, and the `exp` and `iat` of tokens, are Unix seconds.
+
 ## Table of Contents
 
 1. [Admin API (Localhost-Only)](#admin-api-localhost-only)
@@ -127,11 +134,7 @@ A deactivated account's username counts as existing: the account keeps it, and c
 reactivated. A bootstrap that fails part-way (a `500`) makes nothing, so the same request can
 be sent again once the cause is fixed.
 
-Reactivating takes the account's `user_id` (`POST /api/admin/users/activate`). Nothing on the
-admin listener finds the id from the name: use the one `POST /api/admin/users` returned when
-the account was made. Alternatively, a resource server allowed to provision users can find it
-by name with `POST /api/rs/users`, which returns an existing account, a deactivated one
-included, rather than making another.
+Reactivate it by its username (`POST /api/admin/users/activate`).
 
 **Request Body**:
 ```json
@@ -196,7 +199,8 @@ included, rather than making another.
 
 The public base URL comes from `server_host` and `server_port`: `http://localhost:PORT` while
 `server_host` is `localhost`, `https://HOST` otherwise. Set `server_host` before bootstrapping,
-since bootstrap can't be re-run to change these.
+since bootstrap can't be re-run to change these. To change it later, see
+[Changing `server_host`](../deployment/README.md#changing-server_host).
 
 The management UI client is created with `require_mfa` off, and should stay that way: the
 console is where users enroll their first MFA method, and `/authorize` turns away a user
@@ -388,6 +392,145 @@ EOF
 
 ---
 
+### GET /api/admin/org-admins
+
+An organization's admins: up to 100, oldest grant first, and `total` counts them all. Who
+administers it, and whom to take away (below).
+
+**Query**: `org_code_name` (required)
+
+**Success Response** (200 OK):
+```json
+{
+  "admins": [
+    {"user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", "username": "tiger", "is_active": true}
+  ],
+  "total": 1
+}
+```
+
+`username` is `null` for an account without one.
+
+**Error Responses**:
+- **400** — missing or invalid org_code_name
+- **403** — not on the admin listener, or not from this host
+- **404** — organization not found
+
+**Example**:
+```bash
+./auth-server --admin GET "/api/admin/org-admins?org_code_name=aaacorp"
+```
+
+---
+
+### DELETE /api/admin/org-admins
+
+Take a user's admin of an organization away: someone who left the tenant's company, or a step
+in evicting a tenant (see `POST /api/admin/organizations/deactivate`). It ends with the user's
+next request, session or not, since every org-admin check reads the grant; the account itself is
+untouched. Idempotent, as granting is: a user who wasn't its admin is left as they were.
+
+It works whatever the account's state. A deactivated account keeps its grants, and has them again
+if it's reactivated, so take them away while it's off, as the compromise steps do: the account is
+deactivated first.
+
+**Request Body**: `org_code_name`, and the user as `user_id` (as the listing above gives it) or
+`username`, one of the two.
+
+```json
+{
+  "user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+  "org_code_name": "aaacorp"
+}
+```
+
+**Success Response** (200 OK):
+```json
+{
+  "user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+  "message": "The user is not an admin of organization 'aaacorp'"
+}
+```
+
+**Error Responses**:
+- **400** — missing org_code_name; neither username nor user_id, or both; any of them malformed
+- **403** — not on the admin listener, or not from this host
+- **404** — user or organization not found
+
+**Example**:
+```bash
+./auth-server --admin DELETE /api/admin/org-admins - <<'EOF'
+{"username": "tiger", "org_code_name": "aaacorp"}
+EOF
+```
+
+---
+
+### POST /api/admin/organizations/deactivate
+
+Switch an organization off: its resource servers and clients stop working, and their tokens stop
+passing introspection and `/userinfo`, as when its own admins switch it off. It's the same
+`is_active`, so whoever still administers the organization, or holds one of its keys, can switch
+it back on (`PUT /api/admin/organizations`).
+
+Switching it off suspends what the tenant's own servers hold rather than revoking it: its
+resource-server and client keys, and its clients' refresh and access tokens, are refused while the
+organization is off and work again once it's on. That suits handing it back to the same tenant. To
+hand it to someone else, or for good, end them first. Mint yourself a key
+(`POST /api/admin/organization-keys`), and with it, on the organization's own endpoints, revoke
+each resource-server and client key, and deactivate each client and resource server, which stay
+off until someone switches each back on. The steps below then revoke that key with the rest.
+
+Tenants manage their own organizations; to evict one, leave it nothing to manage with first:
+
+1. List its admins (`GET /api/admin/org-admins`) and take each away
+   (`DELETE /api/admin/org-admins`), those with a deactivated account included: reactivated,
+   it would have its grant again.
+2. List its keys (`GET /api/admin/organization-keys`) and revoke each
+   (`DELETE /api/admin/organization-keys`).
+3. Deactivate it.
+
+Idempotent: an organization already off is left as it is.
+
+**Request Body**:
+```json
+{
+  "organization_code_name": "aaacorp"
+}
+```
+
+**Success Response** (200 OK):
+```json
+{
+  "message": "Organization deactivated"
+}
+```
+
+**Error Responses**:
+- **400** — missing or invalid organization_code_name
+- **403** — not on the admin listener, or not from this host
+- **404** — organization not found
+
+**Example**:
+```bash
+./auth-server --admin POST /api/admin/organizations/deactivate - <<'EOF'
+{"organization_code_name": "aaacorp"}
+EOF
+```
+
+---
+
+### POST /api/admin/organizations/activate
+
+Switch an organization back on, as its own admins can. The same body and answers as
+`POST /api/admin/organizations/deactivate`, with `"message": "Organization activated"`.
+Idempotent. An organization switched off can't be given a key
+(`POST /api/admin/organization-keys` answers 404), so to hand one back to a tenant, activate it
+first. Activating brings back every key and token that wasn't revoked: see
+`POST /api/admin/organizations/deactivate` for ending the old tenant's before the switch.
+
+---
+
 ### POST /api/admin/client-documents
 
 **Purpose**: Register an MCP agent's client document for a resource server. An agent such as
@@ -420,8 +563,8 @@ deactivated stays deactivated.
 | `any_user` | Yes | `true`: any user may sign in through the agent. `false`: only users linked to its client |
 | `require_mfa` | No | `true` or `false` (default) |
 | `access_token_ttl_seconds` | No | Default 3600, at most `max_access_token_ttl_seconds` |
-| `refresh_token_ttl_seconds` | No | Default -1, no limit |
-| `maximum_session_seconds` | No | Default -1, no limit |
+| `refresh_token_ttl_seconds` | No | 0 or more, or -1 (default): no limit |
+| `maximum_session_seconds` | No | 1 or more, or -1 (default): no limit |
 
 **Request Body**: the document, as fetched from its URL. It must be:
 - one well-formed JSON object of at most 5 KB, each name in it once;
@@ -464,7 +607,11 @@ deactivated stays deactivated.
 - **409 Conflict** (`client_id_documents` is off; or the URL is a resource server's address, or is registered for another
   resource server at the same address, where a URL and a resource would name two clients; or
   an active client in the resource server's organization already has the code name the new
-  client would take, `doc-` and 32 hex digits)
+  client would take, `doc-` and 32 hex digits). An organization sets its resource servers'
+  addresses itself, so for a URL that is one the answer names the server and its organization,
+  and the operator can change it: `POST /api/admin/organization-keys` for that organization, then
+  `PUT /api/admin/resource-servers` with the key. A deactivated organization can't be given a key,
+  or use one, so activate it first (`POST /api/admin/organizations/activate`)
 - **500 Internal Server Error** (the server failed; nothing is left made)
 
 **Example**:
@@ -543,9 +690,10 @@ deactivation ran, which escaped it: reactivating closes whatever the account hol
 }
 ```
 
-| Field   | Type   | Required | Description           |
-|---------|--------|----------|-----------------------|
-| user_id | string | Yes      | 32-character hex UUID |
+| Field    | Type   | Required       | Description                                         |
+|----------|--------|----------------|-----------------------------------------------------|
+| user_id  | string | One of the two | 32-character hex UUID                               |
+| username | string | One of the two | The account's username, whatever the account's state |
 
 **Success Response** (200 OK):
 ```json
@@ -555,14 +703,14 @@ deactivation ran, which escaped it: reactivating closes whatever the account hol
 ```
 
 **Error Responses**:
-- **400** — missing or invalid user_id
+- **400** — neither user_id nor username, or both, or one malformed
 - **403** — not on the admin listener, or not from this host
 - **404** — user not found
 
 **Example**:
 ```bash
 ./auth-server --admin POST /api/admin/users/activate - <<'EOF'
-{"user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"}
+{"username": "alice"}
 EOF
 ```
 
@@ -572,7 +720,7 @@ EOF
 
 Deactivate a user account. Idempotent — deactivating an already-inactive user succeeds, and closes anything the account still has open.
 
-Deactivated users cannot log in or create new sessions. Deactivation also closes the user's sessions, revokes their refresh and access tokens, and voids any password-reset, passwordless-login, invitation or email-verification link still outstanding, so reactivating the account later brings none of them back: whoever held them has to sign in again. A resource server that validates access tokens locally against `/.well-known/jwks.json` cannot see deactivation or revocation, because a self-contained token carries no liveness state, and will keep accepting one until its `exp`. Resource servers that need deactivation to take effect immediately should use `POST /introspect`.
+Deactivated users cannot log in or create new sessions. Deactivation also closes the user's sessions, revokes their refresh and access tokens, spends any authorization code not yet exchanged, and voids any password-reset, passwordless-login, invitation or email-verification link still outstanding, so reactivating the account later brings none of them back: whoever held them has to sign in again. A resource server that validates access tokens locally against `/.well-known/jwks.json` cannot see deactivation or revocation, because a self-contained token carries no liveness state, and will keep accepting one until its `exp`. Resource servers that need deactivation to take effect immediately should use `POST /introspect`.
 
 Deactivation doesn't change the password, and the user can't change it while deactivated: no
 reset link can be requested or used, and nobody can sign in. The operator can, with
@@ -597,10 +745,18 @@ reset link can be requested or used, and nobody can sign in. The operator can, w
    - a resource server's `allow_user_provisioning` turned on.
 
    Remove or revert what was added or changed during the compromise, with another admin's
-   session or an organization key (`POST /api/admin/organization-keys`). The listings don't
-   show dates. In the database, each of those tables records when a row was created and last
-   changed (`created_at`, `updated_at`). With history tables on, earlier versions of changed
-   rows are kept there.
+   session or an organization key (`POST /api/admin/organization-keys`). If the user shouldn't
+   administer it any more, take the grant away (`DELETE /api/admin/org-admins`). The listings
+   don't show dates. In the database, each of those tables records when a row was created and
+   last changed (`created_at`, `updated_at`). With history tables on, earlier versions of
+   changed rows are kept there.
+
+   A client key removed this way mints nothing more, but the access tokens it already minted
+   stay valid until they expire: up to the client's `access_token_ttl_seconds`, which the
+   session could have raised first, and reverting it doesn't shorten them. To end them, unlink
+   that client from each of its resource servers and link it again, which revokes its access
+   tokens for each (`DELETE /api/admin/client-keys` says more). Deactivating the client only
+   suspends them.
 6. Reactivate.
 
 The old password works at no point in between.
@@ -612,9 +768,10 @@ The old password works at no point in between.
 }
 ```
 
-| Field   | Type   | Required | Description           |
-|---------|--------|----------|-----------------------|
-| user_id | string | Yes      | 32-character hex UUID |
+| Field    | Type   | Required       | Description                                         |
+|----------|--------|----------------|-----------------------------------------------------|
+| user_id  | string | One of the two | 32-character hex UUID                               |
+| username | string | One of the two | The account's username, whatever the account's state |
 
 **Success Response** (200 OK):
 ```json
@@ -624,14 +781,14 @@ The old password works at no point in between.
 ```
 
 **Error Responses**:
-- **400** — missing or invalid user_id
+- **400** — neither user_id nor username, or both, or one malformed
 - **403** — not on the admin listener, or not from this host
 - **404** — user not found
 
 **Example**:
 ```bash
 ./auth-server --admin POST /api/admin/users/deactivate - <<'EOF'
-{"user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"}
+{"username": "alice"}
 EOF
 ```
 
@@ -656,9 +813,10 @@ the user too, and follow the recovery order under `POST /api/admin/users/deactiv
 }
 ```
 
-| Field   | Type   | Required | Description           |
-|---------|--------|----------|-----------------------|
-| user_id | string | Yes      | 32-character hex UUID |
+| Field    | Type   | Required       | Description                                         |
+|----------|--------|----------------|-----------------------------------------------------|
+| user_id  | string | One of the two | 32-character hex UUID                               |
+| username | string | One of the two | The account's username, whatever the account's state |
 
 **Success Response** (200 OK):
 ```json
@@ -668,14 +826,14 @@ the user too, and follow the recovery order under `POST /api/admin/users/deactiv
 ```
 
 **Error Responses**:
-- **400** — missing or invalid user_id
+- **400** — neither user_id nor username, or both, or one malformed
 - **403** — not on the admin listener, or not from this host
 - **404** — user not found
 
 **Example**:
 ```bash
 ./auth-server --admin POST /api/admin/users/reset-mfa - <<'EOF'
-{"user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"}
+{"username": "alice"}
 EOF
 ```
 
@@ -703,10 +861,11 @@ a channel you trust, and they can change it themselves once signed in.
 }
 ```
 
-| Field    | Type   | Required | Description           |
-|----------|--------|----------|-----------------------|
-| user_id  | string | Yes      | 32-character hex UUID |
-| password | string | Yes      | The new password      |
+| Field    | Type   | Required       | Description                                         |
+|----------|--------|----------------|-----------------------------------------------------|
+| user_id  | string | One of the two | 32-character hex UUID                               |
+| username | string | One of the two | The account's username, whatever the account's state |
+| password | string | Yes            | The new password                                    |
 
 **Success Response** (200 OK):
 ```json
@@ -716,14 +875,14 @@ a channel you trust, and they can change it themselves once signed in.
 ```
 
 **Error Responses**:
-- **400** — missing or invalid user_id, missing password, or a password below the minimum length
+- **400** — neither user_id nor username, or both, or one malformed; missing password, or a password below the minimum length
 - **403** — not on the admin listener, or not from this host
 - **404** — user not found
 
 **Example**:
 ```bash
 ./auth-server --admin POST /api/admin/users/set-password - <<'EOF'
-{"user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", "password": "a temporary password"}
+{"username": "alice", "password": "a temporary password"}
 EOF
 ```
 
@@ -742,6 +901,8 @@ Up to 100; `total` counts them all.
 }
 ```
 
+`username` in place of `user_id` names the user too, whatever the account's state.
+
 **Success Response** (200 OK):
 ```json
 {
@@ -758,14 +919,14 @@ Up to 100; `total` counts them all.
 `verified_at` is `null` for an address not verified.
 
 **Error Responses**:
-- **400** — missing or invalid user_id
+- **400** — neither user_id nor username, or both, or one malformed
 - **403** — not on the admin listener, or not from this host
 - **404** — user not found
 
 **Example**:
 ```bash
 ./auth-server --admin GET /api/admin/users/emails - <<'EOF'
-{"user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"}
+{"username": "alice"}
 EOF
 ```
 
@@ -787,6 +948,8 @@ back. Matching is case-insensitive.
 }
 ```
 
+`username` in place of `user_id` names the user too, whatever the account's state.
+
 **Success Response** (200 OK):
 ```json
 {
@@ -795,14 +958,14 @@ back. Matching is case-insensitive.
 ```
 
 **Error Responses**:
-- **400** — missing or invalid user_id, or missing email
+- **400** — neither user_id nor username, or both, or one malformed; or missing email
 - **403** — not on the admin listener, or not from this host
 - **404** — user not found, or the user has no such address (so a typo isn't taken for a removal)
 
 **Example**:
 ```bash
 ./auth-server --admin DELETE /api/admin/users/emails - <<'EOF'
-{"user_id": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4", "email": "someone@elsewhere.example"}
+{"username": "alice", "email": "someone@elsewhere.example"}
 EOF
 ```
 
@@ -975,9 +1138,7 @@ Update client configuration.
 Query: `id` (required)
 Body: `display_name`, `note`, TTL/MFA settings, `is_active` (all optional)
 
-The durations follow the same rules as on create. The console's edit form sends the stored
-TTL back with every change, so a client stored over the access-token limit can't be edited
-there until its TTL is lowered.
+The durations follow the same rules as on create.
 
 A client registered from its document ([`POST /api/admin/client-documents`](#post-apiadminclient-documents)) is the operator's to change, by registering the document again: an update to one answers `409`, unless it only sets `is_active`. Deactivating it
 is how an organization keeps an agent out of its resource server. The operator withdraws one
@@ -1160,6 +1321,14 @@ Query: `id` (required) - Key UUID
 
 Same `404` semantics as resource server key revocation.
 
+The key authenticates nothing more: no `client_credentials` token, code exchange or refresh.
+Access tokens already issued stay valid until they expire, as access tokens do: up to the
+client's `access_token_ttl_seconds`. To end them sooner, after a leak say, unlink the client from
+each of its resource servers and link it again (`DELETE`, then `POST`,
+`/api/admin/client-resource-servers`): unlinking revokes the client's access tokens for that
+server, its users' included, and they ask for new ones. Deactivating the client only suspends its
+tokens, and reactivating it brings them back.
+
 ---
 
 ### Organization Keys
@@ -1280,9 +1449,10 @@ User authentication endpoint. Creates browser session on successful login.
 
 The `username` field accepts either a username or a verified email address. If the
 value contains `@` (which no username can), it is treated as an email lookup against
-verified addresses. That works in every build: without `EMAIL_SUPPORT`, an address is
-verified by accepting an invitation, and an account provisioned with only an address has
-no username to sign in with.
+verified addresses. Only a link that reached the mailbox verifies an address, so a server
+that can't email has none of its own, and its accounts sign in by username (a build without
+email support asks for one on its login page). An address verified while the server could
+email still signs in.
 
 **Request Body**:
 ```json
@@ -1309,7 +1479,10 @@ Content-Type: application/json
 {"message": "Login successful"}
 ```
 
-The cookie's `Max-Age` is `session_ttl_seconds`, 604800 (seven days) by default.
+The cookie's `Max-Age` is `session_ttl_seconds`, 604800 (seven days) by default. It replaces the
+session cookie the browser had, if any, and the session that one was for is closed, whoever's it
+was, as at `POST /passwordless-login`. The browser's tabs all go on with the new one. Sessions in
+other browsers stay, and so do the tokens apps hold.
 
 **Success Response — user requires MFA** (200 OK):
 ```http
@@ -1347,7 +1520,10 @@ exactly that navigation, so a user holding a perfectly valid session would arriv
 looking logged-out and get bounced to `/login` — silent SSO could never work. `Lax` sends the
 cookie on top-level GET navigations (which `/authorize` is) while still withholding it on
 cross-site POST, so the state-changing endpoints (`/login`, `/logout`, `/api/user/*`) keep their
-CSRF protection.
+CSRF protection against other sites. A sibling subdomain is the same site, though, and its forms'
+POSTs carry the cookie, so those endpoints don't rest on `Lax` alone: `/api/user/*` takes only
+JSON, which a form can't send and another origin can't send without a preflight that's refused,
+and `/logout` refuses a request from another origin.
 
 **Example**:
 ```bash
@@ -1382,6 +1558,8 @@ already issued stay valid until they expire.
 - `refresh_token` - Refresh access token
 - `client_credentials` - Machine-to-machine authentication
 
+A parameter sent without a value, `scope=` say, is as if it were left out (RFC 6749 Section 3.2).
+
 #### Client authentication
 
 A confidential client authenticates by any of these, at `/token` and `/revoke`, one per
@@ -1397,7 +1575,12 @@ A generated secret ([`POST /api/admin/client-keys`](#client-keys)) begins with i
 `<key id>.<random>`, so the two standard methods find the key from the secret alone. A secret
 the caller chose has no such prefix, and needs `client_key_id`. Basic credentials alongside a
 `client_secret` in the form are `invalid_request`; ones that don't decode, or don't match, are
-`invalid_client` (401).
+`invalid_client` (401). Here and at `/revoke`, a `401` for Basic credentials carries
+`WWW-Authenticate: Basic realm="auth"`. One for a secret in the form doesn't: on a page of this
+server's own origin, a browser would ask its user to sign in. A client the server doesn't know is
+`invalid_client` too: `401` when it's named by Basic credentials, `400` when by the form, except
+with `client_credentials`, which checks the client and its secret together and answers `401`
+either way.
 
 **Token Format**:
 - **Access tokens**: ES256-signed JWTs (JSON Web Tokens) with cryptographic signatures
@@ -1433,9 +1616,9 @@ code_verifier=<pkce_verifier>
 | code          | Yes         | Authorization code from /authorize                          |
 | redirect_uri  | Yes         | Must match redirect_uri used in /authorize                  |
 | client_id     | Yes         | Client UUID (hex-encoded)                                   |
-| code_verifier | Yes         | PKCE verifier (required for all authorization_code clients) |
+| code_verifier | Yes         | PKCE verifier (required for all authorization_code clients): 43 to 128 of `A-Z a-z 0-9 - . _ ~` (RFC 7636); any other is refused with `invalid_grant` |
 | resource      | No          | Resource server address (RFC 8707)                          |
-| client_key_id | Conditional | Client key UUID (required for confidential clients)         |
+| client_key_id | Conditional | Client key UUID: only with a secret the caller chose (see [Client authentication](#client-authentication)) |
 | client_secret | Conditional | Client secret (required for confidential clients)           |
 
 **Success Response** (200 OK):
@@ -1466,7 +1649,6 @@ Content-Type: application/x-www-form-urlencoded
 grant_type=refresh_token&
 refresh_token=<refresh_token>&
 client_id=<client_id>&
-client_key_id=<client_key_id>&        # confidential clients only
 client_secret=<client_secret>&        # confidential clients only
 scope=<optional_scope>
 ```
@@ -1478,7 +1660,7 @@ scope=<optional_scope>
 | grant_type    | Yes                | Must be `refresh_token`                      |
 | refresh_token | Yes                | Valid refresh token                          |
 | client_id     | Yes                | Client UUID (hex-encoded)                    |
-| client_key_id | Confidential only  | Client key UUID (hex-encoded)                |
+| client_key_id | Conditional        | Client key UUID: only with a secret the caller chose |
 | client_secret | Confidential only  | Client secret                                |
 | scope         | No                 | Requested scope (must be subset of original) |
 | resource      | No                 | Resource server address (RFC 8707)           |
@@ -1511,7 +1693,7 @@ their protection).
 # Exchange authorization code
 curl -X POST http://localhost:8080/token \
   -H "Content-Type: application/x-www-form-urlencoded" \
-  -d "grant_type=authorization_code&code=abc123&redirect_uri=http://localhost:3000/callback&client_id=555e5478e10b41c4a554098765432100&code_verifier=xyz789"
+  -d "grant_type=authorization_code&code=abc123&redirect_uri=http://localhost:3000/callback&client_id=555e5478e10b41c4a554098765432100&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 
 # Refresh access token
 curl -X POST http://localhost:8080/token \
@@ -1544,7 +1726,7 @@ resource=<resource_address>
 |---------------|------------|--------------------------------------------------------|
 | grant_type    | Yes        | Must be `client_credentials`                           |
 | client_id     | Yes        | Client UUID (hex-encoded)                              |
-| client_key_id | Yes        | Client key UUID (hex-encoded, identifies which secret) |
+| client_key_id | Conditional | Client key UUID: only with a secret the caller chose |
 | client_secret | Yes        | Client secret (plaintext)                              |
 | scope         | No         | Requested scopes (space-separated); not checked against any list, see below |
 | resource      | No         | Resource server address (RFC 8707)                     |
@@ -1565,7 +1747,7 @@ resource=<resource_address>
   by scope (README, Deliberate Tradeoffs).
 - No refresh token issued (machine clients re-authenticate when token expires)
 - Only available for confidential clients with `grant_type=client_credentials`
-- Requires client authentication with client_key_id + client_secret
+- Requires client authentication, by any of the methods under [Client authentication](#client-authentication)
 - Successful authentications logged to `client_key_usage` table
 
 **Example**:
@@ -1589,10 +1771,18 @@ OAuth2 authorization endpoint (RFC 6749 Section 3.1). Initiates authorization co
 | response_type         | string        | Yes         | Must be "code"                                               |
 | client_id             | string (UUID) | Yes         | Client identifier                                            |
 | redirect_uri          | string        | Yes         | Registered callback URL                                      |
-| scope                 | string        | No          | Space-separated scope list; any scope is accepted (see the README's Deliberate Tradeoffs) |
-| state                 | string        | No          | CSRF protection token                                        |
+| scope                 | string        | No          | Space-separated scope list, at most 250 characters; any scope is accepted (see the README's Deliberate Tradeoffs) |
+| state                 | string        | No          | CSRF protection token, given back as it came: at most 1023 bytes, before URL-encoding |
 | code_challenge        | string        | Yes         | PKCE challenge (required for all authorization_code clients) |
 | code_challenge_method | string        | Yes         | Must be "S256"                                               |
+
+A parameter sent without a value, `scope=` say, is as if it were left out (RFC 6749 Section 3.1).
+
+A user who has to sign in first, or finish MFA, is sent to a page that comes back to this
+request, so for them all of it has to fit too: its path and query, as sent, at most 2047
+characters, and 4095 once encoded again. A longer one answers `400` here, not at the redirect_uri,
+which someone testing while signed in won't see. A `state` in base64url fits at its full length;
+one of JSON may not.
 
 **Prerequisites**:
 - User must be authenticated (valid session cookie)
@@ -1629,9 +1819,9 @@ Location: /login?mfa_step=1&return=%2Fauthorize%3Fresponse_type%3Dcode%26client_
 Location: https://app.example.com/callback?error=access_denied&error_description=MFA%20required%20but%20no%20methods%20enrolled&iss=https%3A%2F%2Fauth.example.com
 ```
 
-- **400 Bad Request** (missing response_type, client_id or redirect_uri — pre-trust, no redirect):
+- **400 Bad Request** (missing client_id or redirect_uri — pre-trust, no redirect):
 ```json
-{"error": "response_type, client_id, and redirect_uri required"}
+{"error": "client_id and redirect_uri required"}
 ```
 
 - **400 Bad Request** (invalid client_id, or a redirect_uri the client hasn't registered — pre-trust, no redirect):
@@ -1639,9 +1829,18 @@ Location: https://app.example.com/callback?error=access_denied&error_description
 {"error": "Invalid client_id or redirect_uri"}
 ```
 
-- **302 Found** (post-trust validation error — redirects with OAuth2 error):
+- **400 Bad Request** (the user has to sign in or finish MFA, and the request is too long to come
+  back to — no redirect, since nobody has signed in):
+```json
+{"error": "The request is too long to sign in with"}
+```
+
+- **302 Found** (post-trust validation error — redirects with OAuth2 error, once the user has
+  signed in): `unauthorized_client` for a client whose grant type isn't `authorization_code`,
+  `unsupported_response_type`, `invalid_scope`, or `invalid_request` for anything else, a missing
+  PKCE challenge included. A state over its limit is refused, and left out.
 ```http
-Location: https://app.example.com/callback?error=invalid_request&error_description=Invalid%20authorization%20request&state=abc123&iss=https%3A%2F%2Fauth.example.com
+Location: https://app.example.com/callback?error=invalid_scope&error_description=Scope%20cannot%20exceed%20250%20characters&state=abc123&iss=https%3A%2F%2Fauth.example.com
 ```
 
 - **302 Found** (the server failed, after the redirect_uri was trusted — redirects with OAuth2 error, and a retry may work):
@@ -1665,17 +1864,21 @@ port. The agent's client UUID can't sign in on its own, since it has no redirect
 ordinary kind.
 
 Every such sign-in asks the user. Once the user is signed in, `/authorize` answers **200** with
-a consent page. It leads with the client ID's host, which is what the operator registered. It
-shows the document's `client_name` labeled as the app's own name for itself, and where the
+a consent page. It leads with the client ID's host, which is what the operator registered, and
+the resource server: its `display_name`, which its organization can change to anything, and beside
+it the host of its `address`, which the request had to match. It names the account that's signed
+in. It shows the document's `client_name` labeled as the app's own name for itself, and where the
 sign-in finishes: the redirect URI's host, or, for a loopback or custom-scheme redirect URI, a
-program on this computer, with a warning that nothing can prove which. Then come the resource
-server and the scopes asked for.
+program on this computer, with a warning that nothing can prove which. Last come the scopes asked
+for, one to a line: they're whatever the link says, so they're shown as its words, not the page's.
 
 Allow and Deny are links back to the same request with `consent=<token>` appended. The token
 holds for this browser's session, this exact request and ten minutes. It must be the request's
-last parameter, and its only `consent`, and the request must come from a click: `Sec-Fetch-Site: same-origin` and
-`Sec-Fetch-User: ?1`, with no `Sec-Purpose`, which current browsers send on a user's click and
-not on a script's navigation or a prefetch. Allow answers with a code as usual; Deny with
+last parameter, and its only `consent`, and the request must come from the page's own link:
+`Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`, with no
+`Sec-Purpose`, as current browsers send them (Safari from 16.4), and not for a prefetch or a link on
+another site. `Sec-Fetch-User`, which marks a user's click, must be `?1` where it's sent. Safari and
+the browsers on an iPhone or iPad don't send it. Allow answers with a code as usual; Deny with
 `error=access_denied`. A second click on Allow within the ten minutes gets a second code, for
 the same client, redirect URI and PKCE challenge, so only the verifier the first one needs can
 redeem it.
@@ -1816,15 +2019,16 @@ answered as any token that isn't the client's: 200, with nothing revoked. Revoki
 access away, so an agent may revoke its tokens by its URL or its client ID, with
 `client_id_documents` on or off, and after its registration is withdrawn.
 
-**Security**: Confidential clients must authenticate (`client_key_id` + `client_secret`). Public
+**Security**: Confidential clients must authenticate, as at [`/token`](#client-authentication). Public
 clients identify themselves with `client_id` alone — they hold no secret, and requiring one would
 leave them permanently unable to revoke their own tokens, so a "logged out" user's refresh token
 would stay alive until it expired. Clients can only revoke their own tokens.
 
 Because a public `client_id` is not a secret, this endpoint is effectively open — which grants an
-attacker nothing. Revocation requires the exact token string, tokens are 256-bit CSPRNG output,
-and anyone able to supply a valid token could simply *use* it rather than destroy it. The endpoint
-is rate-limited at the edge (see `deployment/nginx/`) so it cannot be hammered.
+attacker nothing. Revocation requires the exact token string, which can't be guessed (a refresh
+token is 256 random bits, and an access token is signed), and anyone able to supply a valid token
+could simply *use* it rather than destroy it. The endpoint is rate-limited at the edge (see
+`deployment/nginx/`) so it cannot be hammered.
 
 **Request**:
 ```http
@@ -1845,7 +2049,7 @@ client_secret=<client_secret>         # confidential clients only
 | token           | Yes                | The token to revoke (access or refresh token)                           |
 | token_type_hint | No                 | Hint about token type: `access_token` or `refresh_token` (optimization) |
 | client_id       | Yes                | Client UUID (hex-encoded)                                               |
-| client_key_id   | Confidential only  | Client key UUID (hex-encoded)                                           |
+| client_key_id   | Conditional        | Client key UUID: only with a secret the caller chose                    |
 | client_secret   | Confidential only  | Client secret for authentication                                        |
 
 **Success Response** (200 OK):
@@ -1955,12 +2159,11 @@ resource_server_secret=<resource_server_secret>
   - Invalid tokens
   - Expired tokens
   - Revoked tokens
-  - Tokens whose user, client, resource server or client's organization has been deactivated
+  - Tokens whose user, client or client's organization has been deactivated
   - Tokens whose client has been unlinked from the resource server, or whose user has been unlinked from the client (a universal client's users need no link)
   - Tokens not belonging to the authenticated resource server
-  - Authentication failures
-- This prevents information disclosure per RFC 7662
-- A `500` (`{"error": "Internal server error"}`) means the check itself failed, and says nothing about the token: don't take it as inactive, or as active
+- A `401` (`{"error": "invalid_client", ...}`) means the resource server's own credentials didn't authenticate: a wrong secret, a revoked or deleted key, or a resource server or organization that has been deactivated. It says nothing about the token. RFC 7662 (section 2.3) asks for it, so a resource server can tell its broken configuration from its users' tokens
+- A `500` (`{"error": "Internal server error"}`) means the check itself failed, and says nothing about the token: don't take it as inactive, or as active. Nor does a `503`, which is the proxy's: the shipped nginx takes 200 of these a second from an address, with a burst of 400
 - Primarily used by resource servers to validate access tokens before granting access to protected resources
 - The `sub` field is omitted for machine-to-machine (client_credentials) tokens
 
@@ -1977,9 +2180,9 @@ curl -X POST http://localhost:8080/introspect \
 
 OpenID Connect UserInfo endpoint (OIDC Core Section 5.3). Returns claims about the authenticated user.
 
-**Security**: Bearer token authentication. The access token (ES256 JWT) must be provided in the Authorization header. The token is verified against the server's current (and prior) signing keys.
+**Security**: Bearer token authentication. The access token must be provided in the Authorization header.
 
-Signature and expiry are verified from the JWT itself, but a self-contained token cannot carry revocation state — so the token record is also consulted. A token revoked via `POST /revoke`, auto-revoked by replay-chain revocation, whose user, client, resource server or client's organization has since been deactivated, or whose client or user has since been unlinked, is rejected here immediately rather than remaining usable until `exp`. This applies the same liveness predicate as `POST /introspect`.
+The token is looked up as `POST /introspect` looks one up, by the hash of all of it, so only a token this server issued, unchanged, is found, and the same conditions apply. One that has expired, been revoked via `POST /revoke` or by replay-chain revocation, whose user, client, resource server or client's organization has since been deactivated, or whose client or user has since been unlinked, is rejected here immediately rather than remaining usable until `exp`.
 
 **Who can call it**: any holder of a live access token for the user, whatever the token's resource server or scopes. That's the client it was issued to, and any resource server the client sends it to. This is a first-party identity provider (README.md, "Deliberate Tradeoffs"): every resource server is registered by an org admin of this deployment, so one that receives a user's token is trusted with that user's identity. Looking users up through `/api/rs/users` still needs `allow_user_provisioning`; reading the identity of a user whose token it holds doesn't.
 
@@ -2004,12 +2207,16 @@ Authorization: Bearer eyJhbGciOiJFUzI1NiIs...
 |--------------------|---------|------------------------------------------------------------------------|
 | sub                | string  | User UUID (32-character hex, always present)                           |
 | preferred_username | string  | Username (omitted if not set)                                          |
-| email              | string  | Primary email address (omitted if no email on account)                 |
-| email_verified     | boolean | Whether primary email is verified (present only when email is present) |
+| email              | string  | Primary email address, once verified (omitted otherwise)               |
+| email_verified     | boolean | Always `true`, beside `email` (present only when email is present)     |
 | server_time        | integer | Server Unix timestamp (custom extension)                               |
 
+`email` is released only once the address is verified. An unverified one is whatever the
+account holder typed, someone else's address included, so an app can take `email` as the
+user's own. A build without email support sends neither field.
+
 **Error Responses**:
-- `401 Unauthorized` — Missing, invalid, expired, or **revoked** Bearer token; or user not found
+- `401 Unauthorized` — Missing, invalid, expired, or **revoked** Bearer token, or one with no user (a `client_credentials` token)
 
 **Example**:
 ```bash
@@ -2074,6 +2281,8 @@ User profile and settings endpoints. Require valid browser session cookie from P
 - **Transport**: HTTPS required in production
 - **Audience**: End users via browser
 - **Privacy**: Never exposes internal database PINs (user_account_pin, etc.) - only UUIDs
+- **MFA**: A session that still owes it, for a user who requires it, gets
+  `403 {"error": "MFA verification required"}` here
 
 ---
 
@@ -2081,7 +2290,7 @@ User profile and settings endpoints. Require valid browser session cookie from P
 
 Get current user's profile information.
 
-**Authentication**: Session cookie required
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
 **Success Response** (200 OK):
 ```json
@@ -2128,14 +2337,14 @@ curl http://localhost:8080/api/user/profile \
 
 Get current user's email addresses with pagination support.
 
-**Authentication**: Session cookie required
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
 **Query Parameters**:
 
 | Parameter  | Type    | Required  | Default  | Description                      |
 |------------|---------|-----------|----------|----------------------------------|
-| limit      | integer | No        | 50       | Maximum emails to return (1-100) |
-| offset     | integer | No        | 0        | Number of emails to skip         |
+| limit      | integer | No        | 20       | Maximum emails to return; clamped to 1-100 |
+| offset     | integer | No        | 0        | Number of emails to skip; clamped to 0-9999 |
 
 **Success Response** (200 OK):
 ```json
@@ -2153,7 +2362,7 @@ Get current user's email addresses with pagination support.
     }
   ],
   "pagination": {
-    "limit": 50,
+    "limit": 20,
     "offset": 0,
     "count": 2,
     "total": 2
@@ -2162,10 +2371,10 @@ Get current user's email addresses with pagination support.
 ```
 
 **Pagination Metadata**:
-- `limit`: Requested page size
-- `offset`: Starting position
+- `limit`: The page size used, after clamping (a value that isn't a number takes the default)
+- `offset`: The starting position used, after clamping
 - `count`: Number of emails in this response
-- `total`: Total emails across all pages
+- `total`: Total emails across all pages (0 when `offset` is past the last)
 
 **Notes**:
 - Returns empty array for username-only accounts (users who signed up without email)
@@ -2174,13 +2383,6 @@ Get current user's email addresses with pagination support.
 - Emails ordered by: primary first, then by creation time (oldest first)
 
 **Error Responses**:
-
-- **400 Bad Request** (invalid pagination):
-```json
-{
-  "error": "Invalid limit: maximum is 100"
-}
-```
 
 - **401 Unauthorized** (not authenticated):
 ```json
@@ -2191,7 +2393,7 @@ Get current user's email addresses with pagination support.
 
 **Examples**:
 ```bash
-# Get first 50 emails (default)
+# Get the first 20 emails (the default)
 curl http://localhost:8080/api/user/emails \
   -H "Cookie: __Host-session=<session_token>"
 
@@ -2233,7 +2435,7 @@ Add an email address to the current user's account.
 **Notes**:
 - New emails are added as non-primary and unverified
 - Rejects if the same user already has this email (verified or not)
-- Rejects if a different user has this email verified
+- Rejects if a different user has this email verified, which tells whoever asks that the address has an account here (see the README's Deliberate Tradeoffs)
 - Email format is validated server-side
 
 **Error Responses**:
@@ -2258,10 +2460,15 @@ Add an email address to the current user's account.
 }
 ```
 
-- **409 Conflict** (email already taken):
+- **409 Conflict** (email already taken, or the account holds 20 addresses):
 ```json
 {
   "error": "Email already taken"
+}
+```
+```json
+{
+  "error": "An account has 20 addresses at most: delete one first"
 }
 ```
 
@@ -2304,6 +2511,10 @@ Remove an email address from the current user's account.
 - No restriction on deleting primary emails (caller's responsibility)
 - Removing one voids the account's outstanding password-reset and passwordless sign-in links,
   so one sent to the address removed stops working; ask for a new one at an address kept
+- An unverified address sent a verification email in the last hour stays until the hour is out
+  (409): its links count toward the five an hour, the account's and the address's, and would go
+  with it. The operator's `DELETE /api/admin/users/emails` removes it regardless. A verified
+  address goes at once
 
 **Error Responses**:
 
@@ -2321,6 +2532,13 @@ Remove an email address from the current user's account.
 }
 ```
 
+- **409 Conflict** (it's unverified, and a verification email went to it within the hour):
+```json
+{
+  "error": "A verification email went to this address within the hour: it can be removed once the hour is out"
+}
+```
+
 **Example**:
 ```bash
 curl -X DELETE http://localhost:8080/api/user/emails \
@@ -2334,9 +2552,10 @@ curl -X DELETE http://localhost:8080/api/user/emails \
 ### GET /api/user/connected-apps
 
 The MCP agents the current user has connected: those signed in with their document's URL
-([A client ID that is a URL](#a-client-id-that-is-a-url)) that the user holds a live refresh
-token for. A refresh token is live when it isn't revoked, isn't expired, and is the newest of
-its grant. The account page lists them.
+([A client ID that is a URL](#a-client-id-that-is-a-url)) that the user holds a live grant of.
+That's a refresh token that isn't revoked, isn't expired, and is the newest of its grant, or an
+access token that isn't revoked or expired, which is all an agent whose document doesn't list
+`refresh_token` holds. The account page lists them.
 
 **Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
@@ -2364,8 +2583,12 @@ began, which a refresh doesn't move. At most 100 are listed, the oldest first.
 ### DELETE /api/user/connected-apps
 
 Disconnect an MCP agent: revoke every grant the current user holds for it, with its refresh
-tokens and the access tokens issued from them. The agent signs in again only through a new
-consent.
+tokens and the access tokens issued from them, an access token no refresh token reached, and a
+code not yet exchanged. The agent signs in again only through a new consent.
+
+A resource server that checks access tokens itself, against `/.well-known/jwks.json`, can't see
+the revocation: it accepts a token it already holds until the token's `exp`
+(`access_token_ttl_seconds`). One that asks `POST /introspect` refuses it at once.
 
 **Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
@@ -2424,6 +2647,14 @@ Set or clear the primary email for the current user.
 
 **Error Responses**:
 
+- **400 Bad Request** (`email` is a number, say, or any other value that isn't text or null;
+  the primary stays as it is):
+```json
+{
+  "error": "email must be text"
+}
+```
+
 - **401 Unauthorized** (not authenticated):
 ```json
 {
@@ -2452,9 +2683,10 @@ curl -X POST http://localhost:8080/api/user/emails/set-primary \
 
 Change current user's password. Other sessions stay signed in (see the README's Deliberate
 Tradeoffs), except, for a user who requires MFA, sessions that never completed it: opened with the
-old password, they could only submit codes, and they close.
+old password, they could only submit codes, and they close. Any password-reset link or invitation
+still outstanding is voided, since either could set another password over this one.
 
-**Authentication**: Session cookie required
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
 **Request Body**:
 ```json
@@ -2516,7 +2748,7 @@ curl -X POST http://localhost:8080/api/user/password \
 
 Change current user's username.
 
-**Authentication**: Session cookie required
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
 **Request Body**:
 ```json
@@ -2576,7 +2808,7 @@ curl -X POST http://localhost:8080/api/user/username \
 
 Toggle passwordless login (login via emailed link) for current user. Requires `EMAIL_SUPPORT`.
 
-**Authentication**: Session cookie required
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
 **Request Body**:
 ```json
@@ -2656,6 +2888,14 @@ Set-Cookie: __Host-session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0
 }
 ```
 
+- **403 Forbidden** (the request comes from another origin, a page on a sibling subdomain
+  included, whose form `SameSite=Lax` doesn't stop; the session stays open):
+```json
+{
+  "error": "Cross-site request refused"
+}
+```
+
 - **500 Internal Server Error** (the database couldn't close the session):
 ```json
 {
@@ -2684,7 +2924,7 @@ curl -X POST http://localhost:8080/logout \
 
 Get management UI client setups available to current user.
 
-**Authentication**: Session cookie required
+**Authentication**: Session cookie required (MFA must be completed if the user requires it)
 
 **Query Parameters**:
 
@@ -2710,8 +2950,11 @@ Get management UI client setups available to current user.
 ```
 
 **Notes**:
-- Returns organizations where user has client access (via client_user or universal clients)
-- Filters by matching callback_url and api_url (exact match, case-insensitive)
+- Returns the universal clients, first, and those the user is linked to in an organization they
+  administer. A link alone isn't enough: any organization can point a client at the console and
+  link any user to it, and that mustn't change what the user finds at `/admin`. The link still
+  signs them in to that client
+- Filters by matching callback_url and api_url (exact match)
 - Used by management UI to show organization picker
 - Empty array if user has no accessible clients with matching URLs
 
@@ -2765,8 +3008,13 @@ Request a verification email for one of the current user's email addresses.
 **Notes**:
 - The email must belong to the current user's account
 - Sends an email containing a verification link to the address
-- Rate limited: maximum 5 verification emails per address per hour
-- Rate limit counts all tokens issued, regardless of whether they were used
+- Rate limited: at most 5 verification emails an hour per account, across all its addresses, and
+  5 an hour per address, whichever accounts ask. An address counts as it's written: a `+tag`
+  makes it another
+- The limits count every link issued, used or not. An unverified address sent one in the last hour
+  can't be removed by the user until the hour is out (`DELETE /api/user/emails`), so removing it and
+  adding it again doesn't start either count over
+- An address already verified gets no email: the answer is the `400` for one that can't be sent
 - Token TTL is configured via `email_verification_token_ttl_seconds`
 
 **Error Responses**:
@@ -2787,6 +3035,16 @@ Request a verification email for one of the current user's email addresses.
 ```json
 {
   "error": "Authentication required"
+}
+```
+
+- **500 Internal Server Error** (the email couldn't be handed to `email_command`, among other
+  faults; the link made for it counts against the limits above)
+
+- **503 Service Unavailable** (no `email_command` is set, so the server sends no email):
+```json
+{
+  "error": "This server isn't set up to send email"
 }
 ```
 
@@ -2923,6 +3181,7 @@ Request a password reset email.
 **Notes**:
 - Returns 200 regardless of whether the email exists
 - **500** when the server's own query fails, which says nothing about the address
+- **503** when no `email_command` is set, so the server sends no email, whatever the address
 - Only verified email addresses can trigger a reset
 - Rate limited: maximum 5 reset tokens per user per hour
 - Token TTL is configured via `password_reset_token_ttl_seconds`
@@ -2990,6 +3249,8 @@ with a link to the login page.
 - Hashes the new password and updates the user account
 - For a user who requires MFA, closes their sessions that never completed it (opened with the
   old password, they could only submit codes); other sessions stay
+- Voids the account's other reset links and its invitations still outstanding, since any of them
+  could set another password over this one
 - All in a single transaction
 
 **Error Response** (400 Bad Request):
@@ -3014,8 +3275,17 @@ The flow has three steps:
 
 **OAuth redirect preservation**: When a user arrives at the login page via
 `/authorize?...`, the authorize query string is stored in the token row as
-`return_to`. After login, the user is redirected to `/authorize?{return_to}`
+`return_to`. After login, the user goes on to `/authorize?{return_to}`
 to complete the OAuth flow. The `return_to` value never appears in the email link.
+
+Anyone can ask for a link to someone's address, with a `return_to` of their own: an
+authorization request for their client, under their PKCE challenge. So the link goes on to
+`return_to` only in the browser that asked for it, which the request marks with a
+`__Host-passwordless-return` cookie holding the `return_to`'s SHA-256. Opened anywhere else,
+the link signs in and goes to `/`. An app's sign-in can't finish in another browser anyway:
+the app's state and PKCE verifier are in the one that started it. The bundled library keeps them
+in the tab that started it, so in the tab a link opens, an app that uses the library asks the user
+to sign in again, which goes straight through.
 
 ---
 
@@ -3071,11 +3341,14 @@ Request a passwordless login email.
 **Notes**:
 - Returns 200 regardless of whether the email exists or passwordless is enabled
 - **500** when the server's own query fails, which says nothing about the address
+- **503** when no `email_command` is set, so the server sends no email, whatever the address
 - Only verified email addresses on accounts with `allow_passwordless_login` can trigger a token
 - Rate limited: maximum 5 tokens per user per hour
 - Token TTL is configured via `passwordless_login_token_ttl_seconds` (default 600s / 10 min)
 - `return_to` is stored in the database, never included in the email link
 - `return_to` is validated: max 2000 chars, no newlines
+- With a `return_to`, the answer sets the `__Host-passwordless-return` cookie (HttpOnly,
+  Secure, SameSite=Lax, for the link's lifetime), whether or not the address has an account
 
 **Example**:
 ```bash
@@ -3127,15 +3400,22 @@ Consume a passwordless login token and create a session.
 |-------|--------|----------|--------------------------|
 | token | string | Yes      | Passwordless login token |
 
-**Success Response** (303 See Other):
+**Success Response** (200 OK):
 - Sets `__Host-session` cookie (HttpOnly, Secure, SameSite=Lax)
-- Redirects to `/authorize?{return_to}` if return_to was stored, otherwise `/`
+- An HTML page that goes on by itself (a meta refresh, and a Continue link) to
+  `/authorize?{return_to}` if return_to was stored and this browser's
+  `__Host-passwordless-return` cookie matches it, otherwise to `/`, and clears that cookie
+- Not a redirect: a browser checks every hop of the redirects that answer a form against the
+  form's `form-action`. Chrome and Edge then refuse the hop from `/authorize` to a client on
+  another origin, under the confirmation page's `form-action 'self'`. A refresh is a
+  navigation of its own.
 
 **Behavior**:
 - Validates the token (must be valid, unexpired, unused, user active, passwordless still allowed)
 - Marks the token as used (single transaction)
 - Creates a browser session with `authentication_method = "passwordless"`
-- MFA is still enforced after login if the user has MFA configured
+- MFA is asked for next where it would be after a password: if the user requires it, or the client
+  they're signing in to does. Having a factor doesn't by itself
 
 **Error Response** (400 Bad Request):
 
@@ -3168,9 +3448,11 @@ A drop-in OAuth2 client library is available at `/library/oauth-client.js` for e
 
 ### Quick Start
 
+A page of your app:
+
 ```html
 <script src="https://auth.example.com/library/oauth-client.js"></script>
-<script>
+<script type="module">
   const client = new OAuthClient({
     authUrl: 'https://auth.example.com',
     clientId: 'your-client-id',
@@ -3178,16 +3460,23 @@ A drop-in OAuth2 client library is available at `/library/oauth-client.js` for e
     scope: 'openid'
   });
 
-  // Check authentication
   if (client.tokensExpired()) {
-    await client.authorize();  // Redirect to auth server
+    await client.authorize();  // Leave for the auth server, which sends the user to /callback
+  } else {
+    // A request to your own API, with the access token
+    const response = await client.fetchWithToken('https://api.example.com/orders');
   }
+</script>
+```
 
-  // In callback page
-  await client.handleCallback();  // Exchange code for tokens
+And the page at `/callback`:
 
-  // Make authenticated requests
-  const response = await client.fetchWithToken('/api/user/profile');
+```html
+<script src="https://auth.example.com/library/oauth-client.js"></script>
+<script type="module">
+  const client = new OAuthClient({ /* as above */ });
+  await client.handleCallback();  // Exchange the code for tokens
+  location.replace('/');
 </script>
 ```
 
@@ -3253,6 +3542,14 @@ The method is unconfirmed until `POST /api/user/mfa/totp/confirm` succeeds.
 | method_id | UUID of the pending (unconfirmed) method                         |
 | secret    | Base32-encoded TOTP secret for manual entry in authenticator app |
 | qr_url    | `otpauth://` URL — encode as QR code for scanning                |
+
+**Error Response — ten methods already** (409 Conflict), those never confirmed included; the
+server clears those a week after they were started:
+```json
+{
+  "error": "An account has 10 MFA methods at most: remove one first"
+}
+```
 
 **Example**:
 ```bash
@@ -3396,7 +3693,7 @@ List all MFA methods (confirmed and pending) for the authenticated user.
       "type": "TOTP",
       "display_name": "My Phone",
       "is_confirmed": true,
-      "confirmed_at": "2026-02-07T10:30:00"
+      "confirmed_at": "2026-02-07 10:30:00"
     }
   ]
 }
@@ -3404,7 +3701,7 @@ List all MFA methods (confirmed and pending) for the authenticated user.
 
 **Notes**:
 - `secret` and internal PINs are never returned.
-- `confirmed_at` is empty string for unconfirmed (pending) methods.
+- `confirmed_at` is `null` for a method not yet confirmed.
 
 **Example**:
 ```bash
@@ -3554,9 +3851,12 @@ All endpoints require RS key authentication and `allow_user_provisioning = true`
   linked to this resource server's clients. That's what lets a resource server tell whether
   someone already has an account before it invites them. It can find anyone by `user_id`,
   username or verified address, and the reply gives that user's username and all their
-  addresses, verified or not. Each organization's admins (or its org keys) switch provisioning
-  on for their own resource servers, so on a shared server every organization is trusted with
-  that much.
+  addresses, verified or not. It can also link any of them to its own clients. A client
+  registered by its ID asks the user nothing at sign-in, so a user it links who is signed in
+  to this server, and lands on its `/authorize`, is signed in to its app without a page or a
+  click: the app learns who the visitor is. Each organization's admins (or its org keys)
+  switch provisioning on for their own resource servers, so on a shared server every
+  organization is trusted with that much.
 - **Scope**: Client-user operations scoped to clients linked to the authenticated RS
 - **Content-Type**: `application/json` for all endpoints (including GET)
 - **Audience**: Resource server backends
@@ -3587,7 +3887,11 @@ that can email, by the address alone or with its username; on one that can't, by
 (there, an address alone answers 400, as below). A server that can email (see **Invitations** below)
 invites it again: a fresh invitation to the mailbox, which voids the earlier ones once it's
 handed to the email command. One account gets at most five invitations in an hour; past that
-it's returned without one. A server that can't email returns it without an invitation, since
+it's returned without one. An address (as it's written: a `+tag` makes it another) gets at most
+five mailed to it in an hour too, whichever accounts they were for, since a new username with an
+address makes an account of its own: past
+that, an account found is returned without one, and a request that would make one answers 429
+and makes nothing. A server that can't email returns it without an invitation, since
 the link would come back to whichever resource server asked, and the account may be another
 tenant's. A deactivated account is found like any other and never invited (see `is_active`
 above).
@@ -3655,6 +3959,8 @@ the account as it is, with `"created": false`, and `"invitation": {"emailed": tr
 - `401` — authentication failed
 - `403` — user provisioning not enabled
 - `409` — ambiguous match (username and email resolve to different users)
+- `429` — no account found, and the address has had five invitations mailed to it in the last
+  hour; nothing is made
 
 **Invitations**:
 - The `invitation` object is present whenever this call issued one, for a new account or a
@@ -3666,14 +3972,14 @@ the account as it is, with `"created": false`, and `"invitation": {"emailed": tr
   with no link means that hand-off failed, and any earlier link still works; provisioning again
   sends a fresh one.
 - Otherwise (no email support, no `email_command`, or provisioning by username alone) the link
-  comes back for the resource server to deliver, and only for an account this call created. A
-  server that can't email still verifies the address when the link is accepted, on the resource
-  server's word. Such a deployment trusts every resource server it lets provision with that, so
-  enable provisioning only for ones you trust. A link lost or expired there (they expire after
-  72 hours by default) can't be issued again. The operator sets a password
+  comes back for the resource server to deliver, and only for an account this call created.
+  Accepting it sets the password and verifies nothing: the link proved nothing about the
+  mailbox, and a verified address is a fact every tenant relies on. So a server that can't email
+  verifies no address, and its accounts sign in by username. A link lost or expired there (they
+  expire after 72 hours by default) can't be issued again. The operator sets a password
   (`POST /api/admin/users/set-password`) and gives it to the user, who signs in with the
-  username; the address stays unverified. To free the address instead, the operator removes it
-  from that account (`DELETE /api/admin/users/emails`).
+  username. To free the address instead, the operator removes it from that account
+  (`DELETE /api/admin/users/emails`).
 - An account created while the server could email, by an address alone, has no username. If the
   server later runs without email and its link expires, it can't sign in: the operator removes
   the address (`DELETE /api/admin/users/emails`), and the resource server provisions it again
@@ -3682,7 +3988,7 @@ the account as it is, with `"created": false`, and `"invitation": {"emailed": tr
 
 **Usernames**: a username is a first-come handle with no proof behind it, and provisioning by
 username returns whichever account holds that name. A resource server that cares who someone is
-should go by an address marked `is_verified`.
+should go by an address marked `is_verified`, which only a server that can email produces.
 
 **Example**:
 ```bash
@@ -3926,7 +4232,7 @@ Renders a password-set form. Validates the invitation token and displays the use
 
 ### POST /accept-invitation
 
-Consumes the invitation token and sets the user's password. Also verifies the associated email address (if any) and performs squatter cleanup.
+Consumes the invitation token and sets the user's password. An invitation that was emailed also verifies the address it went to, and performs squatter cleanup. One handed back to the resource server, on a server that can't email, names no address and verifies nothing: it proved nothing about the mailbox.
 
 **Request Body** (form-encoded):
 ```
@@ -3942,5 +4248,7 @@ token=<invitation_token>&password=<new_password>
 **Notes**:
 - Each invitation token can only be used once
 - The password can be up to 1024 bytes
-- On success, the user can log in with username + password or email + password
+- On success, the user can log in with username + password, and with email + password once the address is verified, which an emailed invitation does
 - Email verification and password set happen atomically in the same transaction
+- The account's other invitations and its reset links still outstanding are voided in that
+  transaction too, since any of them could set another password over this one

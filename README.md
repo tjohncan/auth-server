@@ -120,6 +120,7 @@ Common helper functions.
 - **Data** (`data.c`, `include/util/data.h`) - Hex encoding/decoding utilities used by crypto modules
 - **Validation** (`validation.c`, `include/util/validation.h`) - Input validation for usernames, emails, and code names
 - **JSON** (`json.c`, `include/util/json.h`) - JSON parsing utilities (unescape, get_string, get_int, get_bool)
+- **Threads** (`include/util/thread.h`) - Starts the server's threads on a stack of a set size, the same under every C library
 - **Email** (`email.c`, `include/util/email.h`) - Non-blocking email delivery via fork+exec (requires `EMAIL_SUPPORT=1`)
 
 ### Crypto Layer (`src/crypto/`)
@@ -135,7 +136,7 @@ Cryptographic primitives for OAuth2 security.
     again when next verified.
 - **SHA-256** (`sha256.c`, `include/crypto/sha256.h`) - SHA-256 hashing for token storage (sessions, auth codes, refresh/access tokens)
 - **HMAC** (`hmac.c`, `include/crypto/hmac.h`) - HMAC-SHA256 for JWT signatures and token validation. Timing-safe comparison.
-- **JWT** (`jwt.c`, `include/crypto/jwt.h`) - HS256/ES256 JWT encoding/decoding for OAuth2 tokens with expiration checking
+- **JWT** (`jwt.c`, `include/crypto/jwt.h`) - ES256 access tokens, signed here and verified by resource servers; HS256 authorization codes, signed and verified here
 - **Signing Keys** (`signing_keys.c`, `include/crypto/signing_keys.h`) - Automatic key rotation management for JWTs. 
     HMAC secrets for auth requests, ES256 keypairs for access tokens.
 - **Encrypt** (`encrypt.c`, `include/crypto/encrypt.h`) - AES-256-GCM field encryption and HMAC-SHA256 blind indexing 
@@ -159,6 +160,8 @@ HTTP endpoint implementations.
 - `mfa_http.c` - HTTP endpoints for MFA operations (TOTP setup/confirm, verify, recover)
 - `rs.c` - Resource servers invite users and manage their access to clients
 - `rs_http.c` - HTTP endpoints for the user provisioning API
+- `client_document.c` - MCP agents' client documents: checking one, the operator's registration
+    and withdrawal, and whether agents sign in on this run (`client_id_documents`)
 - `static.c` - Static file serving for management console
 - `routes.c` - The route table: every API endpoint, by method and exact path
 
@@ -169,8 +172,10 @@ Each handler domain (admin, session, OAuth, MFA, user provisioning) follows the 
 ### 1. Database Query Layer (`src/db/queries/`)
 Entity-based query functions for direct database operations.
 
-- **Files**: `org.c`, `user.c`, `client.c`, `resource_server.c`, `oauth.c`, `mfa.c`, and `secret.c`
-    (a secret hashed again under the configured settings, when it's used)
+- **Files**: `org.c`, `user.c`, `client.c`, `resource_server.c`, `oauth.c`, `mfa.c`,
+    `client_document.c` (agents' registered documents, which `/authorize` and `/token` read for a
+    client ID that is a URL), and `secret.c` (a secret hashed again under the configured settings,
+    when it's used)
 - **Responsibility**: Prepared statements, parameter binding, result extraction
 - **Used by**: Admin handlers, OAuth2 handlers
 - **Design**: Natural keys (code_name, username) instead of internal PINs
@@ -180,7 +185,7 @@ Examples:
 - `org_exists(db, code_name)` - Check if organization exists
 - `user_create(db, username, email, password, out_id)` - Create user with hashed password
 - `client_link_resource_server_bootstrap(db, org_code_name, client_id, address)` - Link client to API
-- `oauth_session_create(db, user_pin, token, auth_method, ttl, out_id)` - Create browser session
+- `oauth_session_create(db, user_pin, user_id, token, auth_method, ip, ua, ttl, out_id)` - Create browser session
 - `oauth_auth_code_consume(db, code, out_data)` - Atomically consume auth code with replay detection
 - `oauth_token_rotate_refresh(db, old_token, new_token, ttl, out_data, out_id)` - Refresh token rotation
 
@@ -235,7 +240,7 @@ Business logic for user authentication and session management.
 - **Design**: Coordinates password verification with session creation in single operation
 
 Examples:
-- `session_authenticate_and_create(db, username, password, ip, ua, ttl, out_token, out_pin)` - Verify credentials and create session
+- `session_authenticate_and_create(db, username, password, ip, ua, ttl, out_token, out_pin, out_require_mfa)` - Verify credentials and create session
 
 ### 5. Session HTTP Handler Layer (`src/handlers/session_http.c`)
 HTTP endpoints for user authentication and management.
@@ -265,8 +270,8 @@ Business logic for OAuth2 token operations.
 - **Security**: Replay attack detection via return codes (0=success, 1=replay, -1=refused, -2=server failure, and for a resource, scope or grant type the credential doesn't cover -3, -4 and -5)
 
 Examples:
-- `oauth_exchange_authorization_code(db, client_id, code, redirect_uri, verifier, resource, out_response)` - Exchange auth code for tokens
-- `oauth_refresh_access_token(db, client_id, refresh_token, scope, resource, out_response)` - Rotate refresh token and issue new access token
+- `oauth_exchange_authorization_code(db, client, code, redirect_uri, verifier, resource, out_response)` - Exchange auth code for tokens
+- `oauth_refresh_access_token(db, client, refresh_token, scope, resource, out_response)` - Rotate refresh token and issue new access token
 
 ### 7. OAuth2 HTTP Handler Layer (`src/handlers/oauth_http.c`)
 HTTP endpoint for OAuth2 token operations.
@@ -319,12 +324,12 @@ Manages cryptographic signing keys for JWTs with automatic rotation.
     - A signing key that won't open while the users do was sealed under another key: rows
       copied in from another deployment, say. The error names both tables. Deleting the rows
       in both regenerates the keys on next use, and refresh tokens and sessions survive that.
-      Outstanding access tokens stop verifying against the published keys and at
-      `/userinfo`, but `/introspect` reports them active until they expire, so deleting the
-      rows is no way to retire leaked tokens: revoke them, or deactivate the user.
+      Outstanding access tokens stop verifying against the published keys, but
+      `/introspect` and `/userinfo`, which look a token up, take them until they expire, so
+      deleting the rows is no way to retire leaked tokens: revoke them, or deactivate the user.
     - With no users yet, a signing key that won't open could be either, and the error says so.
 - A signing key is never silently regenerated: one that won't decrypt while the server runs
-    stops token issuance, `/userinfo` and the JWKS endpoint with the same error. `/introspect`
+    stops token issuance and the JWKS endpoint with the same error. `/introspect`, `/userinfo`
     and `/revoke` don't use the keys and keep working.
 
 **Rotation:**
@@ -334,18 +339,21 @@ Manages cryptographic signing keys for JWTs with automatic rotation.
 - **Grace period**: Prior keys retained to validate tokens issued before rotation
 
 ### JWT Implementation (`crypto/jwt.c`)
-Generates and verifies JWTs for OAuth2 access tokens.
+Signs OAuth2 access tokens, and signs and verifies authorization codes. The server doesn't
+verify an access token given back to it: `/introspect`, `/userinfo` and `/revoke` look it up by
+the SHA-256 of the whole token, signature included, which only issuing it stores.
 
 **Algorithms:**
 - **HS256** (HMAC-SHA256): For internal auth request JWTs
 - **ES256** (ECDSA P-256): For OAuth2 access tokens
 
 **Configuration:**
-- `jwt_clock_skew_seconds`: Clock skew tolerance for token expiration (default: 0 for strict validation)
+- `jwt_clock_skew_seconds`: How far past its expiry, by this server's clock, an authorization
+  code is still taken: for several servers whose clocks drift apart (default 0)
 
 **Access Token (ES256 JWT):**
 ```
-Header: {"alg": "ES256", "typ": "JWT"}
+Header: {"alg": "ES256", "typ": "JWT", "kid": "1766770400"}  // kid: the signing key's ID, as /.well-known/jwks.json lists it
 Payload:
 {
   "iss": "https://auth.example.com",  // https:// + server_host (http://localhost:PORT in development)
@@ -357,6 +365,9 @@ Payload:
   "exp": 1766774096
 }
 ```
+
+`/.well-known/jwks.json` can list two keys around a rotation, so a resource server that
+verifies tokens itself picks the one the header's `kid` names.
 
 **Authorization Code (Stateless HS256 JWT):**
 ```
@@ -416,6 +427,7 @@ src/
 │       ├── resource_server.c
 │       ├── oauth.c
 │       ├── mfa.c
+│       ├── client_document.c
 │       └── secret.c
 ├── crypto/             # Cryptographic primitives
 │   ├── random.c
@@ -451,6 +463,7 @@ src/
 │   ├── mfa_http.c
 │   ├── rs.c
 │   ├── rs_http.c
+│   ├── client_document.c
 │   ├── routes.c
 │   └── static.c
 └── main.c              # Server entry point
@@ -478,6 +491,7 @@ include/
 │       ├── resource_server.h
 │       ├── oauth.h
 │       ├── mfa.h
+│       ├── client_document.h
 │       └── secret.h
 ├── crypto/
 │   ├── random.h
@@ -498,13 +512,15 @@ include/
 │   ├── data.h
 │   ├── validation.h
 │   ├── json.h
+│   ├── thread.h
 │   └── email.h
 ├── handlers/
 │   ├── admin.h
 │   ├── session.h
 │   ├── oauth.h
 │   ├── mfa.h
-│   └── rs.h
+│   ├── rs.h
+│   └── client_document.h
 └── handlers.h
 
 test/
@@ -585,7 +601,7 @@ vendor/
     PostgreSQL's server programs (initdb, pg_ctl): from `PG_BIN`, `PATH`, or Debian's and
     Ubuntu's `/usr/lib/postgresql/<version>/bin`. On PostgreSQL, test-db runs the tests written
     for either backend and PostgreSQL's own; the rest are SQLite's. CI runs it against the
-    oldest PostgreSQL still supported, the schema's floor, and the newest (15 and 18), side
+    oldest PostgreSQL still supported, the schema's floor, and the newest (15 and 19), side
     by side; its manual Run workflow button takes any list of versions.
 - `make test-email` - Deliver a test email through the deployed "send script" (optional infrastructure)
 
@@ -641,7 +657,8 @@ See **[sql/README.md](sql/README.md)** for full schema documentation. Key design
 
 **Token Security**
 - All tokens (session, auth code, refresh, access) stored as SHA-256 hashes — database compromise yields no usable credentials. 
-    Tokens are 256-bit CSPRNG output; reversing the hash is 2^256 work, identical to guessing the token blind. 
+    Session and refresh tokens are 256-bit CSPRNG output; reversing the hash is 2^256 work, identical to guessing the token blind. 
+    Authorization codes and access tokens are JWTs, and it's their signature that can't be made up, which the hash doesn't give away. 
     Collision probability at 1 billion active tokens: p ~ 10^-59
 - Partial unique indexes enforce single-use semantics
 - Refresh token rotation with chain tracking for replay detection
@@ -669,7 +686,9 @@ under the machine-secret method, and the shipped nginx config puts `/api/user/mf
 under the same strict per-IP limit as `/login`.
 If you delegate a job to the edge, the edge has to actually do it: the shipped nginx config
 enforces a strict per-IP limit on `/login` specifically (10r/m, burst 10), separate from the
-generous limit on ordinary traffic. Per-IP limiting does not stop a distributed or
+generous limit on ordinary traffic, and holds `/api/user/password`, which checks the current
+password, the forms that ask for a reset or sign-in link, adding an address to an account and
+changing a username to the same budget. Per-IP limiting does not stop a distributed or
 credential-stuffing attack — that is what a WAF in front of nginx is for — but it closes the
 single-IP hole, which a generic site-wide limit does not. It does assume nginx can see the
 client's address, which holds when nginx is the edge (as it is in the shipped compose file);
@@ -684,7 +703,41 @@ the secret, both get in. Single-use doesn't stop an attacker who *has* the secre
 proxying, so the attacker gets in regardless and the *victim* is the one who gets rejected.
 What it reliably produces is a race between legitimate co-holders of the same seed. Guessing,
 as opposed to observing, is capped: 5 failures a minute per method, and 10 a day per user
-across methods, which leaves someone holding the password about a 1% chance a year.
+across methods, which leaves someone holding the password about a 1% chance a year. Guesses sent
+at the same instant are judged before any of them is counted, so a burst can pass either cap, by
+one for each worker at most.
+
+**The email caps can be spent by someone else.**
+Each account gets at most five reset links and five sign-in links an hour, and each address at
+most five verification emails and five invitations, whoever asks. The caps keep the server from
+filling a stranger's mailbox, and the price is that anyone who knows an address can spend them.
+Reset links live an hour by default, as long as they count, so whenever that cap refuses one,
+five that work are in the mailbox, unless a new password has voided them since. Sign-in links live ten minutes, so five asked for at once
+leave none that work for the rest of the hour, while the page says one was sent, as it says for
+any address. A deployment that relies on them can set `passwordless_login_token_ttl_seconds` to
+3600. An account that holds an address nobody has verified can spend its verification emails
+too, until the operator takes the address off it (`DELETE /api/admin/users/emails`). The caps
+count an address as it's written, `name+tag@` apart from `name@`, though many mail servers put
+both in one mailbox. Without them, one person's mailbox would be as many mails an hour as someone
+cares to ask for.
+
+**A request for a reset or sign-in link takes longer when the address has an account.**
+The answer is the same for any address, so it doesn't say whether one has an account. Its timing
+can: an account's link is stored, its mail rendered and the email command started before the
+answer goes, a millisecond or two that someone close to the server can measure. `/login` hashes
+a dummy password for an unknown account to hide the same difference; doing the equivalent here
+would store a link for every address asked about. The shipped nginx config holds both forms to
+`/login`'s strict per-IP limit instead, so one source can't work through a list of addresses.
+
+**Adding an address to an account, or changing a username, says whether someone else has it.**
+`POST /api/user/emails` answers 409 for an address another account has verified, which the reset
+and sign-in forms are careful not to say. An honest user learns why the address they typed can't
+be theirs here; answered as added, it would wait for a verification that can never work. Only
+someone signed in can ask, and accounts come from the operator or a resource server, never from
+a sign-up form. `POST /api/user/username` answers 409 for a username another account holds, which
+`/login` hides by hashing a dummy password for one nobody has: a unique username can't be offered
+without some such answer. The same strict per-IP limit keeps one source from working through a
+list of either.
 
 **A user's first MFA method can be enrolled with the password alone.**
 Once a user has a factor, managing factors (adding, deleting, regenerating recovery codes,
@@ -697,6 +750,14 @@ server does not have.
 The same holds after a reset. A user who loses every factor and every recovery code can't
 manage factors any more, so an operator resets them (`POST /api/admin/users/reset-mfa`,
 localhost-only), which returns them to this starting point: confirm who is asking first.
+
+**Logging out of an app does not log out of this server.**
+An app's logout ends what the app holds: its tokens, and the grant they came from. The user's
+session here goes on, as single sign-on has it, so the next sign-in to that app, or to any other
+on this server, goes straight through with no password, on a shared computer too. Log Out in the
+console (`/admin`) ends the session. An app can't end it, or ask for a fresh sign-in:
+`/authorize` takes neither `prompt` nor `max_age`. A client's `maximum_session_seconds` limits how
+old a session it takes.
 
 **Changing a password does not sign you out everywhere.**
 A password change rotates the credential and nothing else; live sessions and refresh chains
@@ -719,8 +780,9 @@ the project; taxing every newcomer to protect a deployer who ignored both a star
 *and* a documented config line is the wrong trade. Field encryption's threat model is bounded
 and stated: keep PII out of plain view of whoever is reading the database — not defeat an
 attacker who holds the database *and* the configuration. A production deployment sets
-`strict = true` (or `AUTH_STRICT=true`), and then the server refuses to start on either: the
-placeholder key, or a password minimum under 8. A value it can't read refuses the start too, so a
+`strict = true` (or `AUTH_STRICT=true`), and then the server refuses to start on the
+placeholder key, a password minimum under 8, or passwords hashed with PBKDF2 at under
+600,000 iterations (argon2id's 4 are passes over 64 MiB, and PBKDF2 needs far more). A value it can't read refuses the start too, so a
 typo can't leave strict quietly off.
 One default is strict on purpose. New usernames, code names and email addresses take a
 conservative ASCII shape (letters, digits, `. _ + -`; an address like `name@example.com`). A name
@@ -737,8 +799,8 @@ incompatibility: a legacy client that omits `code_challenge` is refused, not dow
 For a client the operator or an organization registered by its ID, `/authorize` issues a code
 immediately for an authenticated, authorized user: these are first-party apps. Authorization is
 enforced structurally instead. A user must be linked to the client (`client_user`) before
-`/authorize` will issue anything, unless the client is universal, and only a resource server
-or an org admin can create that link. Two kinds of sign-in ask the user first, on a page with
+`/authorize` will issue anything, unless the client is universal, and only a resource server,
+by its key, can create that link. Two kinds of sign-in ask the user first, on a page with
 Allow and Deny:
 - an MCP agent signing in by its document's URL, every time: the operator vouches for the URL,
   and the user says whether this sign-in is theirs;
@@ -788,7 +850,19 @@ and its randomness, not the hash, is what protects it. So they have a method of 
 iterations, well under a millisecond. Left unset, it's the password method. Anything else that waits
 behaves the same way, in smaller measure: a write that meets another's SQLite write lock
 waits for it (up to the 2.2 s busy timeout, then fails), and on PostgreSQL every query is a
-round trip the worker spends waiting.
+round trip the worker spends waiting, for about 20 seconds at most when the database's host
+stops answering; that request then fails.
+
+**On SQLite, a power cut can undo the last commits.**
+The server sets `synchronous = NORMAL` on its write-ahead log, where SQLite's default is `FULL`:
+a commit is written but not waited for on its way to the disk, which would cost each write
+milliseconds. If the server stops or crashes, nothing is lost. If the machine loses power or its
+system crashes, the database is whole and the last commits may not be in it, as far back as the
+system hadn't written them out, by default about half a minute on Linux. Something the server has
+answered for can come undone with them: a revoked token or a closed session live again, a
+recovery code unspent, a changed password the old one. After such a crash, look at what was
+revoked or changed in the minute before it. On PostgreSQL each commit waits for its disk, but for
+the log of key use.
 
 ## Design Philosophy
 

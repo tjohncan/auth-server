@@ -1,4 +1,5 @@
 #include "handlers.h"
+#include "crypto/sha256.h"
 #include "util/log.h"
 #include "util/str.h"
 #include "server/router.h"
@@ -14,16 +15,28 @@
  * In-memory static file cache
  *
  * All files under ./static/ are read into memory at startup.
- * Template replacements (login placeholder, mothership link) are
- * applied once at load time.  Requests are served directly from
- * the cached buffers — no per-request file I/O.
+ * Template replacements (login placeholder, mothership link) and the
+ * versions in the pages' links (below) are applied once at load time.
+ * Requests are served directly from the cached buffers — no per-request
+ * file I/O.
+ *
+ * A page links to its scripts, stylesheets and icons with a hash of
+ * their content, /js/login.js?v=0a1b2c3d4e5f, and a file asked for by
+ * the version it has may be kept for good. So a browser fetches each
+ * version once, and after an upgrade a page runs with the files released
+ * with it. By their bare paths, each file's hour in the cache would end
+ * at a time of its own, and one release's login.js would meet another's
+ * totp.js.
  * -------------------------------------------------------------------- */
+
+#define VERSION_LENGTH 12  /* hex digits of the content's SHA-256 */
 
 typedef struct {
     char    path[256];      /* URL path, e.g. "/login.html" */
     char   *content;        /* heap-allocated file content   */
     size_t  length;         /* content length in bytes       */
     const char *mime_type;  /* static string, never freed    */
+    char    version[VERSION_LENGTH + 1];  /* "" for a page   */
     int     hash_next;      /* chaining index, -1 = end      */
 } StaticFile;
 
@@ -156,6 +169,24 @@ static void template_remove_section(StaticFile *sf,
 
 /* -------------------------------------------------------------------- */
 
+static int is_page(const StaticFile *sf) {
+    return strncmp(sf->mime_type, "text/html", 9) == 0;
+}
+
+/* What may keep a file, and for how long. A page names its files' versions, so a browser
+ * asks for it each time. A file asked for by its version never changes there; by another
+ * version than it has (from a page a server of another release made), it's kept by no one,
+ * or it would be taken for that version from then on. By its bare path, as other sites load
+ * the client library, an hour. */
+static const char *cache_control(const StaticFile *sf, const char *query) {
+    if (is_page(sf)) return "no-cache";
+    if (query && strncmp(query, "v=", 2) == 0) {
+        return sf->version[0] && strcmp(query + 2, sf->version) == 0
+            ? "public, max-age=31536000, immutable" : "no-store";
+    }
+    return "public, max-age=3600";
+}
+
 /*
  * GET /static/...
  *
@@ -189,7 +220,7 @@ HttpResponse *static_file_handler(const HttpRequest *req) {
 
     http_response_set_header(resp, "Content-Type", sf->mime_type);
     http_response_set_body(resp, sf->content, sf->length);
-    http_response_set_header(resp, "Cache-Control", "public, max-age=3600");
+    http_response_set_header(resp, "Cache-Control", cache_control(sf, req->query_string));
 
     return resp;
 }
@@ -197,7 +228,7 @@ HttpResponse *static_file_handler(const HttpRequest *req) {
 /*
  * Handler for extensionless HTML file aliases (e.g., /login -> /login.html)
  */
-HttpResponse *static_html_alias_handler(const HttpRequest *req) {
+static HttpResponse *static_html_alias_handler(const HttpRequest *req) {
     char path_with_html[512];
     snprintf(path_with_html, sizeof(path_with_html), "%s.html", req->path);
 
@@ -264,6 +295,7 @@ static int cache_file(const char *fs_path, const char *url_path) {
     sf->content = content;
     sf->length = bytes_read;
     sf->mime_type = get_mime_type(fs_path);
+    sf->version[0] = '\0';
 
     uint32_t bucket = static_hash_path(url_path);
     sf->hash_next = static_hash_buckets[bucket];
@@ -362,9 +394,6 @@ static void apply_templates(const config_t *config) {
         template_remove_section(admin,
             "<!-- EMAIL_SECTION_START -->",
             "<!-- EMAIL_SECTION_END -->");
-        template_remove_section(admin,
-            "/* EMAIL_LOAD_START */",
-            "/* EMAIL_LOAD_END */");
     }
 #endif
 
@@ -407,6 +436,63 @@ static void apply_templates(const config_t *config) {
     }
 }
 
+/* Declared in handlers.h */
+char *static_version_links(const char *html) {
+    static const char attribute[] = "=\"/";  /* an href or src to this server */
+
+    size_t links = 0;
+    for (const char *p = html; (p = strstr(p, attribute)) != NULL; p++) links++;
+    char *out = malloc(strlen(html) + links * (strlen("?v=") + VERSION_LENGTH) + 1);
+    if (!out) {
+        log_error("Failed to allocate a page's versioned links");
+        return NULL;
+    }
+
+    char *w = out;
+    const char *link;
+    while ((link = strstr(html, attribute)) != NULL) {
+        const char *path = link + 2;
+        size_t len = strcspn(path, "\"");
+        memcpy(w, html, (size_t)(path + len - html));
+        w += path + len - html;
+        html = path + len;
+
+        char name[256];
+        if (len >= sizeof(name)) continue;
+        memcpy(name, path, len);
+        name[len] = '\0';
+        const StaticFile *sf = find_static_file(name);
+        if (sf && sf->version[0]) w += sprintf(w, "?v=%s", sf->version);
+    }
+    strcpy(w, html);
+    return out;
+}
+
+/* Each file's version, then the links to them in the pages: 0, or -1 (logged) */
+static int version_files(void) {
+    for (int i = 0; i < static_file_count; i++) {
+        StaticFile *sf = &static_files[i];
+        if (is_page(sf)) continue;
+        char hash[SHA256_HEX_LENGTH];
+        if (crypto_sha256_hex(sf->content, sf->length, hash, sizeof(hash)) != 0) {
+            log_error("Failed to hash %s", sf->path);
+            return -1;
+        }
+        memcpy(sf->version, hash, VERSION_LENGTH);
+        sf->version[VERSION_LENGTH] = '\0';
+    }
+    for (int i = 0; i < static_file_count; i++) {
+        StaticFile *sf = &static_files[i];
+        if (!is_page(sf)) continue;
+        char *versioned = static_version_links(sf->content);
+        if (!versioned) return -1;
+        free(sf->content);
+        sf->content = versioned;
+        sf->length = strlen(versioned);
+    }
+    return 0;
+}
+
 /* -------------------------------------------------------------------- */
 
 /*
@@ -415,10 +501,10 @@ static void apply_templates(const config_t *config) {
  * Reads every file into memory, applies template replacements,
  * and registers routes.  Files are served from memory thereafter.
  */
-void register_static_files(Router *router, const config_t *config) {
+int register_static_files(Router *router, const config_t *config) {
     if (!router) {
         log_error("Invalid router in register_static_files");
-        return;
+        return -1;
     }
 
     memset(static_hash_buckets, -1, sizeof(static_hash_buckets));
@@ -426,8 +512,10 @@ void register_static_files(Router *router, const config_t *config) {
     log_info("Scanning ./static/ for files to register...");
     int count = scan_and_register(router, "./static", "");
 
-    /* Apply template replacements after all files are cached */
+    /* Apply template replacements after all files are cached, then the versions of what
+       they became */
     apply_templates(config);
+    if (version_files() != 0) return -1;
 
     size_t total_bytes = 0;
     for (int i = 0; i < static_file_count; i++)
@@ -435,6 +523,7 @@ void register_static_files(Router *router, const config_t *config) {
 
     log_info("Registered %d static file%s (%zu bytes cached)",
              count, count == 1 ? "" : "s", total_bytes);
+    return 0;
 }
 
 /*

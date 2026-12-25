@@ -37,12 +37,32 @@ static void close_inherited_fds(void) {
 }
 
 /* Write a message to stderr without locks (safe after fork in multi-threaded process).
- * log_* functions use flockfile(stderr) which can deadlock if another thread held
- * the lock at the time of fork(). */
+ * log_* functions write through stdio, whose lock on stderr can deadlock here if another
+ * thread held it at the time of fork(). */
 static void sub_log(const char *msg) {
     if (write(STDERR_FILENO, msg, strlen(msg)) < 0
         || write(STDERR_FILENO, "\n", 1) < 0)
         _exit(1);
+}
+
+void email_wait(const struct timespec *deadline) {
+    /* With SIGCHLD ignored (main.c), the kernel reaps each child itself: waitpid finds one
+       still running, or that there's none */
+    for (int waited = 0; waitpid(-1, NULL, WNOHANG) >= 0; waited = 1) {
+        struct timespec now, pause = { .tv_nsec = 20 * 1000 * 1000 };
+        clock_gettime(CLOCK_REALTIME, &now);
+        if (now.tv_sec > deadline->tv_sec ||
+            (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec)) {
+            log_warn("The email command is still running: an email may not have been sent");
+            return;
+        }
+        if (!waited) log_info("Waiting for an email being sent");
+        nanosleep(&pause, NULL);
+    }
+}
+
+int email_configured(const config_t *config) {
+    return config && config->email_command && config->email_command[0];
 }
 
 int email_send(const config_t *config,
@@ -51,7 +71,7 @@ int email_send(const config_t *config,
                const char *body_text,
                const char *body_html) {
 
-    if (!config || !config->email_command || !config->email_command[0]) {
+    if (!email_configured(config)) {
         log_error("Email command not configured");
         return -1;
     }
@@ -90,8 +110,9 @@ int email_send(const config_t *config,
 
     /* Fork a child process to handle delivery without blocking the worker.
      * Parent returns immediately. Child manages the email command lifecycle
-     * with a timeout to prevent runaway processes. SIGCHLD = SIG_IGN in
-     * main.c ensures the child is auto-reaped by the kernel. */
+     * with a timeout to prevent runaway processes, and exits 0 only if the
+     * command did, for a caller that waits for it (test_email.c). SIGCHLD =
+     * SIG_IGN in main.c ensures the child is auto-reaped by the kernel. */
     pid_t pid = fork();
     if (pid < 0) {
         log_error("Failed to fork for email command");
@@ -162,15 +183,19 @@ int email_send(const config_t *config,
      * (malloc mutex may be held by another thread). _exit() reclaims all memory. */
     OPENSSL_cleanse(jb->buf, jb->len);
 
-    /* Wait for grandchild with timeout */
-    time_t deadline = time(NULL) + EMAIL_TIMEOUT_SECONDS;
+    /* Wait for grandchild with timeout, by a clock nobody sets: one put forward would end a
+     * command that's still sending */
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    time_t deadline = now.tv_sec + EMAIL_TIMEOUT_SECONDS;
     int status;
     pid_t result;
 
     for (;;) {
         result = waitpid(email_pid, &status, WNOHANG);
         if (result != 0) break;
-        if (time(NULL) >= deadline) break;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec >= deadline) break;
         struct timespec ts = {0, 100000000};
         nanosleep(&ts, NULL);
     }
@@ -184,6 +209,7 @@ int email_send(const config_t *config,
         sub_log("[WARN] Email command timed out");
     } else if (result > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
         sub_log("[INFO] Email sent");
+        _exit(0);
     } else if (result > 0 && WIFEXITED(status)) {
         sub_log("[WARN] Email command exited with non-zero status");
     } else if (result > 0) {
@@ -192,5 +218,5 @@ int email_send(const config_t *config,
         sub_log("[WARN] Failed to wait for email command");
     }
 
-    _exit(0);
+    _exit(1);
 }

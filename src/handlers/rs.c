@@ -1,7 +1,9 @@
 #include "handlers/rs.h"
+#include "db/db_sql.h"
 #include "util/log.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <openssl/crypto.h>
 
@@ -96,8 +98,8 @@ int rs_handler_provision_user(db_handle_t *db, long long rs_pin,
            one back. A 1 is the hourly limit, and means no invitation this time. */
         if (invite_again && match.is_active &&
             user_create_invitation_token(db, match.user_account_pin, pending_email_pin,
-                                         invitation_ttl, source_ip,
-                                         out_info->invitation_token) == -1) {
+                                         invitation_ttl, source_ip, out_info->invitation_token,
+                                         out_info->invitation_email) == -1) {
             return -1;
         }
         return 0;
@@ -107,37 +109,58 @@ int rs_handler_provision_user(db_handle_t *db, long long rs_pin,
        patterns for new ones */
     if (!creatable) return 5;
 
-    long long user_pin = 0;
-    unsigned char user_id[16];
-    long long email_pin = 0;
-
-    if (user_create_no_password(db, username, email,
-                                 &user_pin, user_id, &email_pin) != 0) {
-        log_error("Failed to create user for RS provisioning");
-        return -1;
+    /* Nor for an address mailed five invitations in the hour, whichever accounts they
+       were for: each new username with it would be an account of its own, with its
+       own five, mailing the address without end, and leaving an account each time */
+    if (by_email) {
+        int capped = user_address_invitations_capped(db, email);
+        if (capped < 0) return -1;
+        if (capped) return 6;
     }
 
-    memcpy(out_info->user_id, user_id, 16);
+    /* What the answer says of a new account is what's about to be written, made before it
+       is, so that nothing can fail once the account is there */
+    if (email) {
+        out_info->emails = calloc(1, sizeof(*out_info->emails));
+        if (!out_info->emails) {
+            log_error("Failed to allocate a new user's email");
+            return -1;
+        }
+        snprintf(out_info->emails[0].email_address, sizeof(out_info->emails[0].email_address),
+                 "%s", email);
+        out_info->emails[0].is_primary = 1;
+        out_info->email_count = 1;
+    }
     if (username)
         snprintf(out_info->username, sizeof(out_info->username), "%s", username);
     out_info->is_active = 1;
     out_info->was_created = 1;
 
-    /* Create invitation token */
-    if (user_create_invitation_token(db, user_pin, email_pin,
-                                      invitation_ttl, source_ip,
-                                      out_info->invitation_token) != 0) {
-        log_error("Failed to create invitation token for new user");
+    /* The account and its invitation, or neither. Without the invitation nobody could sign
+       in, and asking again would find the account, which gets no link: only the call that
+       makes one does.
+
+       Accepting an invitation verifies the address it names, as proof of control, so only
+       one that goes to the mailbox names it. One handed back to the resource server proves
+       nothing about the mailbox: it sets the password, and the address stays unverified, or
+       any tenant could make a verified address for a mailbox it doesn't control. */
+    long long user_pin = 0, email_pin = 0;
+    if (db_execute_trusted(db, BEGIN_WRITE) != 0) {
+        log_error("Failed to begin creating a user for RS provisioning");
         return -1;
     }
-
-    /* Fetch emails for newly created user */
-    if (email) {
-        if (user_get_emails(db, user_pin, 100, 0,
-                             &out_info->emails, &out_info->email_count, NULL) != 0) {
-            log_error("Failed to get emails for new user");
-            return -1;
-        }
+    int made = user_create_no_password(db, username, email, &user_pin, out_info->user_id, &email_pin);
+    if (made == 0) {
+        made = user_create_invitation_token(db, user_pin, by_email ? email_pin : 0,
+                                            invitation_ttl, source_ip, out_info->invitation_token,
+                                            out_info->invitation_email);
+    }
+    if (made == 0 && db_execute_trusted(db, "COMMIT") != 0) made = -1;
+    if (made != 0) {
+        db_execute_trusted(db, "ROLLBACK");
+        if (made == 1) return 6;  /* the address reached its five an hour just now */
+        log_error("Failed to create a user and invitation for RS provisioning");
+        return -1;
     }
 
     return 0;

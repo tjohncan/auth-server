@@ -250,6 +250,12 @@ HttpResponse *admin_create_user_handler(const HttpRequest *req);
 /* POST /api/admin/org-admins - Grant org admin privileges */
 HttpResponse *admin_make_org_admin_handler(const HttpRequest *req);
 
+/* GET /api/admin/org-admins - List an organization's admins (localhost-only) */
+HttpResponse *admin_list_org_admins_handler(const HttpRequest *req);
+
+/* DELETE /api/admin/org-admins - Take a user's org admin away (localhost-only) */
+HttpResponse *admin_remove_org_admin_handler(const HttpRequest *req);
+
 /* POST /api/admin/client-documents - Register an MCP agent's client document for a resource
    server (admin listener only) */
 HttpResponse *admin_register_client_document_handler(const HttpRequest *req);
@@ -275,6 +281,12 @@ HttpResponse *server_activate_user_handler(const HttpRequest *req);
 
 /* POST /api/admin/users/deactivate - Deactivate user account (localhost-only) */
 HttpResponse *server_deactivate_user_handler(const HttpRequest *req);
+
+/* POST /api/admin/organizations/activate - Activate an organization (localhost-only) */
+HttpResponse *server_activate_organization_handler(const HttpRequest *req);
+
+/* POST /api/admin/organizations/deactivate - Deactivate an organization (localhost-only) */
+HttpResponse *server_deactivate_organization_handler(const HttpRequest *req);
 
 /* POST /api/admin/users/reset-mfa - Remove a user's MFA methods and recovery codes (localhost-only) */
 HttpResponse *server_reset_user_mfa_handler(const HttpRequest *req);
@@ -350,7 +362,8 @@ HttpResponse *request_passwordless_login_handler(const HttpRequest *req);
 /* GET /passwordless-login - Render login confirmation page (public, no auth) */
 HttpResponse *passwordless_login_page_handler(const HttpRequest *req);
 
-/* POST /passwordless-login - Consume token, create session, redirect (public, no auth) */
+/* POST /passwordless-login - Consume token, create session, answer a page that goes on: a
+ * redirect would be refused by the confirmation page's form-action (public, no auth) */
 HttpResponse *passwordless_login_handler(const HttpRequest *req);
 
 /* POST /api/user/passwordless-login - Toggle allow_passwordless_login */
@@ -503,11 +516,17 @@ HttpResponse *rs_list_client_users_handler(const HttpRequest *req);
 /* GET / - Serves index.html */
 HttpResponse *index_handler(const HttpRequest *req);
 
-/* GET /static/... - Serves static files from ./static/ directory */
+/* GET /css/..., /js/..., /library/..., /favicon/... - Serves the files of ./static/ */
 HttpResponse *static_file_handler(const HttpRequest *req);
 
-/* Register all static files from ./static/ directory as routes */
-void register_static_files(Router *router, const config_t *config);
+/* Register all static files from ./static/ directory as routes. Returns 0, or -1 (logged) */
+int register_static_files(Router *router, const config_t *config);
+
+/* html with each link to a static file (href="/css/base.css") naming the version it has
+ * (href="/css/base.css?v=<hash>"), which is what lets a browser keep the file for good.
+ * After register_static_files, for the pages rendered from templates; the static ones have
+ * theirs. The caller frees it; NULL (logged) if out of memory. */
+char *static_version_links(const char *html);
 
 /* Register every API endpoint (routes.c). main.c and test-handlers both use it,
  * so the tests dispatch through the server's own route table. */

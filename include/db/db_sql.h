@@ -81,6 +81,9 @@
  * SECONDS_AGO(n) creates a timestamp N seconds in the past (for rate limiting, etc.).
  *   Note: n must be a string literal (compile-time concatenation).
  *   Example: DAYS_AGO("90")
+ * TIMESTAMP_TEXT(expr) is a stored timestamp as the API sends one: YYYY-MM-DD HH:MM:SS,
+ *   UTC, to the second, NULL for NULL. SQLite's are written in that form already
+ *   (NOW); PostgreSQL's would come out with a fraction of up to six digits.
  */
 
 #ifdef DB_BACKEND_SQLITE
@@ -89,6 +92,7 @@
     #define INTERVAL_SECONDS(expr) "datetime('now', '+' || " expr " || ' seconds')"
     #define DAYS_AGO(n) "datetime('now', '-" n " days')"
     #define SECONDS_AGO(n) "datetime('now', '-" n " seconds')"
+    #define TIMESTAMP_TEXT(expr) expr
 #endif
 
 #ifdef DB_BACKEND_POSTGRESQL
@@ -97,6 +101,7 @@
     #define INTERVAL_SECONDS(expr) "(NOW() + (" expr " || ' seconds')::interval)"
     #define DAYS_AGO(n) "(NOW() - INTERVAL '" n " days')"
     #define SECONDS_AGO(n) "(NOW() - INTERVAL '" n " seconds')"
+    #define TIMESTAMP_TEXT(expr) "to_char(" expr ", 'YYYY-MM-DD HH24:MI:SS')"
 #endif
 
 /* ============================================================================
@@ -111,7 +116,6 @@
     #define KEYS_      ""
     #define SECURITY_  ""
     #define SESSION_   ""
-    #define LOOKUP_    ""
     #define LOGGING_   ""
 #endif
 
@@ -119,7 +123,6 @@
     #define KEYS_      "keys."
     #define SECURITY_  "security."
     #define SESSION_   "session."
-    #define LOOKUP_    "lookup."
     #define LOGGING_   "logging."
 #endif
 
@@ -160,12 +163,6 @@
 #define TBL_EMAIL_VERIFICATION_TOKEN  SESSION_ "email_verification_token"
 #define TBL_PASSWORD_RESET_TOKEN      SESSION_ "password_reset_token"
 #define TBL_INVITATION_TOKEN          SESSION_ "invitation_token"
-
-/* LOOKUP schema */
-#define TBL_GRANT_TYPE                LOOKUP_ "grant_type"
-#define TBL_CLIENT_TYPE               LOOKUP_ "client_type"
-#define TBL_MFA_METHOD                LOOKUP_ "mfa_method"
-#define TBL_CODE_CHALLENGE_METHOD     LOOKUP_ "code_challenge_method"
 
 /* LOGGING schema */
 #define TBL_CLIENT_KEY_USAGE          LOGGING_ "client_key_usage"

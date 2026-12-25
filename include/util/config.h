@@ -97,7 +97,7 @@ typedef struct {
     int client_id_documents;
 
     /* JWT settings */
-    int jwt_clock_skew_seconds;  /* Clock skew tolerance for JWT validation (default 0) */
+    int jwt_clock_skew_seconds;  /* Clock skew tolerance for authorization codes (default 0) */
 
     /* Invitation token TTL (not gated by EMAIL_SUPPORT — RS provisioning always needs this) */
     int invitation_token_ttl_seconds;  /* How long invitation tokens are valid (default 72 hours) */
@@ -119,6 +119,8 @@ typedef struct {
     /* Encryption */
     char *encryption_key;          /* Passphrase for encrypting sensitive data at rest (AES-256-GCM) */
     char *encryption_key_previous; /* --rekey only: the passphrase the data is sealed under now (NULL: unset) */
+    int secrets_in_file;           /* Whether the file itself gives an encryption key or db_password,
+                                      rather than the environment */
 
     /* Logging settings */
     LogLevel log_level;    /* Parsed log level enum (stored directly, no string) */
@@ -168,10 +170,8 @@ typedef struct {
 /*
  * Load configuration from file and environment variables
  *
- * Load order: config file → environment variables
- * Environment variables that override config:
- *   - AUTH_DB_TYPE: Database type ("sqlite" or "postgresql")
- *   - AUTH_DB_PASSWORD: PostgreSQL password
+ * Load order: config file → environment variables, which win (deployment/README.md lists
+ * them under "Configuration")
  *
  * Returns: Allocated config_t on success, NULL on failure
  */
@@ -183,9 +183,21 @@ config_t *config_load(const char *config_file);
  */
 int config_build_pg_connection_string(const config_t *config, char *out, size_t out_size);
 
+/*
+ * Take the secrets config_load read from the environment (the database password and
+ * both encryption keys, under their configured names) out of it, so that no command
+ * the server runs inherits them, or reads them from the server's /proc/<pid>/environ. Call it once they're read, before any thread starts:
+ * unsetenv isn't safe once other threads read the environment.
+ */
+void config_unset_secret_env(const config_t *config);
+
 /* The shortest password_min_length strict accepts: NIST SP 800-63B's minimum
    for a password a person chooses */
 #define STRICT_PASSWORD_MIN_LENGTH 8
+
+/* The fewest PBKDF2 iterations strict accepts for passwords: OWASP's figure for
+   PBKDF2-HMAC-SHA256. argon2id's iterations are passes over 64 MiB, and few suit it. */
+#define STRICT_PBKDF2_MIN_ITERATIONS 600000
 
 /* The highest password_min_length the server starts with. The same minimum applies to
    machine secrets, and a generated key secret is 32 random bytes in base64url, 43
@@ -193,12 +205,22 @@ int config_build_pg_connection_string(const config_t *config, char *out, size_t 
 #define PASSWORD_MIN_LENGTH_CAP 43
 
 /*
+ * config_check_password_hashing - pbkdf2-sha256 for passwords at fewer than
+ * STRICT_PBKDF2_MIN_ITERATIONS, which also stretch the encryption key when a
+ * database is made or re-keyed. A warning; with strict, an error.
+ *
+ * Returns: 0, or -1 if strict is set and the count is too low
+ */
+int config_check_password_hashing(const config_t *config);
+
+/*
  * config_check_weak_defaults - The shipped defaults fit only for trying the
  * server out: encryption_key left at customize_me, which anyone can read, and
- * password_min_length under STRICT_PASSWORD_MIN_LENGTH. Without strict, the key
- * is a warning and the length nothing; with strict, each is an error.
+ * password_min_length under STRICT_PASSWORD_MIN_LENGTH; and
+ * config_check_password_hashing. Without strict, the key is a warning and the
+ * length nothing; with strict, each is an error.
  *
- * Returns: 0, or -1 if strict is set and either is in use
+ * Returns: 0, or -1 if strict is set and any is in use
  */
 int config_check_weak_defaults(const config_t *config);
 

@@ -21,7 +21,8 @@
     <div class="page-container">
         <h1>Log In</h1>
 
-        <form id="loginForm">
+        <!-- login.js sends the form; without it, POST keeps the password out of the URL -->
+        <form id="loginForm" method="post">
             <div class="form-field">
                 <label for="id">ID</label>
                 <input type="text" id="id" name="id" placeholder="Email or Username" autocomplete="username" required>

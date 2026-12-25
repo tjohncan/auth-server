@@ -143,7 +143,8 @@ int str_url_encode(char *dst, size_t dst_size, const char *src);
  *   dst_size - Size of destination buffer
  *   src      - Source string to decode
  *
- * Returns: Number of bytes written (excluding null terminator), or -1 if buffer too small
+ * Returns: Number of bytes written (excluding null terminator), or -1 if the
+ * buffer is too small or src holds %00. dst is NUL-terminated either way.
  *
  * Example:
  *   char buf[256];

@@ -2,6 +2,8 @@
 #define DB_QUERIES_OAUTH_H
 
 #include "db/db.h"
+#include "db/queries/user.h"
+#include "crypto/signing_keys.h"
 #include <time.h>
 
 /*
@@ -26,6 +28,9 @@ typedef struct {
     int maximum_session_seconds;    /* Maximum session duration (-1 if NULL) */
     int secret_rotation_seconds;    /* Key max age (-1 if NULL) */
     int is_universal;               /* 1 if universal client, 0 otherwise */
+    /* The signing keys' stamps, read with it: what a request that looks up its client goes
+     * on to sign, or to check, needs one (signing_key_get_stamped) */
+    signing_key_stamp_t key_stamps[2];  /* by signing_key_type_t */
 } oauth_client_info_t;
 
 /*
@@ -196,7 +201,8 @@ int oauth_session_close(db_handle_t *db, const char *session_token);
  *   db         - Database handle
  *   session_id - The session's id, as oauth_session_get_by_token returned it
  *
- * Returns: 0 on success, -1 on error or not found
+ * Returns: 0 on success, and also when there's nothing to mark (the session closed, or has
+ *          completed MFA, since it was read), -1 on error
  */
 int oauth_session_set_mfa_completed(db_handle_t *db, const unsigned char *session_id);
 
@@ -214,8 +220,8 @@ int oauth_session_set_mfa_completed(db_handle_t *db, const unsigned char *sessio
  *   user_account_pin      - User PIN
  *   user_account_id       - User UUID (for logging)
  *   code                  - Pre-generated authorization code (random, base64url)
- *   code_challenge        - PKCE code challenge (optional for confidential, required for public)
- *   code_challenge_method - PKCE method: "S256" (NULL if no PKCE)
+ *   code_challenge        - PKCE code challenge (oauth_authorize requires one of every client)
+ *   code_challenge_method - PKCE method: "S256"
  *   ttl_seconds           - Code lifetime
  *   out_id                - Output: 16-byte authorization code UUID
  *
@@ -341,7 +347,8 @@ typedef struct {
  *   out_new_id   - Output: New refresh token UUID
  *
  * Returns: 0 on success (rotated),
- *          1 if already exchanged (replay attack detected),
+ *          1 if already exchanged (a replay; out_data holds only its chain's
+ *            origin_id and its client_pin, for the caller to check the client),
  *          2 if not found, expired or revoked,
  *          -1 on error
  */
@@ -366,7 +373,8 @@ int oauth_token_rotate_refresh(db_handle_t *db, const char *old_token,
  *   client_id     - Client UUID (16 bytes)
  *   client_key_id - Client key UUID (16 bytes, identifies which key)
  *   secret        - Client secret (plaintext, will be verified against hash)
- *   out_pin       - Output: Client PIN if authentication successful
+ *   out_client    - Output: The client, if authentication successful, as
+ *                   oauth_client_lookup reads it (NULL if the caller has it)
  *   out_key_pin   - Output: Client key PIN (for usage logging)
  *
  * Returns: 1 if authenticated, 0 if invalid credentials, -1 on error
@@ -375,7 +383,7 @@ int oauth_client_authenticate(db_handle_t *db,
                                const unsigned char *client_id,
                                const unsigned char *client_key_id,
                                const char *secret,
-                               long long *out_pin,
+                               oauth_client_info_t *out_client,
                                long long *out_key_pin);
 
 /*
@@ -402,6 +410,26 @@ int oauth_resolve_resource_server(db_handle_t *db, long long client_pin,
                                     const char *resource_address,
                                     long long *out_resource_server_pin,
                                     unsigned char *out_resource_server_id);
+
+/* Who a grant's tokens are for */
+typedef struct {
+    int user_active;                       /* the user account is there and active, with its ID: */
+    unsigned char user_account_id[16];
+    int user_linked;                       /* linked to the client, universal or not */
+    int resource_server_found;             /* oauth_resolve_resource_server's 0, with: */
+    long long resource_server_pin;
+    unsigned char resource_server_id[16];
+} oauth_grant_parties_t;
+
+/*
+ * What a code exchange or a refresh must know of its user and its resource server before
+ * it issues a token, in one query: three would each be a round trip on PostgreSQL. Each
+ * part is told apart, since the caller answers each with an error of its own.
+ *
+ * Returns: 0, or -1 on error
+ */
+int oauth_grant_parties(db_handle_t *db, long long client_pin, long long user_account_pin,
+                        const char *resource_address, oauth_grant_parties_t *out);
 
 /*
  * Authenticate resource server with secret
@@ -483,28 +511,30 @@ int oauth_introspect_token(db_handle_t *db,
                            long long *out_issued_at);
 
 /*
- * Check whether an access token is still active
+ * Whose access token this is, if it's live
  *
  * Access tokens are self-contained ES256 JWTs, so signature and expiry can be
  * verified offline. Two things cannot be: revocation, and whether what the token
  * stands on still holds (its client, user, resource server and the client's
  * organization still active, the client still linked to the resource server,
- * the user still linked to the client) — both live in the database. Endpoints
+ * the user still linked to the client) -- both live in the database. Endpoints
  * that accept a Bearer token (e.g. GET /userinfo) must consult this to honor
  * POST /revoke, replay-chain revocation, deactivation and unlinking; otherwise
  * such a token keeps working until exp.
  *
  * Applies the same liveness predicate as oauth_introspect_token(), but takes no
- * resource_server_pin — it answers only "is this token still valid at all", not
- * "is it valid for a given audience".
+ * resource_server_pin -- it answers only "is this token still valid at all", not
+ * "is it valid for a given audience". The user comes with the same query.
  *
  * Parameters:
  *   db    - Database handle
  *   token - Access token string (hashed internally for lookup)
+ *   out   - Output: the user, all zero for a client's own token, which has none
+ *           (NULL to ask only whether the token is live)
  *
- * Returns: 1 if active, 0 if revoked/expired/unknown/deactivated, -1 on error
+ * Returns: 1 if live, 0 if revoked/expired/unknown/deactivated, -1 on error
  */
-int oauth_access_token_is_active(db_handle_t *db, const char *token);
+int oauth_access_token_user(db_handle_t *db, const char *token, user_userinfo_t *out);
 
 /*
  * Revoke a single token (RFC 7009 Token Revocation)
@@ -541,9 +571,10 @@ int oauth_revoke_token(db_handle_t *db,
                        long long client_pin);
 
 /*
- * Revoke every grant a user holds for a client, as when the user disconnects an app:
- * each grant's refresh tokens and the access tokens issued from them (revoke_grant), in
- * one transaction.
+ * Revoke every grant a user holds for a client, as when the user disconnects an app, in
+ * one transaction: the user's unexchanged codes for it are spent, each grant's refresh
+ * tokens and the access tokens issued from them are revoked (revoke_grant), and so is a
+ * live access token no refresh token reached, a grant of its own.
  *
  * Returns: how many grants were revoked (0 if the user held none), or -1 on error
  */
@@ -615,7 +646,8 @@ typedef enum {
 
 /*
  * Log a key authentication event to the appropriate usage table.
- * Fire-and-forget: logs warning on failure, never propagates errors.
+ * Fire-and-forget: logs warning on failure, never propagates errors. Not inside a
+ * transaction: on PostgreSQL its commit doesn't wait for the disk (see there).
  * User-agent is truncated to 512 chars.
  */
 void log_key_usage(db_handle_t *db, key_usage_type_t type, long long key_pin,

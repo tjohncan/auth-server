@@ -29,8 +29,7 @@ static void cleanse_free(char *s) {
     }
 }
 
-/* Token sizes (before base64url encoding) */
-#define ACCESS_TOKEN_BYTES 32   /* 256 bits */
+/* Before base64url encoding */
 #define REFRESH_TOKEN_BYTES 32  /* 256 bits */
 
 /* Authorization code TTL (per OAuth2 spec: short-lived, 60-90 seconds) */
@@ -60,6 +59,18 @@ static int validate_pkce(const char *code_verifier,
 
     if (strcmp(code_challenge_method, "S256") != 0) {
         log_error("Unsupported PKCE method: %s (only S256 is accepted)", code_challenge_method);
+        return 0;
+    }
+
+    /* RFC 7636 4.1: 43 to 128 unreserved characters, which is what makes the challenge
+       hard to invert. The challenge travels in the front channel, so a client sending a
+       short or guessable verifier is refused here, as /authorize refuses a challenge that
+       isn't S256's, rather than left open without knowing it. */
+    size_t verifier_len = strlen(code_verifier);
+    if (verifier_len < 43 || verifier_len > 128 ||
+        strspn(code_verifier, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                              "0123456789-._~") != verifier_len) {
+        log_info("PKCE code_verifier isn't 43 to 128 unreserved characters (RFC 7636)");
         return 0;
     }
 
@@ -168,6 +179,7 @@ int oauth_authorize(db_handle_t *db,
                     const char *code_challenge,
                     const char *code_challenge_method,
                     const char *state,
+                    const char *refused,
                     const char *session_token,
                     long long document_pin,
                     int consent,
@@ -248,6 +260,13 @@ int oauth_authorize(db_handle_t *db,
         }
     }
 
+    /* Step 6b: A client of another grant has no use for a code: /token would refuse it
+       (RFC 6749 Section 4.1.2.1) */
+    if (strcmp(client.grant_type, "authorization_code") != 0) {
+        log_info("Client not configured for authorization_code grant");
+        return -10;
+    }
+
     /* Step 7: Verify user is linked to this client (skipped for universal clients) */
     if (!client.is_universal) {
         int link_rc = oauth_client_user_check(db, client.pin, session.user_account_pin);
@@ -267,7 +286,14 @@ int oauth_authorize(db_handle_t *db,
         }
     }
 
-    /* Step 8: Validate PKCE (OAuth 2.1 — required for all authorization_code clients) */
+    /* Step 8: The request itself: what the caller found wrong with it, then PKCE (OAuth 2.1
+       — required for all authorization_code clients). After the sign-in, not before: the
+       answer is a redirect, and a request broken on purpose would send anyone from this
+       server's address to any client's (RFC 9700 Section 4.11.2). */
+    if (refused) {
+        log_info("Authorization request refused: %s", refused);
+        return -1;
+    }
     if (!code_challenge || code_challenge[0] == '\0') {
         log_info("PKCE code_challenge required");
         return -1;
@@ -301,6 +327,7 @@ int oauth_authorize(db_handle_t *db,
             log_error("Failed to read the client's name for the consent page");
             return -7;
         }
+        out_response->user_account_pin = session.user_account_pin;
         return -8;
     }
     if (ask_user && consent < 0) {
@@ -313,7 +340,8 @@ int oauth_authorize(db_handle_t *db,
     signing_key_t *owned_key = NULL;
     const signing_key_t *auth_signing_key = auth_key;
     if (!auth_signing_key) {
-        if (signing_key_get_or_rotate(db, SIGNING_KEY_AUTH_REQUEST, &owned_key) != 0) {
+        if (signing_key_get_stamped(db, SIGNING_KEY_AUTH_REQUEST,
+                                    &client.key_stamps[SIGNING_KEY_AUTH_REQUEST], &owned_key) != 0) {
             log_error("Failed to get auth request signing key");
             return -7;
         }
@@ -507,27 +535,22 @@ static int issue_access_token(db_handle_t *db, const signing_key_t *signing_key,
 }
 
 int oauth_exchange_authorization_code(db_handle_t *db,
-                                       const unsigned char *client_id,
+                                       const oauth_client_info_t *client_row,
                                        const char *code,
                                        const char *redirect_uri,
                                        const char *code_verifier,
                                        const char *resource,
                                        oauth_token_response_t *out_response) {
-    if (!db || !client_id || !code || !redirect_uri || !out_response) {
+    if (!db || !client_row || !code || !redirect_uri || !out_response) {
         log_error("Invalid arguments to oauth_exchange_authorization_code");
         return -2;
     }
 
     memset(out_response, 0, sizeof(*out_response));
 
-    /* Step 1: Look up client */
-    oauth_client_info_t client;
-    int lookup = oauth_client_lookup(db, client_id, &client);
-    if (lookup != 0) {
-        if (lookup == -2) return -2;  /* logged */
-        log_info("Client not found");
-        return -1;
-    }
+    /* Step 1: The client, as the caller's authentication read it: active, in an active
+       organization. Reading it again would be the same row, one more query. */
+    oauth_client_info_t client = *client_row;
 
     /* Step 1b: Validate grant type */
     if (strcmp(client.grant_type, "authorization_code") != 0) {
@@ -537,7 +560,8 @@ int oauth_exchange_authorization_code(db_handle_t *db,
 
     /* Step 2: Decode and verify authorization code JWT (stateless) */
     signing_key_t *auth_signing_key = NULL;
-    if (signing_key_get_or_rotate(db, SIGNING_KEY_AUTH_REQUEST, &auth_signing_key) != 0) {
+    if (signing_key_get_stamped(db, SIGNING_KEY_AUTH_REQUEST,
+                                &client.key_stamps[SIGNING_KEY_AUTH_REQUEST], &auth_signing_key) != 0) {
         log_error("Failed to get auth request signing key");
         return -2;
     }
@@ -582,38 +606,10 @@ int oauth_exchange_authorization_code(db_handle_t *db,
         return -1;
     }
 
-    /* Step 6: Look up user_account_pin from user_account_id (UUID) for DB operations */
-    long long user_account_pin = 0;
-    const char *user_lookup_sql =
-        "SELECT pin FROM " TBL_USER_ACCOUNT " "
-        "WHERE id = " P"1 AND is_active = " BOOL_TRUE " "
-        "LIMIT 1";
-
-    db_stmt_t *user_stmt = NULL;
-    if (db_prepare(db, &user_stmt, user_lookup_sql) != 0) {
-        log_error("Failed to prepare user lookup statement");
-        return -2;
-    }
-
-    db_bind_blob(user_stmt, 1, auth_claims.user_account_id, 16);
-
-    int user_rc = db_step(user_stmt);
-    if (user_rc == DB_ROW) {
-        user_account_pin = db_column_int64(user_stmt, 0);
-        db_finalize(user_stmt);
-    } else {
-        db_finalize(user_stmt);
-        if (user_rc != DB_DONE) {
-            log_error("Failed to look up the code's user account");
-            return -2;
-        }
-        log_info("User account not found or inactive");
-        return -1;
-    }
-
-    /* Step 7: Get signing key for access token (before transaction) */
+    /* Step 6: Get signing key for access token (before transaction) */
     signing_key_t *signing_key = NULL;
-    if (signing_key_get_or_rotate(db, SIGNING_KEY_ACCESS_TOKEN, &signing_key) != 0) {
+    if (signing_key_get_stamped(db, SIGNING_KEY_ACCESS_TOKEN,
+                                &client.key_stamps[SIGNING_KEY_ACCESS_TOKEN], &signing_key) != 0) {
         log_error("Failed to get access token signing key");
         return -2;
     }
@@ -625,7 +621,7 @@ int oauth_exchange_authorization_code(db_handle_t *db,
         return -2;
     }
 
-    /* Step 8: Consume authorization code from DB (atomic, replay detection) */
+    /* Step 7: Consume authorization code from DB (atomic, replay detection) */
     /* The DB record was created at /authorize time with is_exchanged=FALSE */
     /* This atomically updates to is_exchanged=TRUE and returns the record data */
     oauth_auth_code_data_t db_code_data;
@@ -643,7 +639,11 @@ int oauth_exchange_authorization_code(db_handle_t *db,
             log_warn("Authorization code replay: revoked %d refresh, %d access tokens",
                      refresh_revoked, access_revoked);
         } else {
+            /* Answered as a fault, not a refusal: a client told its code is no good
+               drops it, and nothing would try the revocation again while the tokens
+               live. Told to try again, it brings the replay back, to be caught here */
             log_error("Failed to revoke token chain after authorization code replay");
+            return -2;
         }
 
         return 1;
@@ -660,6 +660,22 @@ int oauth_exchange_authorization_code(db_handle_t *db,
         return -2;
     }
 
+    /* Step 8: Look up the code's user, their link to the client, and the resource
+     * server the token is for (RFC 8707) */
+    oauth_grant_parties_t parties;
+    if (oauth_grant_parties(db, db_code_data.client_pin, db_code_data.user_account_pin,
+                            resource, &parties) != 0) {
+        signing_key_free(signing_key);
+        db_execute_trusted(db, "ROLLBACK");
+        return -2;  /* logged */
+    }
+    if (!parties.user_active) {
+        signing_key_free(signing_key);
+        db_execute_trusted(db, "ROLLBACK");
+        log_info("User account not found or inactive");
+        return -1;
+    }
+
     /* Step 9: Validate JWT claims match DB record (integrity check) */
     if (db_code_data.client_pin != client.pin) {
         signing_key_free(signing_key);
@@ -668,10 +684,10 @@ int oauth_exchange_authorization_code(db_handle_t *db,
         return -2;
     }
 
-    if (db_code_data.user_account_pin != user_account_pin) {
+    if (memcmp(parties.user_account_id, auth_claims.user_account_id, 16) != 0) {
         signing_key_free(signing_key);
         db_execute_trusted(db, "ROLLBACK");
-        log_error("User account PIN mismatch between JWT and DB record");
+        log_error("User account mismatch between JWT and DB record");
         return -2;
     }
 
@@ -679,42 +695,26 @@ int oauth_exchange_authorization_code(db_handle_t *db,
      * clients). /authorize checked when it issued the code, but an unlink in the
      * code's lifetime revokes what the pair holds, and a grant made after it
      * mustn't follow; refresh checks the same at every use. */
-    if (!client.is_universal) {
-        int link_rc = oauth_client_user_check(db, client.pin, user_account_pin);
-        if (link_rc < 0) {
-            signing_key_free(signing_key);
-            db_execute_trusted(db, "ROLLBACK");
-            log_error("Failed to check client_user link");
-            return -2;
-        }
-        if (link_rc == 0) {
-            signing_key_free(signing_key);
-            db_execute_trusted(db, "ROLLBACK");
-            log_info("User not linked to client: client=%s, user_pin=%lld",
-                     client.code_name, user_account_pin);
-            return -1;
-        }
-    }
-
-    /* Use JWT claims for token creation (cryptographically verified) */
-
-    /* Step 10: Resolve resource server (RFC 8707) */
-    long long resource_server_pin;
-    unsigned char resource_server_id[16];
-    int resolved = oauth_resolve_resource_server(db, client.pin, resource,
-                                                 &resource_server_pin, resource_server_id);
-    if (resolved != 0) {
+    if (!client.is_universal && !parties.user_linked) {
         signing_key_free(signing_key);
         db_execute_trusted(db, "ROLLBACK");
-        if (resolved < 0) return -2;  /* logged */
-        log_info("Failed to resolve resource server");
+        log_info("User not linked to client: client=%s, user_pin=%lld",
+                 client.code_name, db_code_data.user_account_pin);
+        return -1;
+    }
+
+    /* Step 10: A token needs a resource server to be for */
+    if (!parties.resource_server_found) {
+        signing_key_free(signing_key);
+        db_execute_trusted(db, "ROLLBACK");
+        log_info("No resource server for the token: the one named, or a single one linked");
         return -3;
     }
 
     /* Step 11: Issue the access token, descended from the code */
     int issue_rc = issue_access_token(db, signing_key, &client,
-                                      resource_server_pin, resource_server_id,
-                                      auth_claims.user_account_id, user_account_pin,
+                                      parties.resource_server_pin, parties.resource_server_id,
+                                      parties.user_account_id, db_code_data.user_account_pin,
                                       db_code_data.id, NULL,
                                       auth_claims.scope, out_response);
     signing_key_free(signing_key);
@@ -783,26 +783,21 @@ int oauth_exchange_authorization_code(db_handle_t *db,
 }
 
 int oauth_refresh_access_token(db_handle_t *db,
-                                const unsigned char *client_id,
+                                const oauth_client_info_t *client_row,
                                 const char *refresh_token,
                                 const char *scope,
                                 const char *resource,
                                 oauth_token_response_t *out_response) {
-    if (!db || !client_id || !refresh_token || !out_response) {
+    if (!db || !client_row || !refresh_token || !out_response) {
         log_error("Invalid arguments to oauth_refresh_access_token");
         return -2;
     }
 
     memset(out_response, 0, sizeof(*out_response));
 
-    /* Step 1: Look up client */
-    oauth_client_info_t client;
-    int lookup = oauth_client_lookup(db, client_id, &client);
-    if (lookup != 0) {
-        if (lookup == -2) return -2;  /* logged */
-        log_info("Client not found");
-        return -1;
-    }
+    /* Step 1: The client, as the caller's authentication read it (see
+       oauth_exchange_authorization_code) */
+    oauth_client_info_t client = *client_row;
 
     /* Check client issues refresh tokens */
     if (!client.issue_refresh_tokens) {
@@ -812,7 +807,8 @@ int oauth_refresh_access_token(db_handle_t *db,
 
     /* Step 2: Get signing key for access token (before transaction) */
     signing_key_t *signing_key = NULL;
-    if (signing_key_get_or_rotate(db, SIGNING_KEY_ACCESS_TOKEN, &signing_key) != 0) {
+    if (signing_key_get_stamped(db, SIGNING_KEY_ACCESS_TOKEN,
+                                &client.key_stamps[SIGNING_KEY_ACCESS_TOKEN], &signing_key) != 0) {
         log_error("Failed to get access token signing key");
         return -2;
     }
@@ -850,19 +846,29 @@ int oauth_refresh_access_token(db_handle_t *db,
                                                 &token_data, new_refresh_token_id);
 
     if (rotate_rc == 1) {
-        /* Replay attack detected */
         cleanse_free(new_refresh_token);
         signing_key_free(signing_key);
         db_execute_trusted(db, "ROLLBACK");
 
-        /* Revoke all tokens in the rotation chain */
+        /* Another client's exchanged token is refused as at Step 6, and its grant
+           left alone: only the client it was issued to can replay it. Otherwise a
+           rotated token from a confidential client's logs or backups, sent under any
+           public client's ID with no secret, would end that client's grant. */
+        if (token_data.client_pin != client.pin) {
+            log_warn("Client PIN mismatch in an exchanged refresh token");
+            return -1;
+        }
+
+        /* Replay attack detected: revoke all tokens in the rotation chain */
         int refresh_revoked = 0, access_revoked = 0;
         if (oauth_revoke_token_chain(db, token_data.origin_id, 0,
                                       &refresh_revoked, &access_revoked) == 0) {
             log_warn("Refresh token replay: revoked %d refresh, %d access tokens",
                      refresh_revoked, access_revoked);
         } else {
+            /* Answered as a fault, as for a code (oauth_exchange_authorization_code) */
             log_error("Failed to revoke token chain after refresh token replay");
+            return -2;
         }
 
         return 1;
@@ -889,24 +895,23 @@ int oauth_refresh_access_token(db_handle_t *db,
         return -1;
     }
 
-    /* Step 6b: Verify user is linked to this client (skipped for universal clients) */
-    if (!client.is_universal) {
-        int link_rc = oauth_client_user_check(db, client.pin, token_data.user_account_pin);
-        if (link_rc < 0) {
-            cleanse_free(new_refresh_token);
-            signing_key_free(signing_key);
-            db_execute_trusted(db, "ROLLBACK");
-            log_error("Failed to check client_user link");
-            return -2;
-        }
-        if (link_rc == 0) {
-            cleanse_free(new_refresh_token);
-            signing_key_free(signing_key);
-            db_execute_trusted(db, "ROLLBACK");
-            log_info("User not linked to client: client=%s, user_pin=%lld",
-                     client.code_name, token_data.user_account_pin);
-            return -1;
-        }
+    /* Step 6b: Look up the token's user, their link to the client, and the resource
+     * server the access token is for (RFC 8707). The link is one a universal client
+     * doesn't need. */
+    oauth_grant_parties_t parties;
+    if (oauth_grant_parties(db, client.pin, token_data.user_account_pin, resource, &parties) != 0) {
+        cleanse_free(new_refresh_token);
+        signing_key_free(signing_key);
+        db_execute_trusted(db, "ROLLBACK");
+        return -2;  /* logged */
+    }
+    if (!client.is_universal && !parties.user_linked) {
+        cleanse_free(new_refresh_token);
+        signing_key_free(signing_key);
+        db_execute_trusted(db, "ROLLBACK");
+        log_info("User not linked to client: client=%s, user_pin=%lld",
+                 client.code_name, token_data.user_account_pin);
+        return -1;
     }
 
     /* Step 7: Validate scope (if requested, must be subset of original) */
@@ -923,69 +928,26 @@ int oauth_refresh_access_token(db_handle_t *db,
         log_debug("Downscoped from '%s' to '%s'", token_data.scopes, scope);
     }
 
-    /* Step 8: Resolve resource server (RFC 8707) */
-    long long resource_server_pin;
-    unsigned char resource_server_id[16];
-    int resolved = oauth_resolve_resource_server(db, client.pin, resource,
-                                                 &resource_server_pin, resource_server_id);
-    if (resolved != 0) {
+    /* Step 8: A token needs a resource server to be for, and a user still active */
+    if (!parties.resource_server_found) {
         cleanse_free(new_refresh_token);
         signing_key_free(signing_key);
         db_execute_trusted(db, "ROLLBACK");
-        if (resolved < 0) return -2;  /* logged */
-        log_info("Failed to resolve resource server");
+        log_info("No resource server for the token: the one named, or a single one linked");
         return -3;
     }
-
-    /* Step 8b: Look up user UUID and verify still active */
-    unsigned char user_account_id[16];
-    const char *user_lookup_sql =
-        "SELECT id FROM " TBL_USER_ACCOUNT " "
-        "WHERE pin = " P"1 AND is_active = " BOOL_TRUE " "
-        "LIMIT 1";
-
-    db_stmt_t *user_stmt = NULL;
-    if (db_prepare(db, &user_stmt, user_lookup_sql) != 0) {
+    if (!parties.user_active) {
         cleanse_free(new_refresh_token);
         signing_key_free(signing_key);
         db_execute_trusted(db, "ROLLBACK");
-        log_error("Failed to prepare user lookup statement");
-        return -2;
-    }
-
-    db_bind_int64(user_stmt, 1, token_data.user_account_pin);
-
-    int user_rc = db_step(user_stmt);
-    if (user_rc == DB_ROW) {
-        const unsigned char *id_blob = db_column_blob(user_stmt, 0);
-        int id_blob_len = db_column_bytes(user_stmt, 0);
-        if (id_blob_len != 16) {
-            log_error("Invalid user account ID length: %d", id_blob_len);
-            db_finalize(user_stmt);
-            cleanse_free(new_refresh_token);
-            signing_key_free(signing_key);
-            db_execute_trusted(db, "ROLLBACK");
-            return -2;
-        }
-        memcpy(user_account_id, id_blob, 16);
-        db_finalize(user_stmt);
-    } else {
-        db_finalize(user_stmt);
-        cleanse_free(new_refresh_token);
-        signing_key_free(signing_key);
-        db_execute_trusted(db, "ROLLBACK");
-        if (user_rc != DB_DONE) {
-            log_error("Failed to look up the refresh token's user account");
-            return -2;
-        }
         log_info("User account not found or inactive");
         return -1;
     }
 
     /* Step 9: Issue the access token, descended from the new refresh token */
     int issue_rc = issue_access_token(db, signing_key, &client,
-                                      resource_server_pin, resource_server_id,
-                                      user_account_id, token_data.user_account_pin,
+                                      parties.resource_server_pin, parties.resource_server_id,
+                                      parties.user_account_id, token_data.user_account_pin,
                                       NULL, new_refresh_token_id,
                                       final_scope, out_response);
     signing_key_free(signing_key);
@@ -1037,10 +999,10 @@ int oauth_client_credentials(db_handle_t *db,
     memset(out_response, 0, sizeof(*out_response));
 
     /* Step 1: Authenticate client */
-    long long client_pin;
+    oauth_client_info_t client;
     long long key_pin = 0;
     int auth_result = oauth_client_authenticate(db, client_id, client_key_id,
-                                                 client_secret, &client_pin, &key_pin);
+                                                 client_secret, &client, &key_pin);
 
     if (auth_result != 1) {
         if (auth_result < 0) return -2;  /* logged */
@@ -1051,14 +1013,7 @@ int oauth_client_credentials(db_handle_t *db,
     log_key_usage(db, KEY_USAGE_CLIENT, key_pin, "client_credentials",
                   source_ip, user_agent);
 
-    /* Step 2: Look up client to validate grant type */
-    oauth_client_info_t client;
-    if (oauth_client_lookup(db, client_id, &client) != 0) {
-        log_error("Client not found after successful authentication");
-        return -2;
-    }
-
-    /* Validate grant type is client_credentials */
+    /* Step 2: Validate grant type is client_credentials */
     if (strcmp(client.grant_type, "client_credentials") != 0) {
         log_info("Client not configured for client_credentials grant");
         return -5;
@@ -1083,7 +1038,8 @@ int oauth_client_credentials(db_handle_t *db,
 
     /* Step 4: Get signing key for access token JWT */
     signing_key_t *signing_key = NULL;
-    if (signing_key_get_or_rotate(db, SIGNING_KEY_ACCESS_TOKEN, &signing_key) != 0) {
+    if (signing_key_get_stamped(db, SIGNING_KEY_ACCESS_TOKEN,
+                                &client.key_stamps[SIGNING_KEY_ACCESS_TOKEN], &signing_key) != 0) {
         log_error("Failed to get access token signing key");
         return -2;
     }

@@ -34,7 +34,8 @@
  *   out_qr_url       - Output buffer for otpauth:// URL
  *   qr_url_size      - Size of out_qr_url buffer
  *
- * Returns: 0 on success, -1 on error
+ * Returns: 0 on success, 1 if the account has USER_MFA_METHODS_MAX methods already,
+ *          -1 on error
  */
 int mfa_totp_setup(db_handle_t *db,
                    long long user_account_pin,
@@ -104,13 +105,15 @@ int mfa_verify(db_handle_t *db,
  *   user_account_pin - User attempting recovery
  *   session_id       - The session a valid code completes MFA on (16 bytes)
  *   recovery_code    - Plaintext recovery code
+ *   source_ip        - The client's address, kept with a code it used (NULL if not known)
  *
  * Returns: 1 if valid, 0 if invalid, -1 on error (the code stays unused)
  */
 int mfa_recover(db_handle_t *db,
                 long long user_account_pin,
                 const unsigned char *session_id,
-                const char *recovery_code);
+                const char *recovery_code,
+                const char *source_ip);
 
 /*
  * Delete MFA method

@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 /*
  * Common response helpers for handlers
@@ -12,7 +13,10 @@
 
 HttpResponse *require_content_type(const HttpRequest *req, const char *expected) {
     const char *ct = http_request_get_header(req, "Content-Type");
-    if (!ct || strncmp(ct, expected, strlen(expected)) != 0) {
+    size_t len = strlen(expected);
+    /* A media type has no case (RFC 9110 Section 8.3.1), and ends here: with parameters
+       (";"), or not. application/jsonp isn't application/json. */
+    if (!ct || strncasecmp(ct, expected, len) != 0 || (ct[len] && !strchr("; \t", ct[len]))) {
         return response_json_error(415, "Unsupported Media Type");
     }
     return NULL;

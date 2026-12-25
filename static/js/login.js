@@ -4,6 +4,15 @@ function escapeHtml(text) {
     return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+/* A reply's JSON. A refusal that has none is a proxy's own page, at one of its limits or
+   with the server away, so say what to do about either */
+async function replyOf(response) {
+    if (response.ok) return response.json();
+    return response.json().catch(() => ({
+        error: 'Too many attempts from your network, or the server is busy. Wait a minute and try again.'
+    }));
+}
+
 // Parse ?return= parameter from URL (validated to prevent open redirect)
 function getReturnUrl() {
     const params = new URLSearchParams(window.location.search);
@@ -78,7 +87,7 @@ document.getElementById('loginForm').addEventListener('submit', async (e) => {
             body: JSON.stringify({ username, password })
         });
 
-        const data = await response.json();
+        const data = await replyOf(response);
 
         if (response.ok) {
             if (data.mfa_required && data.mfa_methods && data.mfa_methods.length > 0) {
@@ -119,28 +128,21 @@ function showMfaStep(methods) {
 
         let codeInput;
         if (useRecoveryCode) {
-            /* Recovery code: masked input showing last 4 chars when length > 16 */
+            /* Plain, so any keyboard, input method, autofill or paste works. A code works
+               once, so showing it as it's typed gives little away */
             codeInput = `
                 <div class="form-field">
                     <label for="recoveryCode">Recovery Code</label>
                     <input type="text" id="recoveryCode" name="recoveryCode" placeholder="20-character recovery code"
-                           maxlength="20" inputmode="text" autocomplete="off"
+                           autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"
                            class="recovery-input" required>
                 </div>
             `;
         } else {
-            /* TOTP: 6 digit boxes */
             codeInput = `
                 <div class="form-field">
                     <label class="text-center">Authenticator Code</label>
-                    <div class="totp-container">
-                        <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="0" required>
-                        <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="1" required>
-                        <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="2" required>
-                        <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="3" required>
-                        <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="4" required>
-                        <input type="text" class="totp-digit" maxlength="1" inputmode="numeric" data-index="5" required>
-                    </div>
+                    ${totpBoxes()}
                 </div>
             `;
         }
@@ -166,55 +168,7 @@ function showMfaStep(methods) {
         if (!useRecoveryCode) {
             setupDigitInputs(document.querySelectorAll('.totp-digit'));
         } else {
-            /* Setup recovery code input with custom masking */
-            const recoveryInput = document.getElementById('recoveryCode');
-            let realValue = '';
-
-            const updateDisplay = (cursorPos) => {
-                let maskedDisplay;
-                if (realValue.length <= 16) {
-                    maskedDisplay = '\u2022'.repeat(realValue.length);
-                } else {
-                    maskedDisplay = '\u2022'.repeat(16) + realValue.slice(16);
-                }
-                recoveryInput.value = maskedDisplay;
-                recoveryInput.setSelectionRange(cursorPos, cursorPos);
-            };
-
-            recoveryInput.addEventListener('beforeinput', (e) => {
-                e.preventDefault();
-                const start = e.target.selectionStart;
-                const end = e.target.selectionEnd;
-
-                if (e.inputType === 'insertText' || e.inputType === 'insertFromPaste') {
-                    const text = e.data || (e.dataTransfer && e.dataTransfer.getData('text/plain')) || '';
-                    if (realValue.length + text.length - (end - start) <= 20) {
-                        realValue = realValue.slice(0, start) + text + realValue.slice(end);
-                        updateDisplay(start + text.length);
-                    }
-                } else if (e.inputType === 'deleteContentBackward') {
-                    if (start === end && start > 0) {
-                        realValue = realValue.slice(0, start - 1) + realValue.slice(start);
-                        updateDisplay(start - 1);
-                    } else if (start !== end) {
-                        realValue = realValue.slice(0, start) + realValue.slice(end);
-                        updateDisplay(start);
-                    }
-                } else if (e.inputType === 'deleteContentForward') {
-                    if (start === end && start < realValue.length) {
-                        realValue = realValue.slice(0, start) + realValue.slice(start + 1);
-                        updateDisplay(start);
-                    } else if (start !== end) {
-                        realValue = realValue.slice(0, start) + realValue.slice(end);
-                        updateDisplay(start);
-                    }
-                }
-            });
-
-            /* Store real value accessor for form submission */
-            recoveryInput.getRealValue = () => realValue;
-
-            recoveryInput.focus();
+            document.getElementById('recoveryCode').focus();
         }
     }
 
@@ -228,8 +182,8 @@ function showMfaStep(methods) {
         /* Collect code from inputs */
         let code;
         if (useRecoveryCode) {
-            const recoveryInput = document.getElementById('recoveryCode');
-            code = recoveryInput.getRealValue ? recoveryInput.getRealValue() : recoveryInput.value.trim();
+            /* Copied with the space or line end around it */
+            code = document.getElementById('recoveryCode').value.trim();
         } else {
             /* Collect from 6 digit boxes */
             const digitInputs = document.querySelectorAll('.totp-digit');
@@ -257,7 +211,7 @@ function showMfaStep(methods) {
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ recovery_code: code })
                 });
-                data = await res.json();
+                data = await replyOf(res);
             } else {
                 const methodId = methods.length > 1
                     ? document.getElementById('mfaMethod').value
@@ -267,7 +221,7 @@ function showMfaStep(methods) {
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ method_id: methodId, code })
                 });
-                data = await res.json();
+                data = await replyOf(res);
             }
 
             if (res.ok && data.valid) {

@@ -93,6 +93,12 @@ HttpResponse *mfa_totp_setup_handler(const HttpRequest *req) {
     if (rc != 0) {
         OPENSSL_cleanse(secret, sizeof(secret));
         OPENSSL_cleanse(qr_url, sizeof(qr_url));
+        if (rc == 1) {
+            char most[96];
+            snprintf(most, sizeof(most), "An account has %d MFA methods at most: remove one first",
+                     USER_MFA_METHODS_MAX);
+            return response_json_error(409, most);
+        }
         return response_json_error(500, "Failed to set up MFA");
     }
 
@@ -287,7 +293,7 @@ HttpResponse *mfa_verify_handler(const HttpRequest *req) {
 
     /* Verify TOTP code */
     int result = mfa_verify(db, session.user_account_pin, method_id, code,
-                            http_request_get_client_ip(req, NULL),
+                            http_request_get_client_ip(req),
                             http_request_get_user_agent(req));
     OPENSSL_cleanse(code, strlen(code));
     free(code);
@@ -351,7 +357,8 @@ HttpResponse *mfa_recover_handler(const HttpRequest *req) {
     }
 
     /* Verify recovery code: a valid one also completes MFA on this session */
-    int result = mfa_recover(db, session.user_account_pin, session.id, recovery_code);
+    int result = mfa_recover(db, session.user_account_pin, session.id, recovery_code,
+                             http_request_get_client_ip(req));
     OPENSSL_cleanse(recovery_code, strlen(recovery_code));
     free(recovery_code);
 
@@ -376,7 +383,7 @@ HttpResponse *mfa_recover_handler(const HttpRequest *req) {
  * Response:
  *   200 OK
  *   {"methods":[{"id":"<32hex>","type":"TOTP","display_name":"My Phone",
- *                "is_confirmed":true,"confirmed_at":"2024-01-01T00:00:00Z"},...]}
+ *                "is_confirmed":true,"confirmed_at":"2024-01-01 00:00:00"},...]}
  */
 HttpResponse *mfa_list_methods_handler(const HttpRequest *req) {
 

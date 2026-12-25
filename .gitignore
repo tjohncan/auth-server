@@ -19,6 +19,8 @@ deployment/email/send-email.sh
 
 # Build artifacts
 *.o
+.build-flags
+.build-flags-vendor
 auth-server
 test-str
 test-http

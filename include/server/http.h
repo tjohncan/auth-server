@@ -55,8 +55,9 @@ typedef struct {
     size_t body_length;     /* Length of body in bytes */
 
     char remote_ip[46];     /* Client socket IP (INET6_ADDRSTRLEN = 46) for localhost validation */
-    int admin_listener;     /* Arrived on the loopback-only admin listener (admin_port), not
-                               the public one: the only way to the localhost-only endpoints */
+    int admin_listener;     /* Arrived on the admin listener (admin_socket, a Unix socket, or
+                               admin_port, on loopback), not the public one: the only way to
+                               the localhost-only endpoints */
 
     /* Internal: points to original buffer (for zero-copy parsing) */
     char *_raw_buffer;      /* DO NOT FREE - this is caller's memory */
@@ -149,12 +150,11 @@ int http_set_client_ip_header(const char *name);
  *
  * Parameters:
  *   req       - Parsed HTTP request
- *   socket_ip - Returned when the header is absent, or holds something that
- *               isn't an IPv4 or IPv6 address (every caller passes NULL)
  *
- * Returns: Client IP string (thread-local or header value, don't free)
+ * Returns: Client IP string (thread-local or header value, don't free), or NULL
+ * when the header is absent or holds something that isn't an IPv4 or IPv6 address
  */
-const char *http_request_get_client_ip(const HttpRequest *req, const char *socket_ip);
+const char *http_request_get_client_ip(const HttpRequest *req);
 
 /*
  * http_request_get_user_agent - The User-Agent header, fit for storing: at most
@@ -227,7 +227,16 @@ typedef struct {
 } HttpResponse;
 
 /*
- * http_response_new - Create a new response
+ * The Content-Security-Policy every response carries: the pages' own <meta> policy,
+ * plus frame-ancestors, which browsers ignore in a <meta> tag
+ */
+#define HTTP_RESPONSE_CSP "default-src 'none'; script-src 'self'; style-src 'self'; " \
+    "img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; " \
+    "frame-ancestors 'self'; manifest-src 'self'; base-uri 'self';"
+
+/*
+ * http_response_new - Create a new response, with the server's security headers:
+ * X-Content-Type-Options, X-Frame-Options and HTTP_RESPONSE_CSP
  *
  * Caller must free with http_response_free().
  *

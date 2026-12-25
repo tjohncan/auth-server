@@ -35,11 +35,11 @@ int user_username_exists(db_handle_t *db, const char *username);
 int user_email_exists(db_handle_t *db, const char *email, long long user_account_pin);
 
 /*
- * Check if user exists by ID
+ * Check if user exists by ID: an active one, or with active_only 0 one in any state
  *
  * Returns: 1 if exists, 0 if not exists, -1 on error
  */
-int user_id_exists(db_handle_t *db, const unsigned char *user_id);
+int user_id_exists(db_handle_t *db, const unsigned char *user_id, int active_only);
 
 /*
  * Look up user ID by username
@@ -47,11 +47,13 @@ int user_id_exists(db_handle_t *db, const unsigned char *user_id);
  * Parameters:
  *   db         - Database handle
  *   username   - Username to look up
+ *   active_only - 1 for an active account only; 0 for one in any state, as taking an
+ *                 org admin away needs (a deactivated account keeps its grants)
  *   out_user_id - Output: 16-byte UUID of user
  *
- * Returns: 0 on success, 1 if no active user has the name, -1 on error
+ * Returns: 0 on success, 1 if no such user has the name, -1 on error
  */
-int user_lookup_id_by_username(db_handle_t *db, const char *username,
+int user_lookup_id_by_username(db_handle_t *db, const char *username, int active_only,
                                 unsigned char *out_user_id);
 
 /*
@@ -89,27 +91,30 @@ int user_create(db_handle_t *db, const char *username,
  *   password - Plaintext password to verify
  *   out_pin  - Output: User PIN (optional, can be NULL)
  *   out_id   - Output: User ID (16-byte UUID, optional, can be NULL)
+ *   out_require_mfa - Output: whether the user requires a second factor
+ *                     (optional, can be NULL)
  *
- * Returns: 1 if password valid (and sets out_pin/out_id if provided),
+ * Returns: 1 if password valid (and sets each output if provided),
  *          0 if invalid,
  *          -1 on error
  */
 int user_verify_password(db_handle_t *db, const char *username,
                          const char *password, long long *out_pin,
-                         unsigned char *out_id);
+                         unsigned char *out_id, int *out_require_mfa);
 
 /*
  * Verify user password by verified email
  *
  * Looks up user by verified email address and verifies password hash.
- * Same semantics as user_verify_password. In every build: without email
- * support, accepting an invitation is what verifies an address.
+ * Same semantics as user_verify_password. In every build, though only a link
+ * that reached the mailbox verifies an address: a server that can't email
+ * verifies none.
  *
  * Returns: 1 if password valid, 0 if invalid, -1 on error
  */
 int user_verify_password_by_email(db_handle_t *db, const char *email,
                                    const char *password, long long *out_pin,
-                                   unsigned char *out_id);
+                                   unsigned char *out_id, int *out_require_mfa);
 
 /*
  * Make user an admin of organization
@@ -125,6 +130,34 @@ int user_verify_password_by_email(db_handle_t *db, const char *email,
  */
 int user_make_org_admin(db_handle_t *db, const unsigned char *user_id,
                         const char *org_code_name);
+
+/*
+ * Take a user's admin of an organization away: the operator's, on the admin
+ * listener. Every org-admin check reads the grant, so it ends with the user's next
+ * request.
+ *
+ * Returns: 0 removed, 1 the user wasn't its admin, -1 on error
+ */
+int user_remove_org_admin(db_handle_t *db, const unsigned char *user_id,
+                          const char *org_code_name);
+
+/* An organization's admin, as GET /api/admin/org-admins lists one */
+typedef struct {
+    unsigned char user_id[16];
+    char username[256];  /* "" for an account without one */
+    int is_active;
+} org_admin_t;
+
+/*
+ * An organization's admins, oldest grant first, at most max of them.
+ *
+ * out       - Output: the admins (the caller frees it), NULL if none
+ * out_total - Output: how many it has in all
+ *
+ * Returns: 0 on success, -1 on error
+ */
+int user_list_org_admins(db_handle_t *db, const char *org_code_name, int max,
+                         org_admin_t **out, int *out_count, int *out_total);
 
 /*
  * Management UI Setup Info
@@ -144,12 +177,15 @@ typedef struct {
  * Get management UI setups for user
  *
  * Returns valid management UI configurations that:
- * - User has client access for (via client_user table or client.is_universal)
+ * - Are open to the user: the client is universal, or the user is linked to it
+ *   (client_user) and administers its organization. Linking takes only a resource
+ *   server's key, so a link alone would let any organization add its own to anyone's
  * - Have active org, client, and resource server
  * - Client redirect_uri matches the provided callback URL (exact match)
  * - Resource server address matches the provided API URL (exact match)
  *
- * Results ordered by: org_code_name ASC, client_code_name ASC (stable pagination)
+ * Results ordered by: universal clients first, then org_code_name ASC,
+ * client_code_name ASC (stable pagination)
  *
  * Parameters:
  *   db                - Database handle
@@ -193,29 +229,13 @@ typedef struct {
 int user_get_profile(db_handle_t *db, long long user_account_pin,
                      user_profile_t *out_profile);
 
-/* OpenID Connect UserInfo data structure */
+/* What /userinfo says of a user (oauth_access_token_user) */
 typedef struct {
-    unsigned char user_id[16];   /* User UUID */
-    char username[256];          /* Decrypted username */
-    char email[256];             /* Decrypted primary email (empty if none) */
-    int email_verified;          /* 1 if primary email is verified */
+    unsigned char user_id[16];   /* User UUID; all zero for a token with no user */
+    char username[256];          /* Decrypted username (empty if none) */
+    char email[256];             /* Decrypted primary email, if it's verified (else empty) */
+    int email_verified;          /* 1 if there is one */
 } user_userinfo_t;
-
-/*
- * Get UserInfo by user UUID (for OIDC /userinfo endpoint)
- *
- * Looks up user by UUID, returns username and primary email.
- * Used when authenticating via Bearer token (JWT sub claim).
- *
- * Parameters:
- *   db       - Database handle
- *   user_id  - User UUID (16 bytes)
- *   out      - Output: UserInfo data
- *
- * Returns: 0 on success, 1 if the user isn't found or isn't active, -1 on error
- */
-int user_get_userinfo_by_id(db_handle_t *db, const unsigned char *user_id,
-                            user_userinfo_t *out);
 
 /* User email data structure */
 typedef struct {
@@ -252,13 +272,32 @@ int user_get_emails(db_handle_t *db, long long user_account_pin,
 /*
  * Add email to user account
  *
- * Inserts a new unverified, non-primary email.
+ * Inserts a new unverified, non-primary email, up to USER_EMAILS_MAX of them. Nothing
+ * else limits what a user adds or takes unverified ones away, and the console shows one
+ * page of this many.
  * Caller should check user_email_exists() first.
  *
- * Returns: 0 on success, -1 on error
+ * Returns: 0 on success, 1 if the account has its most already, -1 on error
  */
+#define USER_EMAILS_MAX 20
 int user_add_email(db_handle_t *db, long long user_account_pin,
                    const char *email);
+
+/*
+ * Whether this account's address, still unverified, was sent a verification email in
+ * the last hour. The caps on those (five an hour per account, across its addresses, and
+ * per address, across accounts) count the links the addresses hold, which go with an
+ * address removed, so the user's own removal waits out the hour
+ * (DELETE /api/user/emails).
+ *
+ * Never for a verified address: it takes password-reset links, so an owner has to be
+ * able to remove one an intruder added, at once. The caps lose nothing they're for by it:
+ * whoever verified it reads that mailbox.
+ *
+ * Returns: 1 if one was, 0 if not, or the address is verified, -1 on error
+ */
+int user_email_verification_sent_recently(db_handle_t *db, long long user_account_pin,
+                                          const char *email);
 
 /*
  * Delete email from user account (idempotent), with its verification and
@@ -331,6 +370,10 @@ int user_set_primary_email(db_handle_t *db, long long user_account_pin,
  * against the user's daily MFA cap. Someone who had only the old password keeps
  * nothing. A reset and the operator's set-password do the same.
  *
+ * The account's reset links and invitations still outstanding are voided with it,
+ * since any of them could set another password over this one. Every path that
+ * sets a password does that: a reset, an invitation, the operator's set-password.
+ *
  * Revisit if: account-takeover recovery becomes a first-class goal. The shape is
  * then not "close everything" but "close everything except the caller's own
  * session" — the requesting cookie identifies the session to spare, evicting the
@@ -384,8 +427,9 @@ int user_change_username(db_handle_t *db, long long user_account_pin,
  *
  * Generates a random token and inserts into email_verification_token via
  * INSERT-SELECT (resolves user_email.pin internally from natural keys).
- * Rate-limited: fails if >= 5 active (unexpired, unused, unrevoked) tokens
- * exist for this email.
+ * Rate-limited: fails once the account has been issued five links in the hour, across
+ * its addresses, or the address has, across accounts, used or not. An address already
+ * verified gets none.
  *
  * Parameters:
  *   db                - Database handle
@@ -394,17 +438,21 @@ int user_change_username(db_handle_t *db, long long user_account_pin,
  *   ttl_seconds       - Token lifetime in seconds
  *   source_ip         - Client IP for audit trail (can be NULL)
  *   out_token         - Output: token string (caller-provided buffer, >= 44 bytes)
+ *   out_email         - Output: the address as the account has it, for the link to go
+ *                       to: email finds it whatever its case
  *
  * Returns: 0 on success (token created),
- *          1 on failure (rate limited or email not found),
+ *          1 on failure (rate limited, email not found, or verified already),
  *          -1 on error
  */
+#define USER_EMAIL_SIZE 256
 int user_create_email_verification_token(db_handle_t *db,
                                           long long user_account_pin,
                                           const char *email,
                                           int ttl_seconds,
                                           const char *source_ip,
-                                          char *out_token);
+                                          char *out_token,
+                                          char out_email[USER_EMAIL_SIZE]);
 
 /* Verification result data (returned by lookup/verify token functions) */
 typedef struct {
@@ -455,13 +503,14 @@ int user_verify_email_token(db_handle_t *db, const char *token,
  *
  * Looks up user by verified email, generates token, inserts into
  * password_reset_token. Rate-limited: fails if >= 5 tokens issued
- * in last hour for this user.
+ * in last hour for this user. out_email is the address as the account has it, for the
+ * link to go to.
  *
  * Returns: 0 on success, 1 on failure (not found/rate limited), -1 on error
  */
 int user_create_password_reset_token(db_handle_t *db, const char *email,
                                       int ttl_seconds, const char *source_ip,
-                                      char *out_token);
+                                      char *out_token, char out_email[USER_EMAIL_SIZE]);
 
 /*
  * Look up password reset token (read-only)
@@ -480,7 +529,9 @@ int user_lookup_password_reset_token(db_handle_t *db, const char *token);
  * one transaction marks the token used and sets the password. Both statements
  * re-check (the token, then the account), so a token used, revoked or expired
  * since the first check, or an account deactivated since, is refused and nothing
- * is written. Sessions waiting on MFA close with it, as for user_change_password.
+ * is written. Sessions waiting on MFA close with it, as for user_change_password,
+ * and the account's other reset links and its invitations still outstanding are
+ * voided, since any of them could set another password over this one.
  *
  * Returns: 0 on success, 1 if token invalid/expired/used/revoked or the account
  *          inactive, -1 on error, -2 if password below minimum length
@@ -496,12 +547,14 @@ int user_consume_password_reset_token(db_handle_t *db, const char *token,
  *
  * Parameters:
  *   return_to  - OAuth authorize query string to redirect after login (can be NULL)
+ *   out_email  - Output: the address as the account has it, for the link to go to
  *
  * Returns: 0 on success, 1 on failure (not found/not allowed/rate limited), -1 on error
  */
 int user_create_passwordless_login_token(db_handle_t *db, const char *email,
                                           int ttl_seconds, const char *source_ip,
-                                          const char *return_to, char *out_token);
+                                          const char *return_to, char *out_token,
+                                          char out_email[USER_EMAIL_SIZE]);
 
 /* Passwordless login lookup result */
 typedef struct {
@@ -523,19 +576,23 @@ int user_lookup_passwordless_login_token(db_handle_t *db, const char *token,
 /*
  * Consume passwordless login token
  *
- * Transaction: validate token, mark used, return user identity for session creation.
+ * Validates the token, then in one transaction marks it used and creates the
+ * session it signs in, so a fault storing the session leaves the link to try again.
  *
  * Parameters:
- *   out_user_pin  - Output: user account PIN
- *   out_user_id   - Output: user UUID (16 bytes)
+ *   session_token - The session's token, pre-generated (oauth_session_create)
+ *   source_ip     - Client IP address (optional, can be NULL)
+ *   user_agent    - Browser user agent (optional, can be NULL)
+ *   session_ttl_seconds - Session lifetime in seconds
  *   out_return_to - Output: return_to query string (caller-provided buffer, can be empty)
  *   return_to_size - Size of out_return_to buffer
  *
  * Returns: 0 on success, 1 if token invalid/expired/used, -1 on error
  */
 int user_consume_passwordless_login_token(db_handle_t *db, const char *token,
-                                           long long *out_user_pin,
-                                           unsigned char *out_user_id,
+                                           const char *session_token,
+                                           const char *source_ip, const char *user_agent,
+                                           int session_ttl_seconds,
                                            char *out_return_to, size_t return_to_size);
 
 /*
@@ -564,25 +621,40 @@ typedef struct {
 } invitation_token_lookup_t;
 
 /*
+ * Whether an address has had five invitations mailed to it in the last hour,
+ * whichever accounts they were for: provisioning makes no account for it then
+ * (user_create_invitation_token would refuse the account its invitation).
+ *
+ * Returns: 1 if it has, 0 if not, -1 on error
+ */
+int user_address_invitations_capped(db_handle_t *db, const char *email);
+
+/*
  * Create invitation token
  *
  * For a new account, or one still pending invited again. At most five per
- * account in an hour, like reset links. The account's earlier invitations
- * stay valid: user_void_earlier_invitations voids them once this one has been
- * handed on, so one that never arrives costs the user nothing.
+ * account in an hour, like reset links, and one that names its address
+ * (mailed to it) at most five per address in an hour, whichever accounts they
+ * were for. The account's earlier invitations stay valid:
+ * user_void_earlier_invitations voids them once this one has been handed on, so
+ * one that never arrives costs the user nothing.
  *
  * Parameters:
  *   user_email_pin - Email PIN (0 for no email)
  *   out_token      - Output: token string (caller buffer, >= 44 bytes)
+ *   out_email      - Output: where to mail it, that address as the account has it, which
+ *                    accepting it verifies (may be NULL for no email, and is then left alone)
  *
- * Returns: 0 on success, 1 if five were issued in the last hour, -1 on error
+ * Returns: 0 on success, 1 if five were issued in the last hour, to the
+ *          account or the address, -1 on error
  */
 int user_create_invitation_token(db_handle_t *db,
                                   long long user_account_pin,
                                   long long user_email_pin,
                                   int ttl_seconds,
                                   const char *source_ip,
-                                  char *out_token);
+                                  char *out_token,
+                                  char out_email[USER_EMAIL_SIZE]);
 
 /*
  * Void every unused invitation of the account this token invites that was
@@ -607,7 +679,8 @@ int user_lookup_invitation_token(db_handle_t *db, const char *token,
                                   invitation_token_lookup_t *out_result);
 
 /*
- * Consume invitation token (verify email + set password)
+ * Consume invitation token: set the password, and verify the address an emailed
+ * invitation names (one handed back to the resource server names none)
  *
  * Checks the token (exists, not expired, not used, user active) and the email for
  * a conflict, and hashes the new password outside any transaction. Then, in one
@@ -615,6 +688,8 @@ int user_lookup_invitation_token(db_handle_t *db, const char *token,
  *   1. Mark token used, re-checking it
  *   2. If email present and not yet verified: verify + squatter cleanup
  *   3. Set the password, re-checking that the account is active
+ *   4. Void the account's other invitations and its reset links still
+ *      outstanding, any of which could set another password over this one
  * A re-check that fails rolls all of it back and returns 1.
  *
  * Returns: 0 on success,
@@ -663,7 +738,7 @@ int user_find_pending_by_email(db_handle_t *db, const char *email,
                                user_identity_t *out_match, long long *out_email_pin);
 
 /*
- * Create user account without password
+ * Create user account without password, inside the caller's transaction
  *
  * For RS provisioning — creates ACTIVE user with no password fields.
  * Optionally creates unverified primary email.
@@ -694,11 +769,11 @@ int user_get_by_id(db_handle_t *db, const unsigned char *user_id,
 /*
  * Set user active/inactive
  *
- * Deactivating also closes the user's browser sessions, revokes their refresh
- * and access tokens, and voids their outstanding password-reset,
- * passwordless-login, invitation and email-verification links, in the same
- * transaction, so
- * reactivating later brings none of them back. It does that on every call,
+ * Deactivating also spends the user's authorization codes not yet exchanged,
+ * closes their browser sessions, revokes their refresh and access tokens, and
+ * voids their outstanding password-reset, passwordless-login, invitation and
+ * email-verification links, in the same transaction, so reactivating later
+ * brings none of them back. It does that on every call,
  * already inactive or not. Reactivating an inactive user sweeps the same way,
  * for anything created while the deactivation ran. Activating an active user is
  * a no-op.

@@ -69,33 +69,37 @@ int mfa_totp_setup(db_handle_t *db,
         return -1;
     }
 
-    /* Encrypt secret for database storage */
-    char encrypted_secret[256];
-    if (encrypt_field(secret, encrypted_secret, sizeof(encrypted_secret)) != 0) {
-        OPENSSL_cleanse(encrypted_secret, sizeof(encrypted_secret));
-        OPENSSL_cleanse(secret, sizeof(secret));
-        log_error("Failed to encrypt MFA secret");
-        return -1;
-    }
-
-    /* Create unconfirmed MFA method */
-    unsigned char method_id[16];
-    if (mfa_method_create(db, user_account_pin, "TOTP", display_name,
-                          encrypted_secret, method_id) != 0) {
-        OPENSSL_cleanse(encrypted_secret, sizeof(encrypted_secret));
-        OPENSSL_cleanse(secret, sizeof(secret));
-        log_error("Failed to create MFA method");
-        return -1;
-    }
-    OPENSSL_cleanse(encrypted_secret, sizeof(encrypted_secret));
-
-    /* Generate QR URL */
+    /* The QR URL before anything is stored, so one that can't be made leaves no
+       method behind */
     if (crypto_totp_generate_qr_url(secret, username, issuer,
                                      out_qr_url, qr_url_size) != 0) {
         OPENSSL_cleanse(secret, sizeof(secret));
         log_error("Failed to generate TOTP QR URL");
         return -1;
     }
+
+    /* Encrypt secret for database storage. On a failure from here, the URL goes
+       too: it carries the secret. */
+    char encrypted_secret[256];
+    if (encrypt_field(secret, encrypted_secret, sizeof(encrypted_secret)) != 0) {
+        OPENSSL_cleanse(encrypted_secret, sizeof(encrypted_secret));
+        OPENSSL_cleanse(secret, sizeof(secret));
+        OPENSSL_cleanse(out_qr_url, qr_url_size);
+        log_error("Failed to encrypt MFA secret");
+        return -1;
+    }
+
+    /* Create unconfirmed MFA method */
+    unsigned char method_id[16];
+    int created = mfa_method_create(db, user_account_pin, "TOTP", display_name,
+                                    encrypted_secret, method_id);
+    if (created != 0) {
+        OPENSSL_cleanse(encrypted_secret, sizeof(encrypted_secret));
+        OPENSSL_cleanse(secret, sizeof(secret));
+        OPENSSL_cleanse(out_qr_url, qr_url_size);
+        return created;  /* logged */
+    }
+    OPENSSL_cleanse(encrypted_secret, sizeof(encrypted_secret));
 
     memcpy(out_method_id, method_id, 16);
     str_copy(out_secret, secret_size, secret);
@@ -279,18 +283,19 @@ int mfa_verify(db_handle_t *db,
 int mfa_recover(db_handle_t *db,
                 long long user_account_pin,
                 const unsigned char *session_id,
-                const char *recovery_code) {
+                const char *recovery_code,
+                const char *source_ip) {
     if (!db || !session_id || !recovery_code) {
         log_error("Invalid arguments to mfa_recover");
         return -1;
     }
 
-    int result = recovery_code_verify(db, user_account_pin, session_id, recovery_code);
+    int result = recovery_code_verify(db, user_account_pin, session_id, recovery_code, source_ip);
 
     if (result == 1) {
         log_info("Recovery code used");
     } else if (result == 0) {
-        log_warn("Invalid recovery code");
+        log_warn("Invalid recovery code: user_pin=%lld", user_account_pin);
     }
 
     return result;

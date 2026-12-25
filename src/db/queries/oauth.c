@@ -3,6 +3,7 @@
 #include "crypto/random.h"
 #include "crypto/sha256.h"
 #include "crypto/password.h"
+#include "crypto/encrypt.h"
 #include "db/queries/secret.h"
 #include "util/log.h"
 #include "util/data.h"
@@ -12,16 +13,64 @@
 #include <string.h>
 #include <stdio.h>
 
+/* A signing key's stamp (signing_key_read_stamp) */
+#define KEY_STAMP(table) \
+    "(SELECT current_generated_at FROM " table " WHERE singleton = " BOOL_TRUE "), " \
+    "(SELECT prior_generated_at FROM " table " WHERE singleton = " BOOL_TRUE ")"
+
+/* What an oauth_client_info_t holds, for read_client; first in its SELECT */
 #define CLIENT_LOOKUP_COLUMNS \
     "SELECT C.id, C.pin, C.organization_pin, C.code_name, C.client_type, C.grant_type, " \
     "C.require_mfa, C.access_token_ttl_seconds, C.issue_refresh_tokens, " \
     "C.refresh_token_ttl_seconds, C.maximum_session_seconds, C.secret_rotation_seconds, " \
-    "C.is_universal"
+    "C.is_universal, " KEY_STAMP(TBL_AUTH_REQUEST_SIGNING) ", " KEY_STAMP(TBL_ACCESS_TOKEN_SIGNING)
+#define CLIENT_LOOKUP_COLUMN_COUNT 17
 #define CLIENT_LOOKUP_WHERE \
     "WHERE C.id = " P"1 " \
     "AND C.is_active = " BOOL_TRUE " " \
     "AND O.is_active = " BOOL_TRUE " " \
     "LIMIT 1"
+
+/* The client a row of CLIENT_LOOKUP_COLUMNS holds: 0, or -1 (logged) */
+static int read_client(db_stmt_t *stmt, oauth_client_info_t *out_client) {
+    const unsigned char *id_blob = db_column_blob(stmt, 0);
+    int blob_len = db_column_bytes(stmt, 0);
+    if (blob_len != 16) {
+        log_error("Invalid client ID length: %d", blob_len);
+        return -1;
+    }
+    memcpy(out_client->id, id_blob, 16);
+
+    out_client->pin = db_column_int64(stmt, 1);
+    out_client->organization_pin = db_column_int64(stmt, 2);
+
+    const char *code_name = (const char *)db_column_text(stmt, 3);
+    const char *client_type = (const char *)db_column_text(stmt, 4);
+    const char *grant_type = (const char *)db_column_text(stmt, 5);
+    if (!code_name || !client_type || !grant_type) {
+        log_error("NULL fields in client record");
+        return -1;
+    }
+    str_copy(out_client->code_name, sizeof(out_client->code_name), code_name);
+    str_copy(out_client->client_type, sizeof(out_client->client_type), client_type);
+    str_copy(out_client->grant_type, sizeof(out_client->grant_type), grant_type);
+
+    out_client->require_mfa = db_column_int(stmt, 6);
+    out_client->access_token_ttl_seconds = db_column_int(stmt, 7);
+    out_client->issue_refresh_tokens = db_column_int(stmt, 8);
+
+    /* NULL is no limit */
+    int *limits[] = { &out_client->refresh_token_ttl_seconds, &out_client->maximum_session_seconds,
+                      &out_client->secret_rotation_seconds };
+    for (int i = 0; i < 3; i++) {
+        *limits[i] = db_column_type(stmt, 9 + i) == DB_NULL ? -1 : db_column_int(stmt, 9 + i);
+    }
+
+    out_client->is_universal = db_column_int(stmt, 12);
+    signing_key_read_stamp(stmt, 13, &out_client->key_stamps[SIGNING_KEY_AUTH_REQUEST]);
+    signing_key_read_stamp(stmt, 15, &out_client->key_stamps[SIGNING_KEY_ACCESS_TOKEN]);
+    return 0;
+}
 
 /* oauth_client_lookup, and with out_url its document's URL from the same row ("" for a
    client with no document), so a URL client's lookup is one query, as a hex client's is.
@@ -60,65 +109,15 @@ static int client_lookup(db_handle_t *db, const unsigned char *client_id,
     int rc = db_step(stmt);
 
     if (rc == DB_ROW) {
-        /* Extract id (blob) */
-        const unsigned char *id_blob = db_column_blob(stmt, 0);
-        int blob_len = db_column_bytes(stmt, 0);
-        if (blob_len != 16) {
-            log_error("Invalid client ID length: %d", blob_len);
+        if (read_client(stmt, out_client) != 0) {
             db_finalize(stmt);
             return -2;
         }
-        memcpy(out_client->id, id_blob, 16);
-
-        /* Extract scalar fields */
-        out_client->pin = db_column_int64(stmt, 1);
-        out_client->organization_pin = db_column_int64(stmt, 2);
-
-        /* Extract text fields */
-        const char *code_name = (const char *)db_column_text(stmt, 3);
-        const char *client_type = (const char *)db_column_text(stmt, 4);
-        const char *grant_type = (const char *)db_column_text(stmt, 5);
-
-        if (!code_name || !client_type || !grant_type) {
-            log_error("NULL fields in client record");
-            db_finalize(stmt);
-            return -2;
-        }
-
-        str_copy(out_client->code_name, sizeof(out_client->code_name), code_name);
-        str_copy(out_client->client_type, sizeof(out_client->client_type), client_type);
-        str_copy(out_client->grant_type, sizeof(out_client->grant_type), grant_type);
-
-        /* Extract boolean and integer fields */
-        out_client->require_mfa = db_column_int(stmt, 6);
-        out_client->access_token_ttl_seconds = db_column_int(stmt, 7);
-        out_client->issue_refresh_tokens = db_column_int(stmt, 8);
-
-        /* Handle nullable integer fields */
-        if (db_column_type(stmt, 9) == DB_NULL) {
-            out_client->refresh_token_ttl_seconds = -1;
-        } else {
-            out_client->refresh_token_ttl_seconds = db_column_int(stmt, 9);
-        }
-
-        if (db_column_type(stmt, 10) == DB_NULL) {
-            out_client->maximum_session_seconds = -1;
-        } else {
-            out_client->maximum_session_seconds = db_column_int(stmt, 10);
-        }
-
-        if (db_column_type(stmt, 11) == DB_NULL) {
-            out_client->secret_rotation_seconds = -1;
-        } else {
-            out_client->secret_rotation_seconds = db_column_int(stmt, 11);
-        }
-
-        out_client->is_universal = db_column_int(stmt, 12);
 
         if (out_url) {
-            const char *url = (const char *)db_column_text(stmt, 13);
+            const char *url = (const char *)db_column_text(stmt, CLIENT_LOOKUP_COLUMN_COUNT);
             str_copy(out_url, url_size, url ? url : "");
-            if (out_listed) *out_listed = db_column_int(stmt, 14);
+            if (out_listed) *out_listed = db_column_int(stmt, CLIENT_LOOKUP_COLUMN_COUNT + 1);
         }
 
         db_finalize(stmt);
@@ -1073,7 +1072,8 @@ int oauth_token_rotate_refresh(db_handle_t *db, const char *old_token,
         db_finalize(stmt);
 
         const char *check_sql =
-            "SELECT coalesce(origin_refresh_token_id, id) as origin_refresh_token_id FROM " TBL_REFRESH_TOKEN " "
+            "SELECT coalesce(origin_refresh_token_id, id) as origin_refresh_token_id, client_pin "
+            "FROM " TBL_REFRESH_TOKEN " "
             "WHERE token = " P"1 AND is_exchanged = " BOOL_TRUE " "
             "LIMIT 1";
 
@@ -1095,6 +1095,7 @@ int oauth_token_rotate_refresh(db_handle_t *db, const char *old_token,
                     memcpy(out_data->origin_id, origin_blob, 16);
                 }
             }
+            out_data->client_pin = db_column_int64(check_stmt, 1);
             db_finalize(check_stmt);
             log_warn("Refresh token replay attack detected");
             return 1;  /* Already exchanged - replay attack */
@@ -1118,16 +1119,16 @@ int oauth_client_authenticate(db_handle_t *db,
                                const unsigned char *client_id,
                                const unsigned char *client_key_id,
                                const char *secret,
-                               long long *out_pin,
+                               oauth_client_info_t *out_client,
                                long long *out_key_pin) {
-    if (!db || !client_id || !client_key_id || !secret || !out_pin || !out_key_pin) {
+    if (!db || !client_id || !client_key_id || !secret || !out_key_pin) {
         log_error("Invalid arguments to oauth_client_authenticate");
         return -1;
     }
 
     const char *sql =
-        "SELECT CK.pin, CK.salt, CK.hash_iterations, CK.secret_hash, C.pin, "
-        "C.secret_rotation_seconds, " UNIX_TS("CK.generated_at") " "
+        CLIENT_LOOKUP_COLUMNS ", CK.pin, CK.salt, CK.hash_iterations, CK.secret_hash, "
+        UNIX_TS("CK.generated_at") " "
         "FROM " TBL_CLIENT_KEY " CK "
         "JOIN " TBL_CLIENT " C ON C.pin = CK.client_pin "
         "JOIN " TBL_ORGANIZATION " O ON O.pin = C.organization_pin "
@@ -1161,14 +1162,17 @@ int oauth_client_authenticate(db_handle_t *db,
         return 0;  /* Not found = invalid credentials */
     }
 
-    long long client_key_pin = db_column_int64(stmt, 0);
-    const char *salt_ptr = (const char *)db_column_text(stmt, 1);
-    int iterations = db_column_int(stmt, 2);
-    const char *hash_ptr = (const char *)db_column_text(stmt, 3);
-    long long client_pin = db_column_int64(stmt, 4);
-    int secret_rotation_seconds = (db_column_type(stmt, 5) == DB_NULL)
-        ? -1 : db_column_int(stmt, 5);
-    time_t key_generated_at = (time_t)db_column_int64(stmt, 6);
+    oauth_client_info_t client;
+    if (read_client(stmt, &client) != 0) {
+        db_finalize(stmt);
+        return -1;
+    }
+    enum { KEY = CLIENT_LOOKUP_COLUMN_COUNT };
+    long long client_key_pin = db_column_int64(stmt, KEY);
+    const char *salt_ptr = (const char *)db_column_text(stmt, KEY + 1);
+    int iterations = db_column_int(stmt, KEY + 2);
+    const char *hash_ptr = (const char *)db_column_text(stmt, KEY + 3);
+    time_t key_generated_at = (time_t)db_column_int64(stmt, KEY + 4);
 
     /* Defensive check - these fields are NOT NULL in schema, but verify anyway */
     if (!salt_ptr || !hash_ptr) {
@@ -1206,24 +1210,41 @@ int oauth_client_authenticate(db_handle_t *db,
     }
 
     /* Check key rotation expiry (-1, stored as NULL, is no limit) */
-    if (secret_rotation_seconds >= 0) {
+    if (client.secret_rotation_seconds >= 0) {
         time_t key_age = time(NULL) - key_generated_at;
-        if (key_age > secret_rotation_seconds) {
+        if (key_age > client.secret_rotation_seconds) {
             char client_id_hex[33];
             bytes_to_hex(client_id, 16, client_id_hex, sizeof(client_id_hex));
             log_warn("Client key expired by rotation policy for client_id=%s: age=%ld, max=%d",
-                     client_id_hex, (long)key_age, secret_rotation_seconds);
+                     client_id_hex, (long)key_age, client.secret_rotation_seconds);
             return 0;
         }
     }
 
-    *out_pin = client_pin;
+    if (out_client) *out_client = client;
     *out_key_pin = client_key_pin;
     char client_id_hex[33];
     bytes_to_hex(client_id, 16, client_id_hex, sizeof(client_id_hex));
     log_info("Client authenticated successfully: client_id=%s", client_id_hex);
     return 1;
 }
+
+/*
+ * The pin of the resource server a token of client P1's is for, as a subquery (RFC 8707):
+ * the one with the address asked for, or, with none asked for, the only one it's linked
+ * to. Client, organization and resource server active, client and resource server linked.
+ */
+#define LINKED_RESOURCE_SERVERS \
+    "FROM " TBL_RESOURCE_SERVER " RS1 " \
+    "JOIN " TBL_CLIENT_RESOURCE_SERVER " CRS1 ON CRS1.resource_server_pin = RS1.pin " \
+    "JOIN " TBL_CLIENT " C1 ON C1.pin = CRS1.client_pin " \
+    "JOIN " TBL_ORGANIZATION " O1 ON O1.pin = C1.organization_pin " \
+    "WHERE C1.pin = " P"1 AND C1.is_active = " BOOL_TRUE " " \
+    "AND RS1.is_active = " BOOL_TRUE " AND O1.is_active = " BOOL_TRUE " "
+#define RESOURCE_SERVER_AT(address) \
+    "(SELECT RS1.pin " LINKED_RESOURCE_SERVERS "AND RS1.address = " address " LIMIT 1)"
+#define RESOURCE_SERVER_ONLY \
+    "(SELECT MIN(RS1.pin) " LINKED_RESOURCE_SERVERS "HAVING COUNT(*) = 1)"
 
 int oauth_resolve_resource_server(db_handle_t *db, long long client_pin,
                                     const char *resource_address,
@@ -1234,112 +1255,106 @@ int oauth_resolve_resource_server(db_handle_t *db, long long client_pin,
         return -1;
     }
 
+    const char *sql = resource_address
+        ? "SELECT RS.pin, RS.id FROM " TBL_RESOURCE_SERVER " RS "
+          "WHERE RS.pin = " RESOURCE_SERVER_AT(P"2")
+        : "SELECT RS.pin, RS.id FROM " TBL_RESOURCE_SERVER " RS "
+          "WHERE RS.pin = " RESOURCE_SERVER_ONLY;
+
     db_stmt_t *stmt = NULL;
-
-    if (resource_address) {
-        /* Path 1: Explicit resource address provided (RFC 8707) */
-        /* Validate all entities (client, resource_server, organization) are active and linked */
-        const char *sql =
-            "SELECT RS.pin, RS.id "
-            "FROM " TBL_RESOURCE_SERVER " RS "
-            "JOIN " TBL_CLIENT_RESOURCE_SERVER " CRS ON CRS.resource_server_pin = RS.pin "
-            "JOIN " TBL_CLIENT " C ON C.pin = CRS.client_pin "
-            "JOIN " TBL_ORGANIZATION " O ON O.pin = C.organization_pin "
-            "WHERE C.pin = " P"1 "
-            "AND C.is_active = " BOOL_TRUE " "
-            "AND RS.address = " P"2 "
-            "AND RS.is_active = " BOOL_TRUE " "
-            "AND O.is_active = " BOOL_TRUE " "
-            "LIMIT 1";
-
-        if (db_prepare(db, &stmt, sql) != 0) {
-            log_error("Failed to prepare resource server lookup by address");
-            return -1;
-        }
-
-        db_bind_int64(stmt, 1, client_pin);
-        db_bind_text(stmt, 2, resource_address, -1);
-
-        int rc = db_step(stmt);
-
-        if (rc == DB_ROW) {
-            *out_resource_server_pin = db_column_int64(stmt, 0);
-            const unsigned char *id_blob = db_column_blob(stmt, 1);
-            int id_blob_len = db_column_bytes(stmt, 1);
-            if (id_blob_len != 16) {
-                log_error("Invalid resource server ID length: %d", id_blob_len);
-                db_finalize(stmt);
-                return -1;
-            }
-            memcpy(out_resource_server_id, id_blob, 16);
-            db_finalize(stmt);
-            log_debug("Resolved resource server by address: address='%s', pin=%lld",
-                     resource_address, *out_resource_server_pin);
-            return 0;
-        } else if (rc == DB_DONE) {
-            db_finalize(stmt);
-            log_info("Resource server not found, inactive, or client not linked: address='%s'",
-                     resource_address);
-            return 1;
-        } else {
-            log_error("Error looking up resource server by address");
-            db_finalize(stmt);
-            return -1;
-        }
-    } else {
-        /* Path 2: No resource specified, fallback to single linked active resource */
-        /* Subquery enforces exactly 1 active link; outer join retrieves UUID */
-        const char *sql =
-            "SELECT sub.pin, RS.id "
-            "FROM ("
-            "  SELECT MIN(RS2.pin) AS pin "
-            "  FROM " TBL_RESOURCE_SERVER " RS2 "
-            "  JOIN " TBL_CLIENT_RESOURCE_SERVER " CRS ON CRS.resource_server_pin = RS2.pin "
-            "  JOIN " TBL_CLIENT " C ON C.pin = CRS.client_pin "
-            "  JOIN " TBL_ORGANIZATION " O ON O.pin = C.organization_pin "
-            "  WHERE C.pin = " P"1 "
-            "  AND C.is_active = " BOOL_TRUE " "
-            "  AND RS2.is_active = " BOOL_TRUE " "
-            "  AND O.is_active = " BOOL_TRUE " "
-            "  HAVING COUNT(*) = 1"
-            ") sub "
-            "JOIN " TBL_RESOURCE_SERVER " RS ON RS.pin = sub.pin";
-
-        if (db_prepare(db, &stmt, sql) != 0) {
-            log_error("Failed to prepare resource server fallback query");
-            return -1;
-        }
-
-        db_bind_int64(stmt, 1, client_pin);
-
-        int rc = db_step(stmt);
-
-        if (rc == DB_ROW) {
-            *out_resource_server_pin = db_column_int64(stmt, 0);
-            const unsigned char *id_blob = db_column_blob(stmt, 1);
-            int id_blob_len = db_column_bytes(stmt, 1);
-            if (id_blob_len != 16) {
-                log_error("Invalid resource server ID length: %d", id_blob_len);
-                db_finalize(stmt);
-                return -1;
-            }
-            memcpy(out_resource_server_id, id_blob, 16);
-            db_finalize(stmt);
-            log_debug("Resolved single linked resource server: pin=%lld",
-                     *out_resource_server_pin);
-            return 0;
-        } else if (rc == DB_DONE) {
-            /* No single linked active resource server: none, or more than one */
-            db_finalize(stmt);
-            log_info("Client has no single linked active resource server");
-            return 1;
-        } else {
-            log_error("Error querying linked resource servers");
-            db_finalize(stmt);
-            return -1;
-        }
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the resource server lookup");
+        return -1;
     }
+
+    db_bind_int64(stmt, 1, client_pin);
+    if (resource_address) db_bind_text(stmt, 2, resource_address, -1);
+
+    int rc = db_step(stmt);
+    if (rc == DB_ROW) {
+        *out_resource_server_pin = db_column_int64(stmt, 0);
+        const unsigned char *id_blob = db_column_blob(stmt, 1);
+        if (!id_blob || db_column_bytes(stmt, 1) != 16) {
+            log_error("Invalid resource server ID");
+            db_finalize(stmt);
+            return -1;
+        }
+        memcpy(out_resource_server_id, id_blob, 16);
+        db_finalize(stmt);
+        return 0;
+    }
+    db_finalize(stmt);
+    if (rc != DB_DONE) {
+        log_error("Error looking up the resource server");
+        return -1;
+    }
+    log_info(resource_address
+             ? "Resource server not found, inactive, or client not linked"
+             : "Client has no single linked active resource server");
+    return 1;
 }
+
+int oauth_grant_parties(db_handle_t *db, long long client_pin, long long user_account_pin,
+                        const char *resource_address, oauth_grant_parties_t *out) {
+    if (!db || !out) {
+        log_error("Invalid arguments to oauth_grant_parties");
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+
+    /* One row, whichever of them are there: NULLs for a user who isn't active and for no
+     * resource server */
+#define GRANT_PARTIES(resource_server) \
+    "SELECT UA.id, " \
+    "CASE WHEN EXISTS (SELECT 1 FROM " TBL_CLIENT_USER " CU " \
+    "WHERE CU.client_pin = " P"1 AND CU.user_account_pin = " P"2) THEN 1 ELSE 0 END, " \
+    "RS.pin, RS.id " \
+    "FROM (SELECT 1 AS one) X " \
+    "LEFT JOIN " TBL_USER_ACCOUNT " UA ON UA.pin = " P"2 AND UA.is_active = " BOOL_TRUE " " \
+    "LEFT JOIN " TBL_RESOURCE_SERVER " RS ON RS.pin = " resource_server
+    const char *sql = resource_address ? GRANT_PARTIES(RESOURCE_SERVER_AT(P"3"))
+                                       : GRANT_PARTIES(RESOURCE_SERVER_ONLY);
+#undef GRANT_PARTIES
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the lookup of a grant's user and resource server");
+        return -1;
+    }
+
+    db_bind_int64(stmt, 1, client_pin);
+    db_bind_int64(stmt, 2, user_account_pin);
+    if (resource_address) db_bind_text(stmt, 3, resource_address, -1);
+
+    if (db_step(stmt) != DB_ROW) {
+        log_error("Error looking up a grant's user and resource server");
+        db_finalize(stmt);
+        return -1;
+    }
+
+    unsigned char *const ids[2] = { out->user_account_id, out->resource_server_id };
+    int *const there[2] = { &out->user_active, &out->resource_server_found };
+    static const int columns[2] = { 0, 3 };
+    for (int i = 0; i < 2; i++) {
+        if (db_column_type(stmt, columns[i]) == DB_NULL) continue;
+        const void *blob = db_column_blob(stmt, columns[i]);
+        if (!blob || db_column_bytes(stmt, columns[i]) != 16) {
+            log_error("Invalid %s ID for a grant", i ? "resource server" : "user account");
+            db_finalize(stmt);
+            return -1;
+        }
+        memcpy(ids[i], blob, 16);
+        *there[i] = 1;
+    }
+    out->user_linked = db_column_int(stmt, 1);
+    out->resource_server_pin = db_column_int64(stmt, 2);
+    db_finalize(stmt);
+    return 0;
+}
+
+#undef LINKED_RESOURCE_SERVERS
+#undef RESOURCE_SERVER_AT
+#undef RESOURCE_SERVER_ONLY
 
 int oauth_resource_server_authenticate(db_handle_t *db,
                                         const unsigned char *resource_server_id,
@@ -1437,14 +1452,14 @@ int oauth_resource_server_authenticate(db_handle_t *db,
 }
 
 /*
- * When an access token is live. Shared by introspection and
- * oauth_access_token_is_active, so the two can't drift apart.
+ * When an access token is live. Shared by introspection and /userinfo's
+ * oauth_access_token_user, so the two can't drift apart.
  *
  * Everything that withdraws a token is read here, at use time:
  * - Deactivating a client, its organization or a resource server revokes
  *   nothing, so each flag is read. A deactivated organization's or resource
  *   server's credentials can't authenticate to introspect, but this doesn't lean
- *   on that: oauth_access_token_is_active has no caller to authenticate.
+ *   on that: oauth_access_token_user has no caller to authenticate.
  * - Deactivating a user, unlinking a user from a client, and unlinking a client
  *   from a resource server do revoke (user_set_active, rs_client_user_unlink,
  *   client_resource_server_delete), and the account and both links are read too:
@@ -1628,47 +1643,75 @@ int oauth_introspect_token(db_handle_t *db,
     return 0;
 }
 
-int oauth_access_token_is_active(db_handle_t *db, const char *token) {
+int oauth_access_token_user(db_handle_t *db, const char *token, user_userinfo_t *out) {
     if (!db || !token) {
-        log_error("Invalid arguments to oauth_access_token_is_active");
+        log_error("Invalid arguments to oauth_access_token_user");
         return -1;
     }
+    if (out) memset(out, 0, sizeof(*out));
 
     /* Hash access token for lookup */
     char token_hash[SHA256_HEX_LENGTH];
     if (crypto_sha256_hex(token, strlen(token),
                           token_hash, sizeof(token_hash)) != 0) {
-        log_error("Failed to hash token for active check");
+        log_error("Failed to hash token for its user");
         return -1;
     }
 
-    /* The predicate oauth_introspect_token() applies, without its resource server */
+    /* The predicate oauth_introspect_token() applies, without its resource server; and
+       the account's primary address, once it's verified. An unverified one is whatever
+       the account holder typed, someone else's included, and an app reading the email
+       claim without email_verified would take it for theirs. A verified address is a fact
+       the server vouches for, so that's all it releases. */
     const char *sql =
-        "SELECT 1 " ACCESS_TOKEN_LIVE_FROM
+        "SELECT ua.id, ua.username, E.email_address, E.is_verified "
+        ACCESS_TOKEN_LIVE_FROM
+        "LEFT JOIN " TBL_USER_EMAIL " E "
+        "ON E.user_account_pin = ua.pin AND E.is_primary = " BOOL_TRUE " "
+        "AND E.is_verified = " BOOL_TRUE " "
         "WHERE at.token = " P"1 "
         "AND " ACCESS_TOKEN_LIVE_WHERE
         "LIMIT 1";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
-        log_error("Failed to prepare oauth_access_token_is_active statement");
+        log_error("Failed to prepare oauth_access_token_user statement");
         return -1;
     }
 
     db_bind_text(stmt, 1, token_hash, -1);
 
     int rc = db_step(stmt);
-    db_finalize(stmt);
-
-    if (rc == DB_ROW) {
-        return 1;  /* Active */
-    } else if (rc == DB_DONE) {
-        log_debug("Access token not active (revoked, expired, or unknown)");
-        return 0;
+    if (rc != DB_ROW) {
+        db_finalize(stmt);
+        if (rc == DB_DONE) {
+            log_debug("Access token not active (revoked, expired, or unknown)");
+            return 0;
+        }
+        log_error("Error looking up an access token's user");
+        return -1;
     }
 
-    log_error("Error checking whether access token is active");
-    return -1;
+    int result = 1;
+    if (out && db_column_type(stmt, 0) != DB_NULL) {
+        const void *id = db_column_blob(stmt, 0);
+        if (id && db_column_bytes(stmt, 0) == 16) {
+            memcpy(out->user_id, id, 16);
+        } else {
+            log_error("Invalid user account ID for an access token");
+            result = -1;
+        }
+        const char *username = db_column_text(stmt, 1);  /* NULL: none set */
+        const char *email = db_column_text(stmt, 2);
+        if ((username && decrypt_field(username, out->username, sizeof(out->username)) != 0) ||
+            (email && decrypt_field(email, out->email, sizeof(out->email)) != 0)) {
+            log_error("Failed to decrypt an access token's user");
+            result = -1;
+        }
+        out->email_verified = db_column_int(stmt, 3);
+    }
+    db_finalize(stmt);
+    return result;
 }
 
 #undef ACCESS_TOKEN_LIVE_FROM
@@ -1702,20 +1745,24 @@ int oauth_access_token_is_active(db_handle_t *db, const char *token) {
 static int revoke_grant(db_handle_t *db, const unsigned char *origin,
                         const unsigned char *code_id,
                         int *out_refresh_revoked, int *out_access_revoked) {
+    /* The code's token, the rotations', and the exchange's, each found by an index of its
+     * own. As one WHERE with an OR of subqueries, PostgreSQL read the whole table. */
     const char *access_sql =
         "UPDATE " TBL_ACCESS_TOKEN " "
         "SET is_revoked = " BOOL_TRUE ", "
         "revoked_at = " NOW ", "
         "updated_at = " NOW " "
-        "WHERE ("
-            "authorization_code_id = " P"2 "
-            "OR refresh_token_id IN ("
-                "SELECT id FROM " TBL_REFRESH_TOKEN " "
-                "WHERE id = " P"1" " OR origin_refresh_token_id = " P"1"
-            ") OR authorization_code_id = ("
-                "SELECT authorization_code_id FROM " TBL_REFRESH_TOKEN " "
-                "WHERE id = " P"1" " LIMIT 1"
-            ")"
+        "WHERE id IN ("
+            "SELECT at1.id FROM " TBL_ACCESS_TOKEN " at1 "
+            "WHERE at1.authorization_code_id = " P"2 "
+            "UNION ALL "
+            "SELECT at2.id FROM " TBL_REFRESH_TOKEN " rt2 "
+            "JOIN " TBL_ACCESS_TOKEN " at2 ON at2.refresh_token_id = rt2.id "
+            "WHERE rt2.id = " P"1 OR rt2.origin_refresh_token_id = " P"1 "
+            "UNION ALL "
+            "SELECT at3.id FROM " TBL_REFRESH_TOKEN " rt3 "
+            "JOIN " TBL_ACCESS_TOKEN " at3 ON at3.authorization_code_id = rt3.authorization_code_id "
+            "WHERE rt3.id = " P"1"
         ") AND is_revoked = " BOOL_FALSE " "
         "RETURNING id";
 
@@ -1979,35 +2026,17 @@ static int revoke_client_grants_in(db_handle_t *db, long long user_account_pin,
     return count;
 }
 
-int oauth_revoke_user_client_grants(db_handle_t *db, long long user_account_pin,
-                                    long long client_pin) {
-    if (db_execute_trusted(db, BEGIN_WRITE) != 0) {
-        log_error("Failed to begin revoking a user's grants for a client");
-        return -1;
-    }
-    int count = revoke_client_grants_in(db, user_account_pin, client_pin);
-    if (count < 0) {
-        db_execute_trusted(db, "ROLLBACK");
-        return -1;  /* logged */
-    }
-    if (db_execute_trusted(db, "COMMIT") != 0) {
-        db_execute_trusted(db, "ROLLBACK");
-        log_error("Failed to commit revoking a user's grants for a client");
-        return -1;
-    }
-    return count;
-}
-
-/* Run an UPDATE ... RETURNING bound to one client's pin. Returns how many rows it changed,
-   or -1 (logged) */
+/* Run an UPDATE ... RETURNING bound to one client's pin, and to one user's (user_account_pin
+   > 0) as its second parameter. Returns how many rows it changed, or -1 (logged) */
 static int update_client_rows(db_handle_t *db, const char *sql, long long client_pin,
-                              const char *what) {
+                              long long user_account_pin, const char *what) {
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
         log_error("Failed to prepare the statement to %s", what);
         return -1;
     }
     db_bind_int64(stmt, 1, client_pin);
+    if (user_account_pin > 0) db_bind_int64(stmt, 2, user_account_pin);
     int count = 0, rc;
     while ((rc = db_step(stmt)) == DB_ROW) count++;
     db_finalize(stmt);
@@ -2016,6 +2045,46 @@ static int update_client_rows(db_handle_t *db, const char *sql, long long client
         return -1;
     }
     return count;
+}
+
+int oauth_revoke_user_client_grants(db_handle_t *db, long long user_account_pin,
+                                    long long client_pin) {
+    if (db_execute_trusted(db, BEGIN_WRITE) != 0) {
+        log_error("Failed to begin revoking a user's grants for a client");
+        return -1;
+    }
+
+    /* What withdrawal does for every user (oauth_revoke_client_credentials_in), narrowed
+       to this one: the codes first, so an exchange under way is waited for or refused;
+       then the grants refresh tokens reach; then a live access token no refresh token
+       reached, from a sign-in that issued none: a grant of its own */
+    const char *codes_sql =
+        "UPDATE " TBL_AUTHORIZATION_CODE " "
+        "SET is_exchanged = " BOOL_TRUE ", exchanged_at = " NOW ", updated_at = " NOW " "
+        "WHERE client_pin = " P"1 AND user_account_pin = " P"2 AND is_exchanged = " BOOL_FALSE " "
+        "AND expected_expiry > " NOW " "
+        "RETURNING id";
+    const char *access_sql =
+        "UPDATE " TBL_ACCESS_TOKEN " "
+        "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
+        "WHERE client_pin = " P"1 AND user_account_pin = " P"2 AND is_revoked = " BOOL_FALSE " "
+        "AND expected_expiry > " NOW " "
+        "RETURNING id";
+    int codes = update_client_rows(db, codes_sql, client_pin, user_account_pin,
+                                   "spend a user's codes for a client");
+    int grants = codes < 0 ? -1 : revoke_client_grants_in(db, user_account_pin, client_pin);
+    int alone = grants < 0 ? -1 : update_client_rows(db, access_sql, client_pin, user_account_pin,
+                                                     "revoke a user's access tokens for a client");
+    if (alone < 0) {
+        db_execute_trusted(db, "ROLLBACK");
+        return -1;  /* logged */
+    }
+    if (db_execute_trusted(db, "COMMIT") != 0) {
+        db_execute_trusted(db, "ROLLBACK");
+        log_error("Failed to commit revoking a user's grants for a client");
+        return -1;
+    }
+    return grants + alone;
 }
 
 int oauth_revoke_client_credentials_in(db_handle_t *db, long long client_pin,
@@ -2033,7 +2102,7 @@ int oauth_revoke_client_credentials_in(db_handle_t *db, long long client_pin,
         "WHERE client_pin = " P"1 AND is_exchanged = " BOOL_FALSE " "
         "AND expected_expiry > " NOW " "
         "RETURNING id";
-    int codes = update_client_rows(db, codes_sql, client_pin, "spend a client's codes");
+    int codes = update_client_rows(db, codes_sql, client_pin, -1, "spend a client's codes");
     if (codes < 0) return -1;
 
     int grants = revoke_client_grants_in(db, -1, client_pin);
@@ -2047,7 +2116,7 @@ int oauth_revoke_client_credentials_in(db_handle_t *db, long long client_pin,
         "WHERE client_pin = " P"1 AND is_revoked = " BOOL_FALSE " "
         "AND expected_expiry > " NOW " "
         "RETURNING id";
-    int alone = update_client_rows(db, access_sql, client_pin, "revoke a client's access tokens");
+    int alone = update_client_rows(db, access_sql, client_pin, -1, "revoke a client's access tokens");
     if (alone < 0) return -1;
 
     *out_grants = grants + alone;
@@ -2180,12 +2249,26 @@ void log_key_usage(db_handle_t *db, key_usage_type_t type, long long key_pin,
         return;
     }
 
+    /* On PostgreSQL this row's commit doesn't wait for the disk. It's all that /introspect
+     * writes, once a call, and waiting took most of the call's time. set_config's last
+     * argument makes it this one statement's: whatever commits next on the connection
+     * waits. So never run this inside a caller's transaction, whose commit wouldn't.
+     *
+     * If the database's host crashes, the rows of the last 0.6 s can be lost (three times
+     * wal_writer_delay), except those another commit has come after, which took them to disk
+     * with it. SQLite commits everything on such terms (synchronous = NORMAL, db_connect). */
+#ifdef DB_BACKEND_POSTGRESQL
+    static const char *const no_wait = " RETURNING set_config('synchronous_commit', 'off', true)";
+#else
+    static const char *const no_wait = "";
+#endif
+
     /* Build SQL dynamically since table/column differ per type */
-    char sql[256];
+    char sql[384];
     int n = snprintf(sql, sizeof(sql),
         "INSERT INTO %s (%s, authenticated_at, source_ip, user_agent, operation) "
-        "VALUES (" P"1, " NOW ", " P"2, " P"3, " P"4)",
-        table, pin_col);
+        "VALUES (" P"1, " NOW ", " P"2, " P"3, " P"4)%s",
+        table, pin_col, no_wait);
 
     if (n < 0 || (size_t)n >= sizeof(sql)) {
         log_warn("log_key_usage: SQL buffer too small");
@@ -2212,7 +2295,8 @@ void log_key_usage(db_handle_t *db, key_usage_type_t type, long long key_pin,
 
     db_bind_text_or_null(stmt, 4, operation);
 
-    if (db_step(stmt) != DB_DONE)
+    int rc = db_step(stmt);
+    if (rc != DB_ROW && rc != DB_DONE)
         log_warn("log_key_usage: INSERT failed for %s", table);
 
     db_finalize(stmt);

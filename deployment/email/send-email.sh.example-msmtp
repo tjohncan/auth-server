@@ -11,4 +11,4 @@ FROM=$(field from)
 SUBJECT=$(field subject)
 BODY=$(field body_text)
 
-printf "From: %s\nTo: %s\nSubject: %s\n\n%s" "$FROM" "$TO" "$SUBJECT" "$BODY" | msmtp "$TO"
+printf "From: %s\nTo: %s\nSubject: %s\n\n%s" "$FROM" "$TO" "$SUBJECT" "$BODY" | msmtp -- "$TO"  # an address may begin with "-"

@@ -64,11 +64,6 @@
  * PKCE is required for all authorization code clients (OAuth 2.1).
  */
 
-/* How long a cross-tab refresh lock is considered fresh. A tab waiting on another
- * tab's refresh must be willing to wait at least this long, or it will give up on a
- * session that is still perfectly good. */
-const LOCK_TTL_MS = 10000;
-
 class OAuthClient {
     /**
      * @param {Object} config - Configuration options
@@ -80,20 +75,28 @@ class OAuthClient {
      * @param {Function} [config.onSessionExpired] - Called when session cannot be recovered (refresh token expired/revoked); not for this instance's own logout()
      * @param {Function} [config.onTokenRefresh] - Called after successful token refresh with new token data
      * @param {string} [config.tokenStorage='local'] - Token storage: 'local' (cross-tab) or 'session' (per-tab)
+     * @param {string} [config.issuer] - The issuer the server names in its authorization responses (its metadata's issuer), if not authUrl
      */
     constructor(config) {
         this.authUrl = config.authUrl;
+        /* The issuer every authorization response must name (RFC 9207): the server's public
+         * base URL, which authUrl is unless the app reaches the server by another */
+        this.issuer = (config.issuer || config.authUrl || '').replace(/\/+$/, '');
         this.clientId = config.clientId;
         this.redirectUri = config.redirectUri;
         this.scope = config.scope || 'openid';
-        this.refreshBufferSeconds = config.refreshBufferSeconds || 60;
+        /* 0 is a buffer like any other: no early refresh */
+        this.refreshBufferSeconds = config.refreshBufferSeconds == null ? 60 : config.refreshBufferSeconds;
         this.onSessionExpired = config.onSessionExpired || null;
         this.onTokenRefresh = config.onTokenRefresh || null;
         this._tokenStorage = config.tokenStorage === 'session' ? sessionStorage : localStorage;
 
         this.tokenKey = `tokens_${this.clientId}`;
         this.pkceKey = `pkce_${this.clientId}`;
-        this._lockKey = `refresh_lock_${this.clientId}`;
+        /* Tabs that share tokens take turns to refresh them; one with tokens of its own
+         * has no one to wait for */
+        this._lockName = `refresh_${this.clientId}` +
+            (this._tokenStorage === sessionStorage ? `_${this._generateCodeVerifier()}` : '');
 
         this._refreshTimer = null;
         this._refreshPromise = null;
@@ -101,7 +104,6 @@ class OAuthClient {
          * logout cleared are not an expired session (_handleSessionExpired) */
         this._loggedOut = false;
         this._destroyed = false;
-        this._tabId = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
         // Listen for token updates from other tabs
         this._onStorage = this._onStorage.bind(this);
@@ -185,14 +187,18 @@ class OAuthClient {
         const state = params.get('state');
         const error = params.get('error');
 
-        // Check for OAuth errors
-        if (error) {
-            const errorDesc = params.get('error_description') || 'Authorization failed';
-            throw new Error(`OAuth error: ${error} - ${errorDesc}`);
+        /* RFC 9207: the server names itself in every authorization response, an error
+         * included, and its metadata says so (authorization_response_iss_parameter_supported).
+         * One that names another issuer, or none, isn't its: a mix-up, another server's
+         * response carried into this flow. It's refused before anything in it is read, and
+         * the name it gives isn't repeated: anyone can write a link, and apps show the
+         * message. */
+        if (params.get('iss') !== this.issuer) {
+            throw new Error(`Authorization response not from ${this.issuer} - possible mix-up attack`);
         }
 
-        if (!code || !state) {
-            throw new Error('Missing code or state parameter');
+        if (!state) {
+            throw new Error('Missing state parameter');
         }
 
         /* state is "<clientId>.<random>". Split on the first dot only: the client_id is
@@ -213,7 +219,21 @@ class OAuthClient {
         // Validate random value matches stored value
         const storedRandom = sessionStorage.getItem(`state_${this.clientId}`);
         if (!storedRandom || stateRandom !== storedRandom) {
-            throw new Error('State validation failed - possible CSRF attack');
+            /* A forged response, or the user's own in another tab, as an emailed sign-in link
+             * opens: this storage is each tab's own */
+            throw new Error("This sign-in isn't the one this tab started (its state doesn't match). " +
+                            'Sign in again from the app.');
+        }
+
+        /* The server's refusal, read once state shows it answers a sign-in this tab started:
+         * anyone can write a link with an error in it, and apps show the message */
+        if (error) {
+            const errorDesc = params.get('error_description') || 'Authorization failed';
+            throw new Error(`OAuth error: ${error} - ${errorDesc}`);
+        }
+
+        if (!code) {
+            throw new Error('Missing code parameter');
         }
 
         // Clean up stored state
@@ -280,7 +300,11 @@ class OAuthClient {
      */
     storeTokens(tokens) {
         this._loggedOut = false;
-        this._tokenStorage.setItem(this.tokenKey, JSON.stringify(tokens));
+        /* Always later than those it replaces, whatever the clock has done: tabs tell by it
+         * whose tokens are the newest (_newestTokens) */
+        const replaced = this.getTokens();
+        const stored_at = Math.max(Date.now(), ((replaced && replaced.stored_at) || 0) + 1);
+        this._tokenStorage.setItem(this.tokenKey, JSON.stringify({ ...tokens, stored_at }));
     }
 
     /**
@@ -354,17 +378,12 @@ class OAuthClient {
     clearTokens() {
         this._tokenStorage.removeItem(this.tokenKey);
         sessionStorage.removeItem(this.pkceKey);
-        /* Release rather than removeItem: this is reachable while *another* tab holds
-         * the lock (an app calling it directly, or _executeRefresh on invalid_grant),
-         * and deleting the key outright would stomp that tab's claim and let a third
-         * tab start a competing refresh. _releaseRefreshLock() clears it only if this
-         * tab is the owner. */
-        this._releaseRefreshLock();
         this._cancelRefresh();
     }
 
     /**
-     * Log out: clear local state, then revoke the refresh token at the server.
+     * Log out: clear local state, then revoke at the server the refresh token, or the
+     * access token for a client that issues no refresh token.
      *
      * The revoking is what clearTokens() alone cannot do. Forgetting a token locally
      * leaves it alive server-side for the remainder of its TTL — so "log out" would not
@@ -375,8 +394,9 @@ class OAuthClient {
      * Local state goes first, so a refresh in flight finds its token gone and leaves
      * storage alone (_executeRefresh). The revocation is best-effort: if it fails
      * (offline, server down), the user is logged out here all the same. A user who asks
-     * to log out must always end up logged out on the device in front of them, whatever
-     * the network is doing.
+     * to log out must always end up logged out of the app on the device in front of them,
+     * whatever the network is doing. Their session at the server isn't the app's to end, so
+     * the next authorize() goes straight through (README.md, logout()).
      *
      * @returns {Promise<void>}
      */
@@ -385,7 +405,12 @@ class OAuthClient {
         this._loggedOut = true;
         this.clearTokens();
 
-        if (tokens && tokens.refresh_token) {
+        /* The refresh token, where there is one: revoking it revokes its whole grant,
+         * access tokens included. A client that issues none has only the access token,
+         * which would otherwise stay valid at the server until it expired. */
+        const hint = tokens && tokens.refresh_token ? 'refresh_token' : 'access_token';
+        const token = tokens && tokens[hint];
+        if (token) {
             try {
                 /* keepalive: sent even if the page goes before it's answered, as an app
                  * that moves on once logout() is called may make it */
@@ -394,8 +419,8 @@ class OAuthClient {
                     keepalive: true,
                     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                     body: new URLSearchParams({
-                        token: tokens.refresh_token,
-                        token_type_hint: 'refresh_token',
+                        token,
+                        token_type_hint: hint,
                         client_id: this.clientId
                     })
                 });
@@ -436,105 +461,6 @@ class OAuthClient {
         }
     }
 
-    /**
-     * Acquire a cross-tab refresh lock using write-then-verify pattern
-     *
-     * Two tabs may attempt to refresh simultaneously. Both write their tab ID
-     * to the same storage key. After a 50ms settle window, whichever
-     * tab ID remains in storage is the winner (last-writer-wins). The loser
-     * backs off and waits for the winner to complete the refresh.
-     *
-     * Stale locks (from crashed/closed tabs) expire after 10 seconds.
-     *
-     * A fresh lock held by THIS tab is refused just like one held by another tab, and
-     * that is deliberate. Two concurrent refreshAccessToken() calls can both clear the
-     * _refreshPromise guard, since there is an await between that check and the
-     * assignment — and letting the second one re-acquire would put two refreshes of the
-     * same rotating refresh token in flight. Sending the loser to
-     * _waitForRefreshedTokens is slower, but it is the correct outcome.
-     *
-     * @private
-     * @returns {Promise<boolean>} True if this tab acquired the lock
-     */
-    async _acquireRefreshLock() {
-        const now = Date.now();
-
-        // Check for existing fresh lock held by another tab
-        const lock = this._safeParse(this._tokenStorage.getItem(this._lockKey));
-        if (lock && now - lock.ts < LOCK_TTL_MS) {
-            return false;
-        }
-
-        // Write our claim
-        this._tokenStorage.setItem(this._lockKey,
-            JSON.stringify({ tabId: this._tabId, ts: now }));
-
-        // Settle window — let any concurrent writer finish
-        await new Promise(r => setTimeout(r, 50));
-
-        // Verify we still hold the lock
-        const check = this._safeParse(this._tokenStorage.getItem(this._lockKey));
-        return !!check && check.tabId === this._tabId;
-    }
-
-    /**
-     * Release the refresh lock (only if we own it)
-     * @private
-     */
-    _releaseRefreshLock() {
-        const lock = this._safeParse(this._tokenStorage.getItem(this._lockKey));
-        if (lock) {
-            if (lock.tabId === this._tabId) {
-                this._tokenStorage.removeItem(this._lockKey);
-            }
-        }
-    }
-
-    /**
-     * Wait for another tab to complete its token refresh
-     *
-     * Polls storage every 200ms for as long as a lock can be held (LOCK_TTL_MS,
-     * 10 seconds). Resolves as soon as the stored tokens change (the
-     * other tab finished refreshing). Stops as soon as the lock is gone with the
-     * tokens unchanged: that refresh failed and kept them, so nothing more is coming.
-     *
-     * @private
-     * @param {number} originalExpiresAt - expires_at before refresh, used to detect change
-     * @returns {Promise<Object>} Updated token data
-     * @throws {Error} If tokens are cleared or timeout reached
-     */
-    async _waitForRefreshedTokens(originalExpiresAt) {
-        /* Wait at least as long as the winner tab is allowed to hold the lock. Giving
-         * up sooner would mean a slow-but-healthy refresh looks like a dead session. */
-        const attempts = Math.ceil(LOCK_TTL_MS / 200);
-
-        for (let i = 0; i < attempts; i++) {
-            await new Promise(r => setTimeout(r, 200));
-            const tokens = this.getTokens();
-            if (!tokens) {
-                this._handleSessionExpired();
-                throw new Error('Session expired (cleared by another tab)');
-            }
-            if (tokens.expires_at !== originalExpiresAt) {
-                this._scheduleRefresh(tokens);
-                return tokens;
-            }
-            if (!this._tokenStorage.getItem(this._lockKey)) break;
-        }
-
-        /* The other refresh never landed new tokens (it stalled, or its request failed).
-         * That is not the same as the session being over, whatever the access token's
-         * age: the refresh token is kept, and only invalid_grant says it's dead. So use
-         * the access token if it's still valid, and otherwise fail this call alone. The
-         * caller's next one sends the refresh itself, and hears the real answer. */
-        const tokens = this.getTokens();
-        if (tokens && tokens.expires_at > Date.now()) {
-            return tokens;
-        }
-
-        throw new Error('Token refresh did not complete — not clearing session');
-    }
-
     /* ======================================================================
      * Token Refresh
      * ====================================================================== */
@@ -565,7 +491,8 @@ class OAuthClient {
      *
      * Handles token rotation: if the server issues a new refresh token,
      * it replaces the stored one. Concurrent calls are deduplicated
-     * (only one network request in flight at a time).
+     * (only one network request in flight at a time), and one tab
+     * refreshes at a time, the others taking the tokens it stored.
      *
      * @returns {Promise<Object>} New token data {access_token, refresh_token, expires_at}
      * @throws {Error} If refresh fails (a dead refresh token also triggers onSessionExpired)
@@ -574,25 +501,85 @@ class OAuthClient {
         // Deduplicate concurrent refresh attempts within this tab
         if (this._refreshPromise) return this._refreshPromise;
 
-        const tokens = this.getTokens();
-        if (!tokens || !tokens.refresh_token) {
+        const before = this.getTokens();
+        if (!before || !before.refresh_token) {
             this._handleSessionExpired();
             throw new Error('No refresh token available');
         }
 
-        // Acquire cross-tab lock (prevents multiple tabs from refreshing)
-        const acquired = await this._acquireRefreshLock();
-        if (!acquired) {
-            return this._waitForRefreshedTokens(tokens.expires_at);
-        }
-
-        this._refreshPromise = this._executeRefresh(tokens.refresh_token);
+        /* A refresh token works once, and the server takes a second use for theft and ends
+         * the grant, so two tabs mustn't both send it. The browser holds the lock for as long
+         * as this tab's request takes, however slow, and gives it to the next tab when it's
+         * answered or this one is gone. Set with no await since the check above, so two calls
+         * in this tab can't both get here. */
+        this._refreshPromise = navigator.locks.request(this._lockName, async () => {
+            const tokens = await this._newestTokens();
+            if (!tokens || !tokens.refresh_token) {
+                this._handleSessionExpired();
+                throw new Error('Session expired (cleared by another tab)');
+            }
+            if (tokens.access_token !== before.access_token) {
+                /* Another tab refreshed while this one waited */
+                this._scheduleRefresh(tokens);
+                return tokens;
+            }
+            const refreshed = await this._executeRefresh(tokens.refresh_token);
+            await this._holdStoredAt();
+            return refreshed;
+        });
         try {
             return await this._refreshPromise;
         } finally {
             this._refreshPromise = null;
-            this._releaseRefreshLock();
         }
+    }
+
+    /**
+     * The stored tokens, once this tab's copy of storage has the newest. Called with the
+     * refresh lock held.
+     *
+     * Each tab reads storage from a copy of its own. Another tab's write reaches it by a road
+     * the lock can overtake, so a tab just given the lock could read, and send, the refresh
+     * token the last one has spent. That's why a tab that has refreshed holds a second lock,
+     * named for when it stored the new tokens (_holdStoredAt), before it gives up the first.
+     * The browser takes requests, releases and queries for locks in one order for every tab,
+     * so what's held here says whether this tab's copy is behind.
+     *
+     * @private
+     * @returns {Promise<Object|null>}
+     */
+    async _newestTokens() {
+        const mark = `${this._lockName}@`;
+        const { held } = await navigator.locks.query();
+        const newest = Math.max(0, ...held.filter((lock) => lock.name.startsWith(mark))
+            .map((lock) => Number(lock.name.slice(mark.length))));
+        for (let waited = 0; ; waited += 10) {
+            const tokens = this.getTokens();
+            if (!tokens || (tokens.stored_at || 0) >= newest) return tokens;
+            if (waited >= 5000) {
+                throw new Error('Tokens another tab refreshed have not reached this one — not clearing session');
+            }
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+    }
+
+    /**
+     * Tell the other tabs when the tokens now stored were stored, by a lock with that in its
+     * name (_newestTokens). Resolves once it's held, and it's held for half a minute, by when
+     * every copy of storage has them.
+     *
+     * @private
+     * @returns {Promise<void>}
+     */
+    _holdStoredAt() {
+        const tokens = this.getTokens();
+        if (!tokens) return Promise.resolve();
+        return new Promise((held) => {
+            navigator.locks.request(`${this._lockName}@${tokens.stored_at}`, () => {
+                held();
+                return new Promise((release) => setTimeout(release, 30000));
+            }).catch(held);  /* The page is going: its tokens are stored all the same */
+        });
     }
 
     /**
@@ -703,9 +690,12 @@ class OAuthClient {
             return;
         }
 
+        /* A timer's delay is held in 32 bits, signed: past 2^31 - 1 ms, 24.8 days, it wraps
+         * to a negative one, which runs at once, and each token refreshed at once schedules
+         * the next. A token that lives longer is refreshed at 24.8 days instead. */
         this._refreshTimer = setTimeout(() => {
             this.refreshAccessToken().catch(() => {});
-        }, refreshIn);
+        }, Math.min(refreshIn, 0x7fffffff));
     }
 
     /**
@@ -749,13 +739,13 @@ class OAuthClient {
     async fetchWithToken(url, options = {}) {
         let tokens = await this._ensureFreshTokens();
 
-        const response = await fetch(url, {
-            ...options,
-            headers: {
-                ...options.headers,
-                'Authorization': `Bearer ${tokens.access_token}`
-            }
-        });
+        /* The caller's headers in any form fetch takes them: an object, a Headers, or pairs */
+        const send = () => {
+            const headers = new Headers(options.headers);
+            headers.set('Authorization', `Bearer ${tokens.access_token}`);
+            return fetch(url, { ...options, headers });
+        };
+        const response = await send();
 
         /* Retry once on 401 — the token may have been revoked server-side between the
          * expiry check and the request.
@@ -768,13 +758,7 @@ class OAuthClient {
          * to know this retry is not stream-safe. */
         if (response.status === 401 && tokens.refresh_token) {
             tokens = await this.refreshAccessToken();
-            return fetch(url, {
-                ...options,
-                headers: {
-                    ...options.headers,
-                    'Authorization': `Bearer ${tokens.access_token}`
-                }
-            });
+            return send();
         }
 
         return response;
@@ -812,9 +796,9 @@ class OAuthClient {
      * Call this when the client instance is no longer needed
      * (e.g., on page unload or when switching accounts).
      *
-     * A refresh in flight still lands, and stores its tokens for other tabs (the
-     * token it sent is spent). Past that a destroyed instance schedules no refresh
-     * and calls none of its callbacks.
+     * A refresh in flight still lands, and stores its tokens for other tabs, which
+     * wait for it (the token it sent is spent). Past that a destroyed instance
+     * schedules no refresh and calls none of its callbacks.
      */
     destroy() {
         this._destroyed = true;

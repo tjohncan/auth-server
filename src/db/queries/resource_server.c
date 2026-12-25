@@ -240,7 +240,7 @@ int resource_server_list_all(db_handle_t *db, long long user_account_pin,
     }
 
     build_rc |= str_appendf(sql, sizeof(sql), &pos,
-        "ORDER BY rs.code_name "
+        "ORDER BY rs.code_name, rs.pin "  /* a retired one's name can repeat (client_list_all) */
         "LIMIT " P"%d OFFSET " P"%d", param_count, param_count + 1);
 
     if (build_rc != 0) {
@@ -422,7 +422,11 @@ int resource_server_get_by_id(db_handle_t *db, const unsigned char *server_id,
 
     if (rc != DB_ROW) {
         db_finalize(stmt);
-        log_debug("Resource server not found or user not authorized");
+        if (rc == DB_DONE) {
+            log_debug("Resource server not found or user not authorized");
+            return 1;
+        }
+        log_error("Failed to look up resource server");
         return -1;
     }
 
@@ -597,7 +601,7 @@ int resource_server_update(db_handle_t *db, const unsigned char *server_id,
 
     /* Prepare statement */
     db_stmt_t *stmt = NULL;
-    if (db_prepare(db, &stmt, sql) != 0) {
+    if (db_prepare_once(db, &stmt, sql) != 0) {
         log_error("Failed to prepare resource_server_update statement");
         return -1;
     }
@@ -834,7 +838,7 @@ int resource_server_key_list(db_handle_t *db,
     if (is_org_key_auth) {
         /* Org key authentication - verify key is active */
         build_rc |= str_appendf(sql, sizeof(sql), &pos,
-            "SELECT rsk.id, rsk.is_active, rsk.generated_at, rsk.note, "
+            "SELECT rsk.id, rsk.is_active, " TIMESTAMP_TEXT("rsk.generated_at") ", rsk.note, "
             "COUNT(*) OVER() as total_count "
             "FROM " TBL_RESOURCE_SERVER_KEY " rsk "
             "JOIN " TBL_RESOURCE_SERVER " rs ON rs.pin = rsk.resource_server_pin "
@@ -845,7 +849,7 @@ int resource_server_key_list(db_handle_t *db,
     } else {
         /* Session authentication - verify user is org admin */
         build_rc |= str_appendf(sql, sizeof(sql), &pos,
-            "SELECT rsk.id, rsk.is_active, rsk.generated_at, rsk.note, "
+            "SELECT rsk.id, rsk.is_active, " TIMESTAMP_TEXT("rsk.generated_at") ", rsk.note, "
             "COUNT(*) OVER() as total_count "
             "FROM " TBL_RESOURCE_SERVER_KEY " rsk "
             "JOIN " TBL_RESOURCE_SERVER " rs ON rs.pin = rsk.resource_server_pin "
@@ -1226,8 +1230,9 @@ int rs_client_user_unlink(db_handle_t *db, long long client_pin,
 
     /* Unlinking withdraws the user's access through this client. The use-time
      * checks read the link, but linking the user again would bring back every
-     * token the pair still held, so the pair's refresh and access tokens are
-     * revoked as the link goes. On every call, the link there or not, so calling
+     * token the pair still held, and let a code they hold still be exchanged, so
+     * the pair's codes are spent and their refresh and access tokens revoked as
+     * the link goes. On every call, the link there or not, so calling
      * it again sweeps up a token issued while an unlink ran. A universal client
      * needs no link to sign anyone in, so unlinking from one withdraws nothing
      * and revokes nothing. Sessions stay: they are the user's, not the client's. */
@@ -1235,13 +1240,21 @@ int rs_client_user_unlink(db_handle_t *db, long long client_pin,
         "DELETE FROM " TBL_CLIENT_USER " "
         "WHERE client_pin = " P"1 AND user_account_pin = " P"2",
 
+        /* Before the tokens, so that on PostgreSQL an exchange under way, which holds
+         * its code's row, is waited for, and the tokens it made are revoked with the rest */
+        "UPDATE " TBL_AUTHORIZATION_CODE " "
+        "SET is_exchanged = " BOOL_TRUE ", exchanged_at = " NOW ", updated_at = " NOW " "
+        "WHERE client_pin = " P"1 AND user_account_pin = " P"2 AND is_exchanged = " BOOL_FALSE " "
+        "AND expected_expiry > " NOW,
+
         "UPDATE " TBL_REFRESH_TOKEN " "
         "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
         "WHERE client_pin = " P"1 AND user_account_pin = " P"2 AND is_revoked = " BOOL_FALSE,
 
         "UPDATE " TBL_ACCESS_TOKEN " "
         "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
-        "WHERE client_pin = " P"1 AND user_account_pin = " P"2 AND is_revoked = " BOOL_FALSE,
+        "WHERE client_pin = " P"1 AND user_account_pin = " P"2 AND is_revoked = " BOOL_FALSE " "
+        "AND expected_expiry > " NOW,
     };
     size_t step_count = is_universal ? 1 : sizeof(steps) / sizeof(steps[0]);
 
@@ -1287,14 +1300,17 @@ int rs_client_user_list(db_handle_t *db, long long client_pin,
         return -1;
     }
 
+    /* The page of links first, then its accounts: joined before the page is taken, every
+     * account linked would be read for each one */
     const char *sql =
         "SELECT UA.id, UA.username, UA.is_active, "
-        "COUNT(*) OVER() as total_count "
-        "FROM " TBL_CLIENT_USER " CU "
+        "(SELECT COUNT(*) FROM " TBL_CLIENT_USER " WHERE client_pin = " P"1) AS total_count "
+        "FROM (SELECT user_account_pin, created_at, pin FROM " TBL_CLIENT_USER " "
+        "      WHERE client_pin = " P"1 "
+        "      ORDER BY created_at ASC, pin ASC "
+        "      LIMIT " P"2 OFFSET " P"3) CU "
         "JOIN " TBL_USER_ACCOUNT " UA ON UA.pin = CU.user_account_pin "
-        "WHERE CU.client_pin = " P"1 "
-        "ORDER BY CU.created_at ASC "
-        "LIMIT " P"2 OFFSET " P"3";
+        "ORDER BY CU.created_at ASC, CU.pin ASC";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {

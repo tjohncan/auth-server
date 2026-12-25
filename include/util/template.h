@@ -21,6 +21,14 @@
 int template_init(const char *templates_dir);
 
 /*
+ * Pass every template loaded through rewrite once, at startup: what it returns, heap
+ * allocated, takes the template's place.
+ *
+ * Returns: 0 on success, -1 if rewrite returned NULL
+ */
+int template_rewrite(char *(*rewrite)(const char *content));
+
+/*
  * Whether a template was loaded, by its name under the directory
  * (e.g. "pages/verify-email.html"). For use after template_init.
  *

@@ -1,8 +1,11 @@
-/* Define POSIX features before including headers */
-#define _POSIX_C_SOURCE 200809L
+/* POSIX features, and pthread_timedjoin_np (glibc and musl) */
+#define _GNU_SOURCE
 
 #include "util/log.h"
 #include "util/config.h"
+#ifdef EMAIL_SUPPORT
+#include "util/email.h"
+#endif
 #include "db/db.h"
 #include "db/db_pool.h"
 #include "db/cleaner.h"
@@ -33,6 +36,7 @@
 #include <stdatomic.h>
 #include <errno.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/socket.h>
@@ -46,9 +50,16 @@ static void worker_thread_cleanup(void) {
     signing_key_thread_cleanup();
 }
 
-static EventLoopPool * volatile global_pool = NULL;
+static _Atomic(EventLoopPool *) global_pool = NULL;
 static pthread_t cleaner_thread;
 static bool cleaner_started = false;
+
+/* Stop serving, once: whoever comes first (a signal, a worker, the cleaner) takes the pool,
+ * and main, which waits for the stop, frees it only after that. Safe in a signal handler. */
+static void stop_serving(void) {
+    EventLoopPool *pool = atomic_exchange(&global_pool, NULL);
+    if (pool) event_loop_pool_stop(pool);
+}
 
 /* ============================================================================
  * The instance lock (db/instance_lock.h): held shared while the server runs
@@ -96,7 +107,7 @@ static int hold_instance_lock(db_handle_t *db) {
         log_error("A maintenance run holds the database: this instance stops, since what it "
                   "serves with is being replaced. Start it after the run.");
         atomic_store(&g_lock_lost, true);
-        if (global_pool) event_loop_pool_stop((EventLoopPool *)global_pool);
+        stop_serving();
         return 1;
     }
     if (rc != 0) return -1;
@@ -117,7 +128,7 @@ static int hold_instance_lock(db_handle_t *db) {
                       "(after a PostgreSQL restart, say): this instance stops, since its field "
                       "keys are the old ones. Start it with the new encryption_key.");
             atomic_store(&g_lock_lost, true);
-            if (global_pool) event_loop_pool_stop((EventLoopPool *)global_pool);
+            stop_serving();
             return 1;
         }
         if (same != 1) return -1;
@@ -292,6 +303,7 @@ static int run_rekey(const config_t *config, const char *connection_string) {
         log_warn("encryption_key is the shipped default: this re-seals everything under a "
                  "published key");
     }
+    if (config_check_password_hashing(config) != 0) return 1;  /* logged */
 
     db_handle_t *db;
     int lock_fd;
@@ -375,27 +387,50 @@ const config_t *g_config = NULL;
 /*
  * Signal handler for graceful shutdown
  *
- * IMPORTANT: Signal handlers must only call async-signal-safe functions.
- * event_loop_pool_stop_signal_safe() is safe - it only sets boolean flags.
+ * IMPORTANT: Signal handlers must only call async-signal-safe functions, and leave errno as
+ * it was.
  */
 static void signal_handler(int signum) {
     (void)signum;
-
-    /* Stop workers by setting their running flags to false */
-    if (global_pool) {
-        event_loop_pool_stop_signal_safe((EventLoopPool *)global_pool);
-    }
+    int saved = errno;
+    stop_serving();
+    errno = saved;
 }
 
 /*
- * Install signal handlers for graceful shutdown
+ * SIGINT and SIGTERM until there's a pool to stop: end the process at once, as their
+ * default action would. A handler all the same: as process 1, which the server is in its
+ * container, it's sent only the signals it handles, and the kernel drops the rest. What it
+ * was doing, a maintenance run or the start, is a transaction, so ending there undoes it.
+ *
+ * It dies of the signal where it can, rather than exit: a shell script that ran it stops at
+ * Ctrl-C only if the signal is what ended the program, and goes on to its next line if not.
  */
-static void setup_signal_handlers(void) {
+static void stop_now(int signum) {
+    raise(signum);  /* ends the process, unless it's process 1 */
+    _exit(128 + signum);
+}
+
+/* The signals the server ignores while it serves */
+static void ignore_signals(void) {
+    /* Broken pipe on write */
+    signal(SIGPIPE, SIG_IGN);
+
+#ifdef EMAIL_SUPPORT
+    /* Auto-reap child processes (email delivery forks without waitpid) */
+    signal(SIGCHLD, SIG_IGN);
+#endif
+}
+
+/* What SIGINT and SIGTERM do: stop_now first, then signal_handler once global_pool is set,
+ * which before that would have nothing to stop and lose the signal */
+static void handle_stop_signals(void (*handler)(int)) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = signal_handler;
+    sa.sa_handler = handler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
+    /* For stop_now's raise: the default action back in place, and the signal not held */
+    sa.sa_flags = handler == stop_now ? (int)(SA_RESETHAND | SA_NODEFER) : 0;
 
     if (sigaction(SIGINT, &sa, NULL) == -1) {
         log_warn("Failed to install SIGINT handler");
@@ -404,14 +439,6 @@ static void setup_signal_handlers(void) {
     if (sigaction(SIGTERM, &sa, NULL) == -1) {
         log_warn("Failed to install SIGTERM handler");
     }
-
-    /* Ignore SIGPIPE (broken pipe on write) */
-    signal(SIGPIPE, SIG_IGN);
-
-#ifdef EMAIL_SUPPORT
-    /* Auto-reap child processes (email delivery forks without waitpid) */
-    signal(SIGCHLD, SIG_IGN);
-#endif
 }
 
 /*
@@ -517,35 +544,32 @@ static int router_request_handler(Connection *conn,
         return *out_response ? 0 : -1;
     }
 
-    log_info("[Connection %lu] %s %s", conn->connection_id, req.method_str, req.path);
+    /* At info a request has one line, once it's answered: each is a system call. This one
+       names a request whose answer never comes, one that crashes or hangs its worker. */
+    log_debug("[Connection %lu] %s %s", conn->connection_id, req.method_str, req.path);
 
     /* Dispatch to router */
     HttpResponse *resp = router_dispatch(router, &req);
+    if (resp) {
+        int status_code = resp->status_code;
+        *out_response = http_response_serialize(resp, out_len);
+        http_response_free(resp);
+        if (*out_response) {
+            log_info("[Connection %lu] %s %s: %d (%zu bytes)%s", conn->connection_id,
+                     req.method_str, req.path, status_code, *out_len,
+                     conn->admin_listener ? " on the admin listener" : "");
+        } else {
+            log_error("[Connection %lu] Failed to serialize response", conn->connection_id);
+        }
+    } else {
+        log_error("[Connection %lu] Router returned NULL", conn->connection_id);
+    }
 
     http_request_cleanup(&req);
     OPENSSL_cleanse(request_copy, request_len);
     free(request_copy);
 
-    if (!resp) {
-        log_error("[Connection %lu] Router returned NULL", conn->connection_id);
-        return -1;
-    }
-
-    int status_code = resp->status_code;
-
-    /* Serialize response */
-    *out_response = http_response_serialize(resp, out_len);
-    http_response_free(resp);
-
-    if (!*out_response) {
-        log_error("[Connection %lu] Failed to serialize response", conn->connection_id);
-        return -1;
-    }
-
-    log_info("[Connection %lu] Sending %d response (%zu bytes)",
-             conn->connection_id, status_code, *out_len);
-
-    return 0;
+    return *out_response ? 0 : -1;
 }
 
 /*
@@ -576,6 +600,18 @@ static int init_field_keys(db_handle_t *db, const config_t *config) {
     if (have == 0) {
         log_info("Field encryption initialized (encryption_key stretched with %s, %d iterations)",
                  params.method, params.iterations);
+        /* Set when the database was made or last re-keyed, whatever the settings say since.
+           Raising the count comes first only where the settings would make another weak one:
+           under argon2id the same setting has another scale, and 600,000 refuses the start */
+        if (strcmp(params.method, "pbkdf2-sha256") == 0 &&
+            params.iterations < STRICT_PBKDF2_MIN_ITERATIONS) {
+            int still_low = config->secret_hashing_algorithm == PASSWORD_HASH_PBKDF2_SHA256 &&
+                            config->secret_hash_max_iterations < STRICT_PBKDF2_MIN_ITERATIONS;
+            log_warn("The encryption key's stretch stays at %d pbkdf2-sha256 iterations, under %d, "
+                     "until a re-key: %swith every instance stopped, run ./auth-server --rekey "
+                     "(sql/README.md)", params.iterations, STRICT_PBKDF2_MIN_ITERATIONS,
+                     still_low ? "raise secret_hash_max_iterations and, " : "");
+        }
     } else {
         log_warn("encryption_key is used without stretching (no encryption_params row): with "
                  "every instance stopped, ./auth-server --rekey adds it (sql/README.md)");
@@ -612,6 +648,11 @@ static const char *admin_socket_of(const config_t *config) {
 
 /* A worker's connections on the public port at most, where descriptors allow */
 #define CONNECTIONS_PER_WORKER 1024
+
+/* How long a stop goes on once the workers are done with: for an email being sent, and for
+ * the cleaner. With WORKER_STOP_SECONDS (event_loop.c) it's under the ten seconds the
+ * compose file gives the container. */
+#define LAST_STOP_SECONDS 4
 
 /*
  * The connections each worker may hold on the public port, sized so that limit is
@@ -826,7 +867,23 @@ static int run_admin_client(const config_t *config, const char *method, const ch
     return 0;
 }
 
+/* A warning when a file's mode lets every user on the host read it */
+static void warn_if_open_to_all(const char *path) {
+    struct stat st;
+    if (stat(path, &st) == 0 && (st.st_mode & S_IROTH)) {
+        log_warn("%s holds secrets, and its mode, %04o, lets every user on this host read them: "
+                 "chmod 600, owned by the user the server runs as", path,
+                 (unsigned)(st.st_mode & 07777));
+    }
+}
+
 int main(int argc, char **argv) {
+    handle_stop_signals(stop_now);
+
+    /* A file made from here is its own user's alone: the SQLite database, which SQLite makes
+       0644 and gives its WAL the mode of, or what the email command writes, links in it */
+    umask(077);
+
     /* No arguments serves. One maintenance mode runs once and exits, and so does
        one admin call. */
     const char *mode = argc == 2 ? argv[1] : NULL;
@@ -869,12 +926,14 @@ int main(int argc, char **argv) {
         log_error("Failed to load configuration");
         return 1;
     }
+    /* The email command, and what it runs in turn, needs none of them */
+    config_unset_secret_env(config);
 
     /* Apply configured log level (parsed from config file / env var) */
     log_init(config->log_level);
 
     if (drophistory || rekey) {
-        char pg_buf[512];
+        char pg_buf[1024];
         const char *connection_string;
         int rc = connection_string_for(config, pg_buf, sizeof(pg_buf), &connection_string) != 0 ? 1
                  : drophistory ? run_drophistory(config, connection_string)
@@ -884,11 +943,7 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    /* Serving only. A maintenance run above keeps the default dispositions, so
-       Ctrl-C or SIGTERM stops it: its changes are one transaction, and a run
-       stopped part way is finished by running it again (sql/README.md). */
-    setup_signal_handlers();
-    log_info("Signal handlers installed");
+    ignore_signals();
 
     /* Only --rekey reads it: a server has no use for the old passphrase */
     if (config->encryption_key_previous) {
@@ -992,6 +1047,15 @@ int main(int argc, char **argv) {
         config_free(config);
         return 1;
     }
+    /* No refusal, strict or not: the mode is the host's, and some mounts make up their own */
+    if (config->secrets_in_file) warn_if_open_to_all("auth.conf");
+    if (config->db_type == DB_TYPE_SQLITE) warn_if_open_to_all(config->db_path);
+#ifdef EMAIL_SUPPORT
+    if (!email_configured(config)) {
+        log_warn("email_command isn't set, so this server sends no email: addresses can't be "
+                 "verified, and requests for a password reset or sign-in link are refused");
+    }
+#endif
     /* The field keys themselves are derived once the database is open: how the
        key is stretched is recorded there (init_field_keys) */
 
@@ -1015,7 +1079,7 @@ int main(int argc, char **argv) {
 
     /* Initialize database pool */
     log_info("Initializing database pool...");
-    char pg_conn_str[512];
+    char pg_conn_str[1024];
     const char *connection_string;
     if (connection_string_for(config, pg_conn_str, sizeof(pg_conn_str), &connection_string) != 0) {
         encrypt_cleanup();
@@ -1175,11 +1239,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Register static files from ./static/ directory */
-    register_static_files(router, config);
-
-    /* Load templates from ./templates/ directory: every one this build renders */
-    if (template_init("./templates") != 0 || missing_templates("./templates") != 0) {
+    /* Register static files from ./static/ directory, then load templates from
+       ./templates/: every one this build renders, linking to the static files' versions */
+    if (register_static_files(router, config) != 0 ||
+        template_init("./templates") != 0 || missing_templates("./templates") != 0 ||
+        template_rewrite(static_version_links) != 0) {
         router_destroy(router);
         db_pool_shutdown();
         encrypt_cleanup();
@@ -1222,22 +1286,47 @@ int main(int argc, char **argv) {
     log_info("Press Ctrl+C to stop");
     log_info("=======================================================");
 
-    /* Set global pool for signal handler */
-    global_pool = pool;
+    /* From here, a stop signal drains the workers */
+    atomic_store(&global_pool, pool);
+    handle_stop_signals(signal_handler);
 
     /* Start event loop (blocks until shutdown signal) */
-    int serve_rc = event_loop_pool_start(pool);
+    int busy = 0;
+    int serve_rc = event_loop_pool_start(pool, &busy);
+    int exit_code = (serve_rc != 0 || atomic_load(&g_lock_lost)) ? 1 : 0;
+
+    /* What's left ends by one deadline: the cleaner is told now, and joined below */
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += LAST_STOP_SECONDS;
+    if (cleaner_started) cleaner_request_stop();
+#ifdef EMAIL_SUPPORT
+    email_wait(&deadline);
+#endif
+
+    /* A worker still in a request uses all of this, so none of it is freed. Its connection
+       goes with the process, and what it was in is the database's to finish or undo whole. */
+    if (busy > 0) {
+        log_info("=== Auth Server Stopped ===");
+        _exit(exit_code);
+    }
 
     /* Cleanup */
     log_info("Shutting down...");
-    global_pool = NULL;
+    atomic_store(&global_pool, NULL);  /* where the workers failed to start, with no stop */
     event_loop_pool_destroy(pool);
     router_destroy(router);
 
-    /* Stop cleaner thread (if it was started) */
+    /* Stop cleaner thread (if it was started). It looks up between statements, and one can
+       last: a VACUUM of a big table, or a purge waiting on a lock someone else holds. The
+       port is closed by now, so that isn't waited out. Its connection goes with the
+       process, and what it was in is the database's to finish or undo whole. */
     if (cleaner_started) {
-        cleaner_request_stop();
-        pthread_join(cleaner_thread, NULL);
+        if (pthread_timedjoin_np(cleaner_thread, NULL, &deadline) != 0) {
+            log_warn("The cleaner is still in a statement: leaving it to the database");
+            log_info("=== Auth Server Stopped ===");
+            _exit(exit_code);
+        }
         log_info("Cleaner thread stopped");
     }
 
@@ -1251,5 +1340,5 @@ int main(int argc, char **argv) {
     config_free(config);
 
     log_info("=== Auth Server Stopped ===");
-    return (serve_rc != 0 || atomic_load(&g_lock_lost)) ? 1 : 0;
+    return exit_code;
 }

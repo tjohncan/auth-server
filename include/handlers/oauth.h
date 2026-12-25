@@ -2,6 +2,7 @@
 #define HANDLERS_OAUTH_H
 
 #include "db/db.h"
+#include "db/queries/oauth.h"
 #include "crypto/signing_keys.h"
 
 /*
@@ -39,7 +40,8 @@ void oauth_token_response_free(oauth_token_response_t *resp);
 typedef struct {
     char *code;  /* Authorization code (stateless JWT) - caller must free */
     char *state; /* State parameter (CSRF protection) - caller must free */
-    long long user_account_pin;  /* Set on rc=-3 (MFA required) for method lookup */
+    long long user_account_pin;  /* Set on rc=-3 (MFA required) for method lookup, and on
+                                    rc=-8, whose page names the account */
     char client_name[1024];      /* Set on rc=-8 for a client named by its ID: its
                                     display name, for the consent page */
 } oauth_authorize_response_t;
@@ -62,9 +64,11 @@ void oauth_authorize_response_free(oauth_authorize_response_t *resp);
  *   client_id       - Client UUID (16 bytes)
  *   redirect_uri    - Redirect URI (must be registered for client)
  *   scope           - Requested scopes (optional, space-separated)
- *   code_challenge  - PKCE code challenge (optional for confidential, required for public)
- *   code_challenge_method - PKCE method: "S256" (NULL if no PKCE)
+ *   code_challenge  - PKCE code challenge (required, for a confidential client too)
+ *   code_challenge_method - PKCE method: "S256", the only one taken
  *   state           - State parameter from client (CSRF protection, optional)
+ *   refused         - What the caller found wrong with the request, NULL if nothing: the
+ *                     answer is then -1, where it would otherwise go on to PKCE
  *   session_token   - Browser session token from cookie
  *   document_pin    - For a client named by its document's URL, the document (its
  *                     redirect URIs are the document's); 0 for a client named by its ID
@@ -77,7 +81,7 @@ void oauth_authorize_response_free(oauth_authorize_response_t *resp);
  *   out_response    - Output: Authorization response (caller must free)
  *
  * Returns: 0 on success,
- *          -1 if the request is invalid (its PKCE parameters),
+ *          -1 if the request is invalid (refused, or its PKCE parameters),
  *          -2 if session not authenticated (need login),
  *          -3 if MFA required but not completed,
  *          -4 if client not found or redirect_uri not registered (do NOT redirect),
@@ -86,7 +90,8 @@ void oauth_authorize_response_free(oauth_authorize_response_t *resp);
  *          -7 if the server failed after it was,
  *          -8 if the user's consent is still to be asked (out_response->client_name
  *             names a client named by its ID),
- *          -9 if the user declined it
+ *          -9 if the user declined it,
+ *          -10 if the client's grant type isn't authorization_code
  */
 int oauth_authorize(db_handle_t *db,
                     const unsigned char *client_id,
@@ -95,6 +100,7 @@ int oauth_authorize(db_handle_t *db,
                     const char *code_challenge,
                     const char *code_challenge_method,
                     const char *state,
+                    const char *refused,
                     const char *session_token,
                     long long document_pin,
                     int consent,
@@ -110,10 +116,12 @@ int oauth_authorize(db_handle_t *db,
  *
  * Parameters:
  *   db             - Database handle
- *   client_id      - Client UUID (16 bytes)
+ *   client_row     - The client, as the caller's authentication looked it up
+ *                    (oauth_client_lookup): active, in an active organization
  *   code           - Authorization code from client
  *   redirect_uri   - Redirect URI (must match code's redirect_uri)
- *   code_verifier  - PKCE code verifier (optional for confidential clients, required for public)
+ *   code_verifier  - PKCE code verifier, required for every client: 43 to 128 unreserved
+ *                    characters (RFC 7636)
  *   resource       - Resource server address (RFC 8707, optional - NULL uses client's single linked resource if unambiguous)
  *   out_response   - Output: Token response (caller must free with oauth_token_response_free)
  *
@@ -125,7 +133,7 @@ int oauth_authorize(db_handle_t *db,
  *          the code still holds
  */
 int oauth_exchange_authorization_code(db_handle_t *db,
-                                       const unsigned char *client_id,
+                                       const oauth_client_info_t *client_row,
                                        const char *code,
                                        const char *redirect_uri,
                                        const char *code_verifier,
@@ -141,7 +149,8 @@ int oauth_exchange_authorization_code(db_handle_t *db,
  *
  * Parameters:
  *   db             - Database handle
- *   client_id      - Client UUID (16 bytes)
+ *   client_row     - The client, as the caller's authentication looked it up
+ *                    (oauth_client_lookup): active, in an active organization
  *   refresh_token  - Refresh token from client
  *   scope          - Requested scope (optional, must be subset of original)
  *   resource       - Resource server address (RFC 8707, optional - NULL uses client's single linked resource if unambiguous)
@@ -155,7 +164,7 @@ int oauth_exchange_authorization_code(db_handle_t *db,
  *          still holds
  */
 int oauth_refresh_access_token(db_handle_t *db,
-                                const unsigned char *client_id,
+                                const oauth_client_info_t *client_row,
                                 const char *refresh_token,
                                 const char *scope,
                                 const char *resource,

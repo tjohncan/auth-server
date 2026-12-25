@@ -215,27 +215,20 @@ h4 {
 
 /* ---- Modal dialogs ---- */
 
-.modal-overlay {
-    position: fixed;
-    top: 0; left: 0;
-    width: 100%; height: 100%;
-    background: rgba(0,0,0,0.5);
-    z-index: 1000;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+.modal {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 662px;
+    max-height: calc(80vh + 62px);
+    overflow-y: auto;
+    padding: 30px;
+    background: #1a1a1a;
+    color: inherit;
+    border: 1px solid #666;
+    border-radius: 8px;
 }
 
-.modal-box {
-    background: #1a1a1a;
-    padding: 30px;
-    max-width: 600px;
-    width: 90%;
-    border-radius: 8px;
-    border: 1px solid #666;
-    max-height: 80vh;
-    overflow-y: auto;
-}
+.modal::backdrop { background: rgba(0,0,0,0.5); }
 
 .modal-message { margin: 0 0 20px; line-height: 1.5; }
 
@@ -335,14 +328,6 @@ h4 {
     line-height: 1.8;
 }
 
-/* ---- Duration picker ---- */
-
-.duration-custom::-webkit-inner-spin-button,
-.duration-custom::-webkit-outer-spin-button {
-    -webkit-appearance: none;
-    margin: 0;
-}
-
 .flex-wrap-actions {
     display: flex;
     flex-wrap: wrap;
@@ -350,8 +335,4 @@ h4 {
 }
 .flex-wrap-actions > :last-child {
     margin-left: auto;
-}
-
-.duration-custom {
-    -moz-appearance: textfield;
 }

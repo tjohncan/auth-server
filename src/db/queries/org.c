@@ -99,6 +99,43 @@ int org_exists(db_handle_t *db, const char *code_name) {
     }
 }
 
+int org_set_active(db_handle_t *db, const char *code_name, int active) {
+    if (!db || !code_name) {
+        log_error("Invalid arguments to org_set_active");
+        return -1;
+    }
+
+    const char *sql =
+        "UPDATE " TBL_ORGANIZATION " "
+        "SET is_active = " P"1, updated_at = " NOW " "
+        "WHERE code_name = " P"2 AND is_active IS DISTINCT FROM " P"1 "
+        "RETURNING pin";
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare org_set_active statement");
+        return -1;
+    }
+    db_bind_int(stmt, 1, active ? 1 : 0);
+    db_bind_text(stmt, 2, code_name, -1);
+
+    int rc = db_step(stmt);
+    db_finalize(stmt);
+
+    if (rc == DB_ROW) {
+        log_info("Organization %s: code_name='%s'", active ? "activated" : "deactivated",
+                 code_name);
+        return 0;
+    }
+    if (rc != DB_DONE) {
+        log_error("Failed to set organization active: code_name='%s'", code_name);
+        return -1;
+    }
+    /* Nothing written: already so, or not there */
+    int exists = org_exists(db, code_name);
+    return exists < 0 ? -1 : exists ? 0 : 1;
+}
+
 int org_list_all_unscoped(db_handle_t *db,
                           int limit, int offset,
                           const int *filter_is_active,
@@ -599,7 +636,7 @@ int org_update(db_handle_t *db, const unsigned char *org_id,
 
     /* Prepare statement */
     db_stmt_t *stmt = NULL;
-    if (db_prepare(db, &stmt, sql) != 0) {
+    if (db_prepare_once(db, &stmt, sql) != 0) {
         log_error("Failed to prepare org_update statement");
         return -1;
     }
@@ -831,6 +868,11 @@ int organization_key_list(db_handle_t *db,
         return -1;
     }
 
+    if (limit <= 0 || offset < 0) {
+        log_error("Invalid limit/offset parameters: limit=%d, offset=%d", limit, offset);
+        return -1;
+    }
+
     *out_keys = NULL;
     *out_count = 0;
 
@@ -840,7 +882,8 @@ int organization_key_list(db_handle_t *db,
     size_t sql_len = 0;
     int build_rc = 0;
     build_rc |= str_appendf(sql, sizeof(sql), &sql_len,
-        "SELECT ok.id, ok.is_active, ok.generated_at, ok.note, COUNT(*) OVER() as total_count "
+        "SELECT ok.id, ok.is_active, " TIMESTAMP_TEXT("ok.generated_at") ", ok.note, "
+        "COUNT(*) OVER() as total_count "
         "FROM " TBL_ORGANIZATION_KEY " ok "
         "WHERE ok.organization_pin = " P"1");
 
@@ -850,13 +893,8 @@ int organization_key_list(db_handle_t *db,
     }
 
     build_rc |= str_appendf(sql, sizeof(sql), &sql_len,
-                       " ORDER BY ok.generated_at DESC, ok.pin DESC");
-
-    if (limit > 0) {
-        build_rc |= str_appendf(sql, sizeof(sql), &sql_len,
-                           " LIMIT " P"%d OFFSET " P"%d", param_count, param_count + 1);
-        param_count += 2;
-    }
+                       " ORDER BY ok.generated_at DESC, ok.pin DESC"
+                       " LIMIT " P"%d OFFSET " P"%d", param_count, param_count + 1);
 
     if (build_rc != 0) {
         log_error("organization_key_list SQL exceeded its %zu-byte buffer", sizeof(sql));
@@ -877,10 +915,8 @@ int organization_key_list(db_handle_t *db,
         db_bind_int(stmt, param++, *filter_is_active);
     }
 
-    if (limit > 0) {
-        db_bind_int(stmt, param++, limit);
-        db_bind_int(stmt, param++, offset);
-    }
+    db_bind_int(stmt, param++, limit);
+    db_bind_int(stmt, param++, offset);
 
     /* Build linked list of results */
     db_result_node_t *list = NULL, *list_tail = NULL;

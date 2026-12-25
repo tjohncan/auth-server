@@ -7,8 +7,9 @@
 /*
  * JWTs (JSON Web Tokens)
  *
- * Access tokens are ES256 (ECDSA P-256) JWTs, jwt_encode_es256 and
- * jwt_decode_es256, which resource servers can check against the server's JWKS.
+ * Access tokens are ES256 (ECDSA P-256) JWTs, jwt_encode_es256, which resource servers can
+ * check against the server's JWKS. The server doesn't decode them: it knows its own by the
+ * hash of the whole token (oauth_access_token_user, oauth_introspect_token).
  * Authorization codes are HS256 (HMAC-SHA256) JWTs, jwt_encode_auth_request and
  * jwt_decode_auth_request: the server's own, which only it checks, under a secret
  * it keeps.
@@ -73,31 +74,6 @@ int jwt_encode_es256(const jwt_claims_t *claims,
                      const char *kid,
                      char *out_token, size_t token_len);
 
-/*
- * Decode and verify a JWT access token with ES256 (ECDSA P-256)
- *
- * Parses JWT, validates ES256 signature, checks expiration, extracts claims.
- * Tries current public key first, falls back to prior key if signature fails.
- *
- * Parameters:
- *   token               - JWT string to decode
- *   current_public_pem  - Current public key in PEM format
- *   prior_public_pem    - Prior public key in PEM format (NULL if none)
- *   out_claims          - Output buffer for decoded claims
- *
- * Returns: 0 on success (token valid), negative on error/invalid/expired
- *
- * Example:
- *   jwt_claims_t claims;
- *   if (jwt_decode_es256(token, current_pub, prior_pub, &claims) == 0) {
- *       // Token valid, use claims.sub, claims.scope, etc.
- *   }
- */
-int jwt_decode_es256(const char *token,
-                     const char *current_public_pem,
-                     const char *prior_public_pem,
-                     jwt_claims_t *out_claims);
-
 /* ============================================================================
  * Authorization Request JWTs (Stateless Authorization Codes)
  * ============================================================================ */
@@ -106,8 +82,9 @@ int jwt_decode_es256(const char *token,
  * JWT claims structure for OAuth2 authorization requests
  *
  * Authorization codes are stateless JWTs signed with HMAC-SHA256.
- * They contain all the state needed to exchange for tokens without DB storage.
- * Short-lived (60 seconds) to prevent reuse and minimize DoS attack window.
+ * They carry everything the exchange checks. Their row in the database is there to let each
+ * code be used once.
+ * Short-lived (60 seconds), so that one seen on its way is soon worth nothing.
  *
  * Uses UUIDs (not PINs) for external communication - immutable, opaque identifiers.
  */
@@ -118,9 +95,9 @@ typedef struct {
     char redirect_uri[512];                     /* Validated redirect URI */
     char scope[JWT_MAX_CLAIM_VALUE_LENGTH];     /* Granted scopes (space-separated) */
 
-    /* PKCE challenge (optional) */
-    char code_challenge[128];                   /* PKCE challenge (empty string if not used) */
-    char code_challenge_method[16];             /* "S256" (empty string if not used) */
+    /* PKCE challenge: every authorization code has one, and /token refuses one without */
+    char code_challenge[128];
+    char code_challenge_method[16];             /* "S256" */
 
     /* Metadata */
     time_t iat;                                 /* Issued at (unix timestamp) */
@@ -131,8 +108,8 @@ typedef struct {
 /*
  * Create and sign authorization request JWT
  *
- * Generates a stateless authorization code as a signed JWT.
- * This replaces database storage for authorization codes (DoS prevention).
+ * Generates an authorization code as a signed JWT. /authorize stores its hash too, which
+ * /token marks used.
  *
  * Parameters:
  *   claims      - Authorization request claims
@@ -180,7 +157,7 @@ int jwt_encode_auth_request(const auth_request_claims_t *claims,
  *   auth_request_claims_t claims;
  *   if (jwt_decode_auth_request(code, current_secret, prior_secret, &claims) == 0) {
  *       // Validate redirect_uri matches request
- *       // Validate PKCE if present
+ *       // Validate PKCE
  *   } else {
  *       // Code invalid or expired
  *   }

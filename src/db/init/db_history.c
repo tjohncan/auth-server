@@ -11,7 +11,6 @@
 
 /* Maximum SQL buffer sizes */
 #define MAX_SQL_SIZE (256 * 1024)  /* 256KB for DDL generation */
-#define MAX_COLUMN_DEF_SIZE 1024
 #define MAX_TABLE_NAME_SIZE 128
 
 /* Safety margin for buffer overflow checks.
@@ -43,9 +42,8 @@
     } while (0)
 
 /*
- * Quote identifier for SQL (double-quote escaping)
- * SQLite and PostgreSQL both use double quotes for identifiers
- * Input identifier is trusted (from system catalogs), but we quote defensively
+ * A value as a string literal, in single quotes. For an identifier, quote_identifier:
+ * the two aren't interchangeable.
  */
 static void quote_literal(char *dest, size_t dest_size, const char *value) {
     size_t i = 0, j = 0;
@@ -67,6 +65,10 @@ static void quote_literal(char *dest, size_t dest_size, const char *value) {
     dest[j] = '\0';
 }
 
+/*
+ * An identifier, in double quotes, as SQLite and PostgreSQL both have them. They come from
+ * the system catalogs, and are quoted defensively.
+ */
 static void quote_identifier(char *dest, size_t dest_size, const char *identifier) {
     size_t i = 0, j = 0;
     dest[j++] = '"';
@@ -104,6 +106,46 @@ typedef struct {
     char schema_name[MAX_TABLE_NAME_SIZE];
     char table_name[MAX_TABLE_NAME_SIZE];
 } table_info_t;
+
+/*
+ * Add to a history table each column of its table that it lacks, so that triggers
+ * built from the table's columns can write every one. A table gains columns by hand
+ * after its history table is made (sql/README.md), and a table recreated from the
+ * schema file, as SQLite needs for a changed constraint, loses its triggers; the
+ * repair that makes them again reads the table's columns as they are. Neither
+ * database checks a trigger's columns when the trigger is made, so one naming a
+ * column its history table lacks would fail every update or delete of the table
+ * instead. History columns carry no constraints, so ADD COLUMN applies on both.
+ *
+ * quoted_history_table names the history table in SQL, label in the log.
+ * Returns 0, or -1 (logged).
+ */
+static int add_missing_history_columns(db_handle_t *db, const char *quoted_history_table,
+                                       const char *label,
+                                       const column_def_t *table_columns, int table_count,
+                                       const column_def_t *history_columns, int history_count) {
+    for (int i = 0; i < table_count; i++) {
+        int present = 0;
+        for (int j = 0; j < history_count && !present; j++) {
+            present = strcmp(table_columns[i].name, history_columns[j].name) == 0;
+        }
+        if (present) continue;
+
+        char quoted_col[MAX_TABLE_NAME_SIZE * 2];
+        char ddl[MAX_TABLE_NAME_SIZE * 8];
+        quote_identifier(quoted_col, sizeof(quoted_col), table_columns[i].name);
+        snprintf(ddl, sizeof(ddl), "ALTER TABLE %s ADD COLUMN %s %s",
+                 quoted_history_table, quoted_col, table_columns[i].type);
+        if (db_execute_direct(db, ddl) != 0) {
+            log_error("Failed to add column %s to the history table %s",
+                      table_columns[i].name, label);
+            return -1;
+        }
+        log_info("Added column %s to the history table %s, as its table has it",
+                 table_columns[i].name, label);
+    }
+    return 0;
+}
 
 /* ============================================================================
  * SQLite Implementation
@@ -260,7 +302,7 @@ static int get_column_defs_sqlite(db_handle_t *db, const char *table_name,
  *
  * Returns:
  *   0 - Table created successfully
- *   1 - Table already exists (caller should skip trigger creation)
+ *   1 - Table already exists (the caller checks its triggers)
  *  -1 - Error occurred
  */
 static int create_history_table_sqlite(db_handle_t *db, const char *base_table_name) {
@@ -281,9 +323,9 @@ static int create_history_table_sqlite(db_handle_t *db, const char *base_table_n
                  "SELECT name FROM sqlite_master WHERE type='table' AND name=%s;",
                  quoted_history_name);
     if (rc == 0 && db_result_row_count(check_result) > 0) {
-        log_info("History table already exists: %s (skipping)", history_table_name);
+        log_info("History table already exists: %s", history_table_name);
         db_result_free(check_result);
-        return 1;  /* Signal to caller: skip trigger creation */
+        return 1;  /* Signal to caller: the table is there; its triggers are checked */
     }
     if (check_result) {
         db_result_free(check_result);
@@ -375,7 +417,60 @@ static int create_history_table_sqlite(db_handle_t *db, const char *base_table_n
 }
 
 /*
- * Create triggers for SQLite history table
+ * Whether a table's two history triggers are missing, either of them (SQLite).
+ * Returns 1 missing, 0 both there, -1 if the check failed (logged).
+ */
+static int history_triggers_missing_sqlite(db_handle_t *db, const char *base_table_name) {
+    char update_name[MAX_TABLE_NAME_SIZE], delete_name[MAX_TABLE_NAME_SIZE];
+    char quoted_update[MAX_TABLE_NAME_SIZE * 2], quoted_delete[MAX_TABLE_NAME_SIZE * 2];
+    snprintf(update_name, sizeof(update_name), "tg_%s_before_update", base_table_name);
+    snprintf(delete_name, sizeof(delete_name), "tg_%s_before_delete", base_table_name);
+    quote_literal(quoted_update, sizeof(quoted_update), update_name);
+    quote_literal(quoted_delete, sizeof(quoted_delete), delete_name);
+
+    db_result_t *result = NULL;
+    if (db_query(db, &result,
+                 "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (%s, %s);",
+                 quoted_update, quoted_delete) != 0) {
+        log_error("Failed to check the history triggers of: %s", base_table_name);
+        return -1;
+    }
+    const char *count = db_result_get(result, 0, 0);
+    int present = count ? atoi(count) : 0;
+    db_result_free(result);
+    return present < 2;
+}
+
+/* A table's history table, given the columns it lacks (add_missing_history_columns).
+ * Returns 0, or -1 (logged). */
+static int add_missing_history_columns_sqlite(db_handle_t *db, const char *base_table_name) {
+    char history_table_name[MAX_TABLE_NAME_SIZE];
+    char quoted_history_table[MAX_TABLE_NAME_SIZE * 2];
+    snprintf(history_table_name, sizeof(history_table_name), "history__%s", base_table_name);
+    quote_identifier(quoted_history_table, sizeof(quoted_history_table), history_table_name);
+
+    column_def_t *table_columns = NULL, *history_columns = NULL;
+    int table_count = 0, history_count = 0;
+    if (get_column_defs_sqlite(db, base_table_name, &table_columns, &table_count) != 0) {
+        return -1;
+    }
+    if (get_column_defs_sqlite(db, history_table_name, &history_columns, &history_count) != 0) {
+        free(table_columns);
+        return -1;
+    }
+    int rc = add_missing_history_columns(db, quoted_history_table, history_table_name,
+                                         table_columns, table_count,
+                                         history_columns, history_count);
+    free(table_columns);
+    free(history_columns);
+    return rc;
+}
+
+/*
+ * Create a table's two history triggers (SQLite) from its columns as they are. Each is
+ * dropped first if it's there: a trigger keeps the column list it was made with, and
+ * one made before its table gained a column would leave that column out of the history
+ * rows it writes. So a repair that finds one trigger missing makes both.
  */
 static int create_history_triggers_sqlite(db_handle_t *db, const char *base_table_name) {
     column_def_t *columns = NULL;
@@ -412,7 +507,9 @@ static int create_history_triggers_sqlite(db_handle_t *db, const char *base_tabl
      * ======================================================================== */
     int offset = 0;
     offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
-                      "CREATE TRIGGER IF NOT EXISTS \"tg_%s_before_update\"\n", base_table_name);
+                      "DROP TRIGGER IF EXISTS \"tg_%s_before_update\";\n", base_table_name);
+    offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
+                      "CREATE TRIGGER \"tg_%s_before_update\"\n", base_table_name);
     offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
                       "BEFORE UPDATE ON %s\n", quoted_table);
     offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
@@ -459,7 +556,9 @@ static int create_history_triggers_sqlite(db_handle_t *db, const char *base_tabl
      * BEFORE DELETE Trigger
      * ======================================================================== */
     offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
-                      "CREATE TRIGGER IF NOT EXISTS \"tg_%s_before_delete\"\n", base_table_name);
+                      "DROP TRIGGER IF EXISTS \"tg_%s_before_delete\";\n", base_table_name);
+    offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
+                      "CREATE TRIGGER \"tg_%s_before_delete\"\n", base_table_name);
     offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
                       "BEFORE DELETE ON %s\n", quoted_table);
     offset += snprintf(trigger_ddl + offset, MAX_SQL_SIZE - offset,
@@ -781,7 +880,7 @@ static int keep_statistics_off_postgresql(db_handle_t *db, const char *base_sche
  *
  * Returns:
  *   0 - Table created successfully
- *   1 - Table already exists (caller should skip trigger creation)
+ *   1 - Table already exists (the caller checks its triggers)
  *  -1 - Error occurred
  */
 static int create_history_table_postgresql(db_handle_t *db, const char *base_schema,
@@ -808,9 +907,9 @@ static int create_history_table_postgresql(db_handle_t *db, const char *base_sch
 
     rc = db_query(db, &check_result, "%s", check_sql);
     if (rc == 0 && db_result_row_count(check_result) > 0) {
-        log_info("History table already exists: %s.%s (skipping)", history_schema, base_table_name);
+        log_info("History table already exists: %s.%s", history_schema, base_table_name);
         db_result_free(check_result);
-        return 1;  /* Signal to caller: skip trigger creation */
+        return 1;  /* Signal to caller: the table is there; its triggers are checked */
     }
     if (check_result) {
         db_result_free(check_result);
@@ -907,9 +1006,76 @@ static int create_history_table_postgresql(db_handle_t *db, const char *base_sch
 }
 
 /*
- * Create triggers for PostgreSQL history table
- * Uses trigger functions similar to the old utility schema approach
+ * Whether a table's two history triggers are missing, either of them (PostgreSQL).
+ * pg_trigger, not information_schema, which hides triggers on tables the role has no
+ * privilege on. Returns 1 missing, 0 both there, -1 if the check failed (logged).
  */
+static int history_triggers_missing_postgresql(db_handle_t *db, const char *base_schema,
+                                               const char *base_table_name) {
+    char update_name[MAX_TABLE_NAME_SIZE], delete_name[MAX_TABLE_NAME_SIZE];
+    char quoted_schema[MAX_TABLE_NAME_SIZE * 2], quoted_table[MAX_TABLE_NAME_SIZE * 2];
+    char quoted_update[MAX_TABLE_NAME_SIZE * 2], quoted_delete[MAX_TABLE_NAME_SIZE * 2];
+    snprintf(update_name, sizeof(update_name), "tg_%s_before_update", base_table_name);
+    snprintf(delete_name, sizeof(delete_name), "tg_%s_before_delete", base_table_name);
+    quote_literal(quoted_schema, sizeof(quoted_schema), base_schema);
+    quote_literal(quoted_table, sizeof(quoted_table), base_table_name);
+    quote_literal(quoted_update, sizeof(quoted_update), update_name);
+    quote_literal(quoted_delete, sizeof(quoted_delete), delete_name);
+
+    db_result_t *result = NULL;
+    if (db_query(db, &result,
+                 "SELECT count(*) FROM pg_trigger t "
+                 "JOIN pg_class c ON c.oid = t.tgrelid "
+                 "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                 "WHERE n.nspname = %s AND c.relname = %s AND t.tgname IN (%s, %s);",
+                 quoted_schema, quoted_table, quoted_update, quoted_delete) != 0) {
+        log_error("Failed to check the history triggers of: %s.%s", base_schema, base_table_name);
+        return -1;
+    }
+    const char *count = db_result_get(result, 0, 0);
+    int present = count ? atoi(count) : 0;
+    db_result_free(result);
+    return present < 2;
+}
+
+/* A table's history table, given the columns it lacks (add_missing_history_columns).
+ * Returns 0, or -1 (logged). */
+static int add_missing_history_columns_postgresql(db_handle_t *db, const char *base_schema,
+                                                  const char *base_table_name) {
+    char history_schema[MAX_TABLE_NAME_SIZE];
+    char quoted_schema[MAX_TABLE_NAME_SIZE * 2], quoted_table[MAX_TABLE_NAME_SIZE * 2];
+    char quoted_history_table[MAX_TABLE_NAME_SIZE * 4 + 2];
+    char label[MAX_TABLE_NAME_SIZE * 2 + 2];
+    snprintf(history_schema, sizeof(history_schema), "%s_history", base_schema);
+    quote_identifier(quoted_schema, sizeof(quoted_schema), history_schema);
+    quote_identifier(quoted_table, sizeof(quoted_table), base_table_name);
+    snprintf(quoted_history_table, sizeof(quoted_history_table), "%s.%s",
+             quoted_schema, quoted_table);
+    snprintf(label, sizeof(label), "%s.%s", history_schema, base_table_name);
+
+    column_def_t *table_columns = NULL, *history_columns = NULL;
+    int table_count = 0, history_count = 0;
+    if (get_column_defs_postgresql(db, base_schema, base_table_name,
+                                   &table_columns, &table_count) != 0) {
+        return -1;
+    }
+    if (get_column_defs_postgresql(db, history_schema, base_table_name,
+                                   &history_columns, &history_count) != 0) {
+        free(table_columns);
+        return -1;
+    }
+    int rc = add_missing_history_columns(db, quoted_history_table, label,
+                                         table_columns, table_count,
+                                         history_columns, history_count);
+    free(table_columns);
+    free(history_columns);
+    /* A column just added samples like any other until it's told not to */
+    return rc != 0 ? rc : keep_statistics_off_postgresql(db, base_schema, base_table_name,
+                                                         history_schema);
+}
+
+/* A PostgreSQL history table's two triggers, on update and on delete, and the function each
+ * runs */
 static int create_history_triggers_postgresql(db_handle_t *db, const char *base_schema,
                                               const char *base_table_name, int fresh_schema) {
     column_def_t *columns = NULL;
@@ -1130,16 +1296,33 @@ int db_init_history_tables(db_handle_t *db, db_type_t type, int fresh_schema) {
             return -1;
         }
 
-        /* Create history tables and triggers for each table */
+        /* Create history tables and triggers for each table. A table is set up once its
+           triggers are there, not its history table: a start that failed between the two
+           left the history table without them, and its table's changes unrecorded. Before
+           they're made again, the history table gets any column the table has and it
+           lacks (add_missing_history_columns). */
         for (int i = 0; i < table_count; i++) {
             rc = create_history_table_sqlite(db, tables[i].table_name);
             if (rc < 0) {
                 log_error("Failed to create history table for: %s", tables[i].table_name);
                 free(tables);
                 return -1;
-            } else if (rc == 1) {
-                /* Table already exists, skip trigger creation */
-                continue;
+            }
+            int repair = 0;
+            if (rc == 1) {
+                int missing = history_triggers_missing_sqlite(db, tables[i].table_name);
+                if (missing < 0) {
+                    free(tables);
+                    return -1;
+                }
+                if (!missing) continue;
+                log_warn("History table for %s has no triggers, so its changes weren't "
+                         "recorded: creating them", tables[i].table_name);
+                if (add_missing_history_columns_sqlite(db, tables[i].table_name) != 0) {
+                    free(tables);
+                    return -1;
+                }
+                repair = 1;
             }
 
             rc = create_history_triggers_sqlite(db, tables[i].table_name);
@@ -1149,7 +1332,8 @@ int db_init_history_tables(db_handle_t *db, db_type_t type, int fresh_schema) {
                 return -1;
             }
 
-            log_info("Created history table and triggers for: %s", tables[i].table_name);
+            log_info(repair ? "Created the missing history triggers for: %s"
+                            : "Created history table and triggers for: %s", tables[i].table_name);
         }
     }
 #endif
@@ -1186,7 +1370,8 @@ int db_init_history_tables(db_handle_t *db, db_type_t type, int fresh_schema) {
             }
         }
 
-        /* Create history tables and triggers for each table */
+        /* Create history tables and triggers for each table, set up once its triggers
+           are there (see the SQLite loop) */
         for (int i = 0; i < table_count; i++) {
             rc = create_history_table_postgresql(db, tables[i].schema_name,
                                                  tables[i].table_name);
@@ -1195,13 +1380,29 @@ int db_init_history_tables(db_handle_t *db, db_type_t type, int fresh_schema) {
                          tables[i].schema_name, tables[i].table_name);
                 free(tables);
                 return -1;
-            } else if (rc == 1) {
-                /* Table already exists, skip trigger creation */
-                continue;
+            }
+            int repair = 0;
+            if (rc == 1) {
+                int missing = history_triggers_missing_postgresql(db, tables[i].schema_name,
+                                                                  tables[i].table_name);
+                if (missing < 0) {
+                    free(tables);
+                    return -1;
+                }
+                if (!missing) continue;
+                log_warn("History table for %s.%s has no triggers, so its changes weren't "
+                         "recorded: creating them", tables[i].schema_name, tables[i].table_name);
+                if (add_missing_history_columns_postgresql(db, tables[i].schema_name,
+                                                           tables[i].table_name) != 0) {
+                    free(tables);
+                    return -1;
+                }
+                repair = 1;
             }
 
             rc = create_history_triggers_postgresql(db, tables[i].schema_name,
-                                                    tables[i].table_name, fresh_schema);
+                                                    tables[i].table_name,
+                                                    repair ? 0 : fresh_schema);
             if (rc != 0) {
                 log_error("Failed to create history triggers for: %s.%s",
                          tables[i].schema_name, tables[i].table_name);
@@ -1209,8 +1410,9 @@ int db_init_history_tables(db_handle_t *db, db_type_t type, int fresh_schema) {
                 return -1;
             }
 
-            log_info("Created history table and triggers for: %s.%s",
-                    tables[i].schema_name, tables[i].table_name);
+            log_info(repair ? "Created the missing history triggers for: %s.%s"
+                            : "Created history table and triggers for: %s.%s",
+                     tables[i].schema_name, tables[i].table_name);
         }
     }
 #endif

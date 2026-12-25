@@ -8,14 +8,17 @@ log_level = info
 # log_level_env = MY_LOG_LEVEL
 
 # Public identity of this server — used to build URLs (JWT `iss` claim, email links,
-# TOTP issuer). localhost means http://localhost:<server_port>, reached directly; any
-# other name means https://<name>, through a TLS proxy on the default port. Empty, here
-# or in AUTH_SERVER_HOST, refuses the start.
+# TOTP issuer). localhost, alone, means http://localhost:<server_port>, reached directly;
+# any other name means https://<name>, through a TLS proxy. Write it as a browser shows it
+# after https://: in lower case, and with a :port only if the proxy's isn't 443. Anything
+# else, or nothing, here or in AUTH_SERVER_HOST, refuses the start.
 # This is NOT a bind address: the server always listens on all interfaces, so that
 # an edge proxy or load balancer on another host can reach it. Firewall the port;
 # do not rely on this setting to restrict access.
 server_host = localhost
 server_port = 8080
+# 0: one for each core of the host. A container's CPU limit doesn't change that, so under one
+# set the number, and allow 64 MiB of memory for each: a password's hash takes that much.
 server_workers = 0
 
 # The localhost-only admin API (bootstrap, users, organizations, org keys) listens on a
@@ -89,6 +92,7 @@ enable_history_tables = true
 # what the database already holds. To change it, stop every instance and run
 # ./auth-server --rekey, with the key in use now as encryption_key_previous and the new one
 # as encryption_key; then remove encryption_key_previous (sql/README.md, --rekey).
+# Whoever reads this file has the key: chmod 600, owned by the user the server runs as.
 # The passphrase is stretched with the password hashing settings below, as they are at the
 # first start; the database records that, and a later change reaches it at the next --rekey.
 encryption_key = customize_me
@@ -98,7 +102,9 @@ encryption_key = customize_me
 
 # Password hashing (argon2id or pbkdf2-sha256). Each stored hash names its method,
 # so these can change: a password hashed otherwise, or at an iteration count
-# outside [min, max], is hashed again with these at its next sign-in.
+# outside [min, max], is hashed again with these at its next sign-in. The counts are
+# argon2id's passes; pbkdf2-sha256 needs at least 600000 iterations (OWASP), and with
+# fewer the server warns, or refuses to start under strict.
 secret_hashing_algorithm = argon2id
 secret_hash_min_iterations = 4
 secret_hash_max_iterations = 4
@@ -120,8 +126,9 @@ machine_secret_hash_max_iterations = 777
 # password_min_length = 8
 
 # Refuse to start on the defaults fit only for trying the server out: encryption_key
-# left at customize_me, which anyone can read, or password_min_length under 8 (NIST's
-# minimum). Set it in production. Off, the server starts on them, warning about the key.
+# left at customize_me, which anyone can read, password_min_length under 8 (NIST's
+# minimum), or pbkdf2-sha256 passwords under 600000 iterations. Set it in production.
+# Off, the server starts on them, with a warning for the key and one for the iterations.
 # A value other than true/false or 1/0, here or in AUTH_STRICT, refuses the start too.
 # strict = true
 # Optional: Specify custom environment variable name for strict
@@ -190,9 +197,10 @@ max_access_token_ttl_seconds = 5097600
 client_id_documents = false
 
 # JWT clock skew tolerance (in seconds)
-# Allows tokens to be accepted if expired within this tolerance window
+# How far past its expiry, by this server's clock, an authorization code is still taken: for
+# several servers whose clocks drift apart. The database's record of the code expires on time
+# whatever this says.
 # Default: 0 (strict validation, recommended for single-server deployments)
-# Increase for distributed systems with potential clock drift
 jwt_clock_skew_seconds = 0
 
 # Database Cleaner - Background thread for purging old data

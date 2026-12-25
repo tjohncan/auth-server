@@ -13,6 +13,7 @@
 #include "db/queries/mfa.h"
 #include "crypto/password.h"
 #include "crypto/random.h"
+#include "crypto/sha256.h"
 #include "util/data.h"
 #include "util/log.h"
 #include "util/str.h"
@@ -50,6 +51,8 @@ static HttpResponse *response_html_error(int status_code, const char *message) {
         "content=\"default-src 'none'; style-src 'self';\">"
         "</head><body><p>%s</p></body></html>", message);
     http_response_set(resp, CONTENT_TYPE_HTML, body);
+    /* As response_template's pages: it answers the same links */
+    http_response_set_header(resp, "Cache-Control", "no-store");
     return resp;
 }
 
@@ -140,6 +143,18 @@ HttpResponse *session_require(const HttpRequest *req, db_handle_t *db,
     }
 }
 
+/* The session a sign-in replaces: the one whose cookie its request carried, if any. A browser
+ * keeps one, for all its tabs, and is about to be given another, so nothing would close this
+ * one until it expired, and a copy of its cookie would outlive the user's Log Out. Sessions in
+ * other browsers stay, and so do the tokens apps hold, which don't rest on a session. If
+ * closing it fails, the sign-in still stands (logged). */
+static void close_replaced_session(db_handle_t *db, const HttpRequest *req) {
+    const char *cookies = http_request_get_header(req, "Cookie");
+    char *replaced = cookies ? http_cookie_get_value(cookies, SESSION_COOKIE_NAME) : NULL;
+    if (replaced) oauth_session_close(db, replaced);
+    cleanse_free(replaced);
+}
+
 /* ============================================================================
  * Login Handler
  * ========================================================================== */
@@ -157,7 +172,7 @@ HttpResponse *session_require(const HttpRequest *req, db_handle_t *db,
  *
  * Response (failure):
  *   401 Unauthorized
- *   {"error":"invalid_credentials","message":"Invalid username or password"}
+ *   {"error":"Invalid credentials"}
  */
 HttpResponse *login_handler(const HttpRequest *req) {
     HttpResponse *ct_err = require_content_type(req, "application/json");
@@ -188,14 +203,16 @@ HttpResponse *login_handler(const HttpRequest *req) {
     /* Authenticate and create session */
     char *session_token = NULL;
     long long user_pin = 0;
+    int require_mfa = 0;
 
     int rc = session_authenticate_and_create(
         db, username, password,
-        http_request_get_client_ip(req, NULL),  /* source_ip */
+        http_request_get_client_ip(req),  /* source_ip */
         http_request_get_user_agent(req),  /* user_agent */
         g_config->session_ttl_seconds,
         &session_token,
-        &user_pin
+        &user_pin,
+        &require_mfa
     );
 
     free(username);
@@ -216,18 +233,12 @@ HttpResponse *login_handler(const HttpRequest *req) {
              "%s=%s; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=%d",
              SESSION_COOKIE_NAME, session_token, g_config->session_ttl_seconds);
 
-    /* Get user profile to check MFA preference */
-    user_profile_t profile;
-    if (user_get_profile(db, user_pin, &profile) != 0) {
-        cleanse_free(session_token);
-        OPENSSL_cleanse(cookie_header, sizeof(cookie_header));
-        return response_json_error(500, "Failed to retrieve user profile");
-    }
-
-    /* Check if user has MFA configured */
+    /* The methods to choose from, read only when a second factor is required: anyone
+       else is signed in already, enrolled or not, and their TOTP secrets needn't leave
+       the database */
     mfa_method_t *mfa_methods = NULL;
     int mfa_count = 0;
-    if (mfa_method_list(db, user_pin, 1, &mfa_methods, &mfa_count) != 0) {
+    if (require_mfa && mfa_method_list(db, user_pin, 1, &mfa_methods, &mfa_count) != 0) {
         cleanse_free(session_token);
         OPENSSL_cleanse(cookie_header, sizeof(cookie_header));
         return response_json_error(500, "Failed to retrieve MFA methods");
@@ -235,7 +246,7 @@ HttpResponse *login_handler(const HttpRequest *req) {
 
     /* Build JSON response body */
     HttpResponse *resp;
-    if (profile.require_mfa && mfa_count > 0) {
+    if (mfa_count > 0) {
         JsonBuf *jb = jsonbuf_new(2048 + mfa_count * 256);
         jsonbuf_appendf(jb, "{\"message\":\"Login successful\","
                         "\"mfa_required\":true,\"mfa_methods\":[");
@@ -254,7 +265,6 @@ HttpResponse *login_handler(const HttpRequest *req) {
         free(mfa_methods);
         resp = jsonbuf_to_response(jb, 200);
     } else {
-        OPENSSL_cleanse(mfa_methods, mfa_count * sizeof(*mfa_methods));
         free(mfa_methods);
         resp = response_json_ok("{\"message\":\"Login successful\"}");
     }
@@ -267,6 +277,7 @@ HttpResponse *login_handler(const HttpRequest *req) {
     }
 
     http_response_add_header(resp, "Set-Cookie", cookie_header);
+    close_replaced_session(db, req);
 
     cleanse_free(session_token);
     OPENSSL_cleanse(cookie_header, sizeof(cookie_header));
@@ -331,7 +342,7 @@ HttpResponse *management_setups_handler(const HttpRequest *req) {
         str_url_decode(api_url, sizeof(api_url), api_url_encoded) < 0) {
         free(callback_url_encoded);
         free(api_url_encoded);
-        return response_json_error(400, "Invalid URL encoding in parameters");
+        return response_json_error(400, "callback_url or api_url is too long");
     }
 
     free(callback_url_encoded);
@@ -640,10 +651,16 @@ HttpResponse *add_email_handler(const HttpRequest *req) {
         goto cleanup;
     }
 
-    if (user_add_email(db, session.user_account_pin, email) != 0) {
-        resp = response_json_error(500, "Failed to add email");
-    } else {
+    int added = user_add_email(db, session.user_account_pin, email);
+    if (added == 0) {
         resp = response_json_ok("{\"message\":\"Email added\"}");
+    } else if (added == 1) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "An account has %d addresses at most: delete one first",
+                 USER_EMAILS_MAX);
+        resp = response_json_error(409, msg);
+    } else {
+        resp = response_json_error(500, "Failed to add email");
     }
 
 cleanup:
@@ -654,9 +671,10 @@ cleanup:
 /*
  * GET /api/user/connected-apps
  *
- * The MCP agents the user has connected: the document clients they hold a live refresh
- * token for. Each with its client ID, the URL it signed in with, its own name for itself,
- * the resource server, and when it was connected (Unix time).
+ * The MCP agents the user has connected: the document clients they hold a live grant of,
+ * a refresh token, or an access token where the agent keeps no refresh token. Each with
+ * its client ID, the URL it signed in with, its own name for itself, the resource server,
+ * and when it was connected (Unix time).
  */
 HttpResponse *connected_apps_handler(const HttpRequest *req) {
     db_handle_t *db = db_pool_get_connection();
@@ -703,7 +721,8 @@ HttpResponse *connected_apps_handler(const HttpRequest *req) {
  * DELETE /api/user/connected-apps
  *
  * Disconnect an agent: revoke every grant the user holds for it, its refresh tokens and
- * the access tokens issued from them. Body: {"client_id":"<hex>"}. 404 if it isn't an
+ * the access tokens issued from them, an access token no refresh token reached, and a
+ * code not yet exchanged. Body: {"client_id":"<hex>"}. 404 if it isn't an
  * agent the user can disconnect (not a document client); 200 even if no grant was left.
  */
 HttpResponse *delete_connected_app_handler(const HttpRequest *req) {
@@ -766,6 +785,21 @@ HttpResponse *delete_email_handler(const HttpRequest *req) {
         return response_json_error(400, "email required");
     }
 
+#ifdef EMAIL_SUPPORT
+    /* An unverified address sent a verification email within the hour stays for the rest
+       of it. Removing it removes its links, which the account's cap on those emails counts,
+       so removing it and adding it again would mail any address without end. The operator's
+       DELETE /api/admin/users/emails removes it regardless. A verified one goes at once. */
+    int recent = user_email_verification_sent_recently(db, session.user_account_pin, email);
+    if (recent != 0) {
+        free(email);
+        return recent < 0
+            ? response_json_error(500, "Failed to delete email")
+            : response_json_error(409, "A verification email went to this address within the "
+                                       "hour: it can be removed once the hour is out");
+    }
+#endif
+
     int result = user_delete_email(db, session.user_account_pin, email);
     free(email);
 
@@ -799,7 +833,11 @@ HttpResponse *set_primary_email_handler(const HttpRequest *req) {
         return response_json_error(400, "Request body required");
     }
 
-    char *email = json_get_string(req->body, "email");
+    /* None, or null, clears the primary. A value of another kind is refused: taken as left
+       out, it would clear the one the caller meant to change. */
+    HttpResponse *bad = NULL;
+    char *email = read_text_field(req->body, "email", &bad);
+    if (bad) return bad;
 
     int result = user_set_primary_email(db, session.user_account_pin, email);
     free(email);  /* safe if NULL */
@@ -851,11 +889,22 @@ static HttpResponse *response_template(int status, const char *name, ...) {
         return NULL;
     }
     http_response_set_header(resp, "Content-Type", CONTENT_TYPE_HTML);
+    /* Kept by no browser cache: every page here is a one-time link's or its answer,
+       and a link's page holds its token, unspent until its form is posted */
+    http_response_set_header(resp, "Cache-Control", "no-store");
     http_response_set_body_owned(resp, html, strlen(html));
     return resp;
 }
 
 #ifdef EMAIL_SUPPORT
+
+/* The answer to anyone who asks for an emailed link, for any address, from a server with
+ * nothing to send it with; NULL if it can. Asked before a link is made, which would count
+ * against the hourly caps. */
+static HttpResponse *email_not_configured(void) {
+    return email_configured(g_config) ? NULL
+        : response_json_error(503, "This server isn't set up to send email");
+}
 
 /* ============================================================================
  * Email Verification Handlers
@@ -899,16 +948,22 @@ HttpResponse *create_email_verification_token_handler(const HttpRequest *req) {
         return response_json_error(400, validation_error);
     }
 
-    char token[44];
+    HttpResponse *no_email = email_not_configured();
+    if (no_email) {
+        free(email);
+        return no_email;
+    }
+
+    char token[44], address[USER_EMAIL_SIZE];
     int result = user_create_email_verification_token(
         db, session.user_account_pin, email,
         g_config->email_verification_token_ttl_seconds,
-        http_request_get_client_ip(req, NULL),
-        token);
+        http_request_get_client_ip(req),
+        token, address);
+    free(email);
 
     if (result != 0) {
         OPENSSL_cleanse(token, sizeof(token));
-        free(email);
         if (result == 1) {
             return response_json_error(400, "Unable to send verification email");
         }
@@ -926,13 +981,13 @@ HttpResponse *create_email_verification_token_handler(const HttpRequest *req) {
     char *body_html = template_render("emails/verify.html", "URL", verify_url, NULL);
     OPENSSL_cleanse(verify_url, sizeof(verify_url));
 
-    if (body_text && body_html)
-        email_send(g_config, email, "Verify your email address", body_text, body_html);
+    int sent = body_text && body_html &&
+               email_send(g_config, address, "Verify your email address", body_text, body_html) == 0;
 
     cleanse_free(body_text);
     cleanse_free(body_html);
 
-    free(email);
+    if (!sent) return response_json_error(500, EMAIL_NOT_SENT);  /* logged */
     return response_json_ok("{\"message\":\"Verification email sent\"}");
 }
 
@@ -1074,6 +1129,8 @@ HttpResponse *request_password_reset_page_handler(const HttpRequest *req) {
 HttpResponse *request_password_reset_handler(const HttpRequest *req) {
     HttpResponse *ct_err = require_content_type(req, "application/json");
     if (ct_err) return ct_err;
+    HttpResponse *no_email = email_not_configured();
+    if (no_email) return no_email;
 
     db_handle_t *db = db_pool_get_connection();
     if (!db) {
@@ -1096,12 +1153,12 @@ HttpResponse *request_password_reset_handler(const HttpRequest *req) {
         return response_json_error(400, validation_error);
     }
 
-    char token[44];
+    char token[44], address[USER_EMAIL_SIZE];
     int result = user_create_password_reset_token(
         db, email,
         g_config->password_reset_token_ttl_seconds,
-        http_request_get_client_ip(req, NULL),
-        token);
+        http_request_get_client_ip(req),
+        token, address);
 
     if (result == 0) {
         /* Token created — send email */
@@ -1115,7 +1172,7 @@ HttpResponse *request_password_reset_handler(const HttpRequest *req) {
         OPENSSL_cleanse(reset_url, sizeof(reset_url));
 
         if (body_text && body_html)
-            email_send(g_config, email, "Password Reset", body_text, body_html);
+            email_send(g_config, address, "Password Reset", body_text, body_html);
 
         cleanse_free(body_text);
         cleanse_free(body_html);
@@ -1436,6 +1493,21 @@ HttpResponse *accept_invitation_handler(const HttpRequest *req) {
  * Passwordless Login Handlers
  * ========================================================================== */
 
+/* Anyone can ask for a sign-in link to someone's address, with a return_to of their own
+   choosing: an authorization request for their client, under their PKCE challenge. So a
+   link continues the sign-in it was asked for only in the browser that asked, which this
+   cookie marks with the return_to's SHA-256. Elsewhere the link signs in and stops. */
+#define RETURN_COOKIE_NAME "__Host-passwordless-return"
+
+/* What a confirmed link answers: a page that goes on to its one URL, given twice */
+#define CONTINUE_PAGE "<!DOCTYPE html><html lang=\"en\"><head>" \
+    "<meta charset=\"UTF-8\">" \
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">" \
+    "<meta name=\"color-scheme\" content=\"dark\">" \
+    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'self';\">" \
+    "<meta http-equiv=\"refresh\" content=\"0;url=%s\">" \
+    "</head><body><p><a href=\"%s\">Continue</a></p></body></html>"
+
 /*
  * GET /request-passwordless-login
  *
@@ -1444,20 +1516,34 @@ HttpResponse *accept_invitation_handler(const HttpRequest *req) {
  */
 HttpResponse *request_passwordless_login_page_handler(const HttpRequest *req) {
 
-    /* Extract return_to from query string (authorize query params, or empty) */
+    /* return_to: the authorize query, which the login page sends URL-encoded as this one
+       parameter. Decoded once, it's that query again, for the form to post and the
+       confirmed link to go on to; left encoded, /authorize would find nothing in it.
+       One that doesn't decode is dropped, and the link then only signs in. */
     char *return_to = NULL;
     if (req->query_string)
         return_to = http_query_get_param(req->query_string, "return_to");
 
-    char escaped_return_to[2048];
-    escaped_return_to[0] = '\0';
-    if (return_to && return_to[0]) {
-        str_html_escape(escaped_return_to, sizeof(escaped_return_to), return_to);
+    char decoded[2048] = "";
+    if (return_to && str_url_decode(decoded, sizeof(decoded), return_to) < 0) {
+        decoded[0] = '\0';
     }
     free(return_to);
 
+    size_t escaped_size = strlen(decoded) * 6 + 1;
+    char *escaped_return_to = malloc(escaped_size);
+    if (!escaped_return_to) {
+        log_error("Failed to allocate the passwordless request page's return_to");
+        return response_html_error(500, "Internal server error");
+    }
+    escaped_return_to[0] = '\0';
+    if (decoded[0]) {
+        str_html_escape(escaped_return_to, escaped_size, decoded);
+    }
+
     HttpResponse *resp = response_template(200, "pages/request-passwordless-login.html",
         "RETURN_TO", escaped_return_to, NULL);
+    free(escaped_return_to);
     return resp ? resp : response_json_error(500, "Template error");
 }
 
@@ -1472,6 +1558,8 @@ HttpResponse *request_passwordless_login_page_handler(const HttpRequest *req) {
 HttpResponse *request_passwordless_login_handler(const HttpRequest *req) {
     HttpResponse *ct_err = require_content_type(req, "application/json");
     if (ct_err) return ct_err;
+    HttpResponse *no_email = email_not_configured();
+    if (no_email) return no_email;
 
     db_handle_t *db = db_pool_get_connection();
     if (!db) {
@@ -1504,12 +1592,23 @@ HttpResponse *request_passwordless_login_handler(const HttpRequest *req) {
         }
     }
 
-    char token[44];
+    /* This browser's mark for the return_to, whether or not an account has the address,
+       so the answer says nothing about one */
+    char return_cookie[192] = "";
+    char return_hash[SHA256_HEX_LENGTH];
+    if (return_to && crypto_sha256_hex(return_to, strlen(return_to), return_hash,
+                                       sizeof(return_hash)) == 0) {
+        snprintf(return_cookie, sizeof(return_cookie),
+                 RETURN_COOKIE_NAME "=%s; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=%d",
+                 return_hash, g_config->passwordless_login_token_ttl_seconds);
+    }
+
+    char token[44], address[USER_EMAIL_SIZE];
     int result = user_create_passwordless_login_token(
         db, email,
         g_config->passwordless_login_token_ttl_seconds,
-        http_request_get_client_ip(req, NULL),
-        return_to, token);
+        http_request_get_client_ip(req),
+        return_to, token, address);
 
     if (result == 0) {
         char login_url[512];
@@ -1522,7 +1621,7 @@ HttpResponse *request_passwordless_login_handler(const HttpRequest *req) {
         OPENSSL_cleanse(login_url, sizeof(login_url));
 
         if (body_text && body_html)
-            email_send(g_config, email, "Temporary Access Link", body_text, body_html);
+            email_send(g_config, address, "Temporary Access Link", body_text, body_html);
 
         cleanse_free(body_text);
         cleanse_free(body_html);
@@ -1538,10 +1637,14 @@ HttpResponse *request_passwordless_login_handler(const HttpRequest *req) {
         return response_json_error(500, EMAIL_NOT_SENT);
     }
 
-    return response_json_ok(
+    HttpResponse *resp = response_json_ok(
         "{\"message\":\"If that email belongs to a verified account "
         "with passwordless login enabled, a login link has been sent. "
         "Check your inbox.\"}");
+    if (resp && return_cookie[0]) {
+        http_response_add_header(resp, "Set-Cookie", return_cookie);
+    }
+    return resp;
 }
 
 /*
@@ -1605,7 +1708,8 @@ HttpResponse *passwordless_login_page_handler(const HttpRequest *req) {
  * POST /passwordless-login
  *
  * Public endpoint (no auth). Consumes the token, creates a session,
- * sets the session cookie, and redirects to return_to or /.
+ * sets the session cookie, and goes on to return_to, in the browser that
+ * asked for the link, or to /.
  * Expects form-encoded body: token=...
  */
 HttpResponse *passwordless_login_handler(const HttpRequest *req) {
@@ -1634,48 +1738,37 @@ HttpResponse *passwordless_login_handler(const HttpRequest *req) {
         return response_html_error(400, "Missing token");
     }
 
-    long long user_pin = 0;
-    unsigned char user_id[16];
-    char return_to[2048];
-    int rc = user_consume_passwordless_login_token(db, token, &user_pin, user_id,
-                                                    return_to, sizeof(return_to));
-    cleanse_free(token);
-
-    if (rc != 0) {
-        if (rc < 0) return link_check_failed();
-        HttpResponse *resp = response_template(400, "pages/passwordless-login-invalid.html", NULL);
-        return resp ? resp : response_html_error(400, "Invalid login link");
-    }
-
     /* Generate session token */
     size_t token_buf_size = crypto_token_encoded_size(SESSION_TOKEN_BYTES);
     char *session_token = malloc(token_buf_size);
     if (!session_token) {
         log_error("Failed to allocate session token");
-        return response_json_error(500, "Internal server error");
+        cleanse_free(token);
+        return link_check_failed();
     }
 
     if (crypto_random_token(session_token, token_buf_size, SESSION_TOKEN_BYTES) <= 0) {
         log_error("Failed to generate session token");
+        cleanse_free(token);
         OPENSSL_cleanse(session_token, token_buf_size);
         free(session_token);
-        return response_json_error(500, "Internal server error");
+        return link_check_failed();
     }
 
-    /* Create session */
-    unsigned char session_id[16];
-    rc = oauth_session_create(db, user_pin, user_id, session_token,
-                              "passwordless",
-                              http_request_get_client_ip(req, NULL),
-                              http_request_get_user_agent(req),
-                              g_config->session_ttl_seconds,
-                              session_id);
+    char return_to[2048];
+    int rc = user_consume_passwordless_login_token(db, token, session_token,
+                                                    http_request_get_client_ip(req),
+                                                    http_request_get_user_agent(req),
+                                                    g_config->session_ttl_seconds,
+                                                    return_to, sizeof(return_to));
+    cleanse_free(token);
 
     if (rc != 0) {
-        log_error("Failed to create session for passwordless login");
         OPENSSL_cleanse(session_token, token_buf_size);
         free(session_token);
-        return response_json_error(500, "Internal server error");
+        if (rc < 0) return link_check_failed();
+        HttpResponse *resp = response_template(400, "pages/passwordless-login-invalid.html", NULL);
+        return resp ? resp : response_html_error(400, "Invalid login link");
     }
 
     /* Build Set-Cookie header */
@@ -1686,34 +1779,58 @@ HttpResponse *passwordless_login_handler(const HttpRequest *req) {
     OPENSSL_cleanse(session_token, token_buf_size);
     free(session_token);
 
-    /* Determine redirect location */
+    /* Where it goes on: the sign-in the link was asked for, in the browser that asked for
+       it, or else the account */
+    const char *cookie_in = http_request_get_header(req, "Cookie");
+    char *marked = cookie_in ? http_cookie_get_value(cookie_in, RETURN_COOKIE_NAME) : NULL;
+    char return_hash[SHA256_HEX_LENGTH];
+    int continues = return_to[0] && marked &&
+                    crypto_sha256_hex(return_to, strlen(return_to), return_hash,
+                                      sizeof(return_hash)) == 0 &&
+                    strcmp(marked, return_hash) == 0;
+    int had_mark = marked != NULL;
+    free(marked);
+
     char location[2560];
-    if (return_to[0]) {
+    if (continues) {
         snprintf(location, sizeof(location), "/authorize?%s", return_to);
     } else {
         str_copy(location, sizeof(location), "/");
     }
 
-    HttpResponse *resp = http_response_new(303);
+    /* A page that goes on by itself, not a redirect. A browser checks every hop of the
+       redirects that answer a form against the form's form-action, and Chrome and Edge
+       refuse the hop from /authorize to a client on another origin under the confirmation
+       page's form-action 'self', so the sign-in never got back to the app. A refresh is a
+       navigation of its own, which form-action doesn't govern. */
+    size_t escaped_size = strlen(location) * 6 + 1;
+    char *escaped = malloc(escaped_size), *page = NULL;
+    if (escaped && str_html_escape(escaped, escaped_size, location) > 0) {
+        int n = snprintf(NULL, 0, CONTINUE_PAGE, escaped, escaped);
+        page = n > 0 ? malloc((size_t)n + 1) : NULL;
+        if (page) snprintf(page, (size_t)n + 1, CONTINUE_PAGE, escaped, escaped);
+    }
+    free(escaped);
+
+    HttpResponse *resp = page ? http_response_new(200) : NULL;
     if (!resp) {
         /* Not a clean unwind: the session row is already committed, so this leaves one
          * behind that no cookie ever reached. It ages out on its own TTL, and the
          * alternative is dereferencing NULL. */
         log_error("Failed to allocate response for passwordless login");
+        free(page);
         OPENSSL_cleanse(cookie_header, sizeof(cookie_header));
         return response_json_error(500, "Internal server error");
     }
     http_response_add_header(resp, "Set-Cookie", cookie_header);
     OPENSSL_cleanse(cookie_header, sizeof(cookie_header));
-    http_response_set_header(resp, "Location", location);
-    http_response_set(resp, CONTENT_TYPE_HTML,
-        "<!DOCTYPE html><html lang=\"en\"><head>"
-        "<meta charset=\"UTF-8\">"
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"
-        "<meta name=\"color-scheme\" content=\"dark\">"
-        "<meta http-equiv=\"Content-Security-Policy\" "
-        "content=\"default-src 'none'; style-src 'self';\">"
-        "</head><body><p>Redirecting...</p></body></html>");
+    close_replaced_session(db, req);
+    if (had_mark) {
+        http_response_add_header(resp, "Set-Cookie", RETURN_COOKIE_NAME
+                                 "=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0");
+    }
+    http_response_set(resp, CONTENT_TYPE_HTML, page);
+    free(page);
     return resp;
 }
 
@@ -1770,6 +1887,14 @@ HttpResponse *passwordless_login_toggle_handler(const HttpRequest *req) {
 #endif /* EMAIL_SUPPORT */
 
 HttpResponse *logout_handler(const HttpRequest *req) {
+
+    /* A sign-out from another origin is refused. The session cookie is SameSite=Lax,
+       which a form on a sibling subdomain still carries, and this endpoint takes a
+       request a form can send, so nothing else would stop a page there from signing
+       the user out. The console logs out from this origin. */
+    if (http_request_is_cross_origin(req)) {
+        return response_json_error(403, "Cross-site request refused");
+    }
 
     /* Get session cookie */
     char *session_token = NULL;

@@ -119,7 +119,8 @@ int admin_list_organizations(db_handle_t *db, long long user_account_pin,
  *   org_id               - Organization UUID (16 bytes)
  *   out_org              - Output: organization data
  *
- * Returns: 0 on success (found), -1 on error or not found
+ * Returns: 0 on success (found), 1 if there's no such organization or the caller
+ * can't see it, -1 on error
  */
 int admin_get_organization(db_handle_t *db, long long user_account_pin,
                            long long organization_key_pin,
@@ -141,7 +142,8 @@ int admin_get_organization(db_handle_t *db, long long user_account_pin,
  *   note                 - New note (NULL = no change)
  *   is_active            - New active status pointer (NULL = no change)
  *
- * Returns: 0 on success, -1 on error or not found
+ * Returns: 0 on success, 1 if there's no such organization or the caller can't
+ * see it, -1 on error
  */
 int admin_update_organization(db_handle_t *db, long long user_account_pin,
                               long long organization_key_pin,
@@ -184,6 +186,8 @@ int admin_create_resource_server(db_handle_t *db, long long user_account_pin,
                                    const char *note,
                                    unsigned char *out_id);
 
+/* Returns: 0 on success, 1 if there's no such resource server or the caller can't
+   see it, -1 on error */
 int admin_get_resource_server(db_handle_t *db, long long user_account_pin,
                                long long organization_key_pin,
                                const unsigned char *server_id,
@@ -197,8 +201,9 @@ int admin_get_resource_server(db_handle_t *db, long long user_account_pin,
  * resource would name two clients).
  *
  * Returns: 0 on success (an update that changes nothing included), 1 if the
- * address is held, 2 if the code name is, 4 if the address is an agent's URL,
- * 5 if it would give an agent two clients, -1 on error or not found
+ * address is held, 2 if the code name is, 3 if there's no such resource server or
+ * the caller can't see it, 4 if the address is an agent's URL, 5 if it would give
+ * an agent two clients, -1 on error
  */
 int admin_update_resource_server(db_handle_t *db, long long user_account_pin,
                                   long long organization_key_pin,
@@ -285,6 +290,8 @@ int admin_create_client(db_handle_t *db, long long user_account_pin,
                          int secret_rotation_seconds,
                          unsigned char *out_id);
 
+/* Returns: 0 on success, 1 if there's no such client or the caller can't see it,
+   -1 on error */
 int admin_get_client(db_handle_t *db, long long user_account_pin,
                      long long organization_key_pin,
                      const unsigned char *client_id,
@@ -295,8 +302,9 @@ int admin_get_client(db_handle_t *db, long long user_account_pin,
  * client while another active client in the organization has its code name.
  *
  * Returns: 0 on success (an update that changes nothing included), 1 if the
- * code name is held, 3 if it's a document client and anything but is_active
- * would change (only the operator changes one), -1 on error or not found
+ * code name is held, 2 if there's no such client or the caller can't see it, 3 if
+ * it's a document client and anything but is_active would change (only the
+ * operator changes one), -1 on error
  */
 int admin_update_client(db_handle_t *db, long long user_account_pin,
                         long long organization_key_pin,
@@ -412,7 +420,7 @@ typedef client_key_data_t admin_client_key_t;
 
 /*
  * Create a confidential client's key under the key ID the caller chose (see
- * client_key_create_with_id). Returns: 0, 1 if nothing was made (no such client, not
+ * client_key_create). Returns: 0, 1 if nothing was made (no such client, not
  * confidential, or not the caller's), 3 for a client registered from its document, -2
  * for a secret out of range, -1 on error.
  */
@@ -482,6 +490,19 @@ int admin_create_user(db_handle_t *db,
 int admin_make_org_admin(db_handle_t *db,
                         const unsigned char *user_id,
                         const char *org_code_name);
+
+/*
+ * Take a user's organization admin away (the operator's), whether or not the account
+ * is active: a deactivated one keeps its grants, and has them again if it's
+ * reactivated. Idempotent, as granting is: a user who wasn't its admin is left as
+ * they were.
+ *
+ * Returns: 0 on success, 1 if the user isn't found, 2 if the organization isn't,
+ * -1 on error
+ */
+int admin_remove_org_admin(db_handle_t *db,
+                          const unsigned char *user_id,
+                          const char *org_code_name);
 
 /* ============================================================================
  * ORGANIZATION KEY OPERATIONS

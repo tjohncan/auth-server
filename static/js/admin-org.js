@@ -119,39 +119,48 @@ async function loadOrganizations() {
             isOrgAdmin = true;
             document.getElementById('tabBar').style.display = 'block';
             document.getElementById('profileHeading').style.display = 'none';
-            await renderOrgManagement();
             switchTab('profile');
         }
     } catch (error) {
         console.error('Failed to check org admin status:', error);
+        document.getElementById('homeLink').insertAdjacentHTML('beforebegin',
+            `<p class="text-error">Error loading your organizations: ${escapeHtml(error.message)}</p>`);
     }
 }
 
 // ===== Rendering =====
 
+/* Each view's page, as HTML: what it shows is asked for all at once */
+const ORG_VIEWS = {
+    'org-list': orgListPage,
+    'org-detail': orgDetailPage,
+    'rs-detail': resourceServerPage,
+    'client-detail': clientPage,
+};
+let renders = 0;
+
 async function renderOrgManagement(scrollTarget) {
     const content = document.getElementById('orgsContent');
     const homeLink = document.getElementById('homeLink');
     const upLink = document.getElementById('upLink');
+    const mine = ++renders;
 
     homeLink.classList.add('hidden');
     upLink.classList.add('hidden');
 
     try {
-        if (orgMgmt.view === 'org-list') {
-            await renderOrgList(content);
-        } else if (orgMgmt.view === 'org-detail') {
-            await renderOrgDetail(content);
-        } else if (orgMgmt.view === 'rs-detail') {
-            await renderResourceServerDetail(content);
-        } else if (orgMgmt.view === 'client-detail') {
-            await renderClientDetail(content);
-        }
+        const html = await ORG_VIEWS[orgMgmt.view]();
+        if (mine !== renders) return;  /* another page was asked for meanwhile */
+        content.innerHTML = html;
+        content.querySelectorAll('.copy-btn-placeholder').forEach(placeholder => {
+            placeholder.appendChild(createCopyButton(placeholder.getAttribute('data-copy-text')));
+        });
 
         if (scrollTarget) {
             document.getElementById(scrollTarget)?.scrollIntoView({ behavior: 'instant' });
         }
     } catch (error) {
+        if (mine !== renders) return;
         console.error('Render error:', error);
         content.innerHTML = `
             <p class="text-error">Error: ${escapeHtml(error.message)}</p>
@@ -174,7 +183,22 @@ async function renderOrgManagement(scrollTarget) {
     homeLink.classList.remove('hidden');
 }
 
-async function renderOrgList(container) {
+/* Each list is one page of at most 100: when the server holds more, say so, rather than
+ * end where the page does. rows is what the page shows. */
+function cutNote(data, rows) {
+    const total = data.pagination ? data.pagination.total : rows.length;
+    return total > rows.length
+        ? `<p class="text-muted text-sm">Showing ${rows.length} of ${total}. The API lists the rest.</p>` : '';
+}
+
+/* The same for a picker whose page holds nothing left to link */
+function noneToLink(data, rows, what) {
+    return data.pagination && data.pagination.total > rows.length
+        ? `The first ${rows.length} active ${what} are all linked. The API links the rest.`
+        : `No available ${what} to link.`;
+}
+
+async function orgListPage() {
     const isActiveParam = orgMgmt.filter === 'all' ? '' :
                           orgMgmt.filter === 'active' ? '&is_active=true' : '&is_active=false';
     const data = await apiGet(`/admin/organizations?limit=100${isActiveParam}`);
@@ -196,6 +220,7 @@ async function renderOrgList(container) {
         </div>
     `;
 
+    html += cutNote(data, data.organizations);
     if (data.organizations.length === 0) {
         html += '<p>No organizations found.</p>';
     } else {
@@ -223,15 +248,23 @@ async function renderOrgList(container) {
         });
     }
 
-    container.innerHTML = html;
+    return html;
 }
 
-async function renderOrgDetail(container) {
+async function orgDetailPage() {
+    const rsActiveParam = orgMgmt.rsFilter === 'all' ? '' :
+                          orgMgmt.rsFilter === 'active' ? '&is_active=true' : '&is_active=false';
+    const clientActiveParam = orgMgmt.clientFilter === 'all' ? '' :
+                              orgMgmt.clientFilter === 'active' ? '&is_active=true' : '&is_active=false';
+    const [org, rsData, clientData] = await Promise.all([
+        apiGet(`/admin/organizations?id=${orgMgmt.orgId}`),
+        apiGet(`/admin/resource-servers?organization_id=${orgMgmt.orgId}&limit=100${rsActiveParam}`),
+        apiGet(`/admin/clients?organization_id=${orgMgmt.orgId}&limit=100${clientActiveParam}`),
+    ]);
+
     let html = '<div class="breadcrumb">';
     html += '<a href="#" data-action="navigate-org-list" class="link-nav">\u2190 Organizations</a>';
     html += '</div>';
-
-    const org = await apiGet(`/admin/organizations?id=${orgMgmt.orgId}`);
 
     const statusBadge = org.is_active
         ? '<span class="badge-active">\u25CF Active</span>'
@@ -258,10 +291,6 @@ async function renderOrgDetail(container) {
 
     // Resource Servers section
     html += '<h3 class="section-heading">Resource Servers</h3>';
-    const rsActiveParam = orgMgmt.rsFilter === 'all' ? '' :
-                          orgMgmt.rsFilter === 'active' ? '&is_active=true' : '&is_active=false';
-    const rsData = await apiGet(`/admin/resource-servers?organization_id=${orgMgmt.orgId}&limit=100${rsActiveParam}`);
-
     html += `
         <div class="flex-between mb-md">
             <button data-action="create-resource-server" data-org-id="${orgMgmt.orgId}" class="btn-blue mr-md">+ Create Resource Server</button>
@@ -272,6 +301,7 @@ async function renderOrgDetail(container) {
             </div>
         </div>`;
 
+    html += cutNote(rsData, rsData.resource_servers);
     if (rsData.resource_servers.length === 0) {
         html += '<p class="text-muted">No resource servers configured.</p>';
     } else {
@@ -296,10 +326,6 @@ async function renderOrgDetail(container) {
 
     // Clients section
     html += '<h3 class="section-heading">Clients</h3>';
-    const clientActiveParam = orgMgmt.clientFilter === 'all' ? '' :
-                              orgMgmt.clientFilter === 'active' ? '&is_active=true' : '&is_active=false';
-    const clientData = await apiGet(`/admin/clients?organization_id=${orgMgmt.orgId}&limit=100${clientActiveParam}`);
-
     html += `
         <div class="flex-between mb-md">
             <button data-action="create-client" data-org-id="${orgMgmt.orgId}" class="btn-blue">+ Create Client</button>
@@ -310,6 +336,7 @@ async function renderOrgDetail(container) {
             </div>
         </div>`;
 
+    html += cutNote(clientData, clientData.clients);
     if (clientData.clients.length === 0) {
         html += '<p class="text-muted">No clients configured.</p>';
     } else {
@@ -332,15 +359,16 @@ async function renderOrgDetail(container) {
         });
     }
 
-    container.innerHTML = html;
-    container.querySelectorAll('.copy-btn-placeholder').forEach(placeholder => {
-        placeholder.appendChild(createCopyButton(placeholder.getAttribute('data-copy-text')));
-    });
+    return html;
 }
 
-async function renderResourceServerDetail(container) {
-    const rs = await apiGet(`/admin/resource-servers?id=${orgMgmt.rsId}`);
-    const org = await apiGet(`/admin/organizations?id=${orgMgmt.orgId}`);
+async function resourceServerPage() {
+    const [rs, org, rsKeysData, linkData] = await Promise.all([
+        apiGet(`/admin/resource-servers?id=${orgMgmt.rsId}`),
+        apiGet(`/admin/organizations?id=${orgMgmt.orgId}`),
+        apiGet(`/admin/resource-server-keys?resource_server_id=${orgMgmt.rsId}&limit=100&is_active=1`),
+        apiGet(`/admin/resource-server-clients?resource_server_id=${orgMgmt.rsId}&limit=100`),
+    ]);
 
     let html = '<div class="breadcrumb">';
     html += '<a href="#" data-action="navigate-org-list" class="link-nav">Organizations</a> / ';
@@ -372,9 +400,9 @@ async function renderResourceServerDetail(container) {
 
     // Keys
     html += '<h3 class="section-heading">Resource Server Keys</h3>';
-    const rsKeysData = await apiGet(`/admin/resource-server-keys?resource_server_id=${orgMgmt.rsId}&limit=100&is_active=1`);
     html += `<button data-action="create-rs-key" data-rs-id="${orgMgmt.rsId}" class="btn-blue mb-md">+ Generate Key</button>`;
 
+    html += cutNote(rsKeysData, rsKeysData.keys);
     if (rsKeysData.keys.length === 0) {
         html += '<p class="text-muted">No keys configured.</p>';
     } else {
@@ -400,9 +428,9 @@ async function renderResourceServerDetail(container) {
 
     // Linked Clients
     html += '<h3 class="section-heading">Linked Clients</h3>';
-    const linkData = await apiGet(`/admin/resource-server-clients?resource_server_id=${orgMgmt.rsId}&limit=100`);
     html += `<button data-action="link-rs-to-client" data-rs-id="${orgMgmt.rsId}" class="btn-blue mb-md">+ Link Client</button>`;
 
+    html += cutNote(linkData, linkData.links);
     if (linkData.links.length === 0) {
         html += '<p class="text-muted">No clients linked to this resource server.</p>';
     } else {
@@ -422,15 +450,23 @@ async function renderResourceServerDetail(container) {
         });
     }
 
-    container.innerHTML = html;
-    container.querySelectorAll('.copy-btn-placeholder').forEach(placeholder => {
-        placeholder.appendChild(createCopyButton(placeholder.getAttribute('data-copy-text')));
-    });
+    return html;
 }
 
-async function renderClientDetail(container) {
-    const client = await apiGet(`/admin/clients?id=${orgMgmt.clientId}`);
-    const org = await apiGet(`/admin/organizations?id=${orgMgmt.orgId}`);
+async function clientPage() {
+    /* What it has besides its links goes by its kind: keys, redirect URIs, or both */
+    const { orgId, clientId } = orgMgmt;
+    const [client, org, linkData] = await Promise.all([
+        apiGet(`/admin/clients?id=${clientId}`),
+        apiGet(`/admin/organizations?id=${orgId}`),
+        apiGet(`/admin/client-resource-servers?client_id=${clientId}&limit=100`),
+    ]);
+    const [clientKeysData, uriData] = await Promise.all([
+        client.client_type === 'confidential' &&
+            apiGet(`/admin/client-keys?client_id=${clientId}&limit=100&is_active=1`),
+        client.grant_type === 'authorization_code' &&
+            apiGet(`/admin/client-redirect-uris?client_id=${clientId}&limit=100`),
+    ]);
 
     let html = '<div class="breadcrumb">';
     html += '<a href="#" data-action="navigate-org-list" class="link-nav">Organizations</a> / ';
@@ -473,9 +509,9 @@ async function renderClientDetail(container) {
     // Client Keys (confidential only)
     if (client.client_type === 'confidential') {
         html += '<h3 class="section-heading">Client Keys</h3>';
-        const clientKeysData = await apiGet(`/admin/client-keys?client_id=${orgMgmt.clientId}&limit=100&is_active=1`);
         html += `<button data-action="create-client-key" data-client-id="${orgMgmt.clientId}" class="btn-blue mb-md">+ Generate Key</button>`;
 
+        html += cutNote(clientKeysData, clientKeysData.keys);
         if (clientKeysData.keys.length === 0) {
             html += '<p class="text-muted">No keys configured.</p>';
         } else {
@@ -503,9 +539,9 @@ async function renderClientDetail(container) {
     // Redirect URIs (authorization_code only)
     if (client.grant_type === 'authorization_code') {
         html += '<h3 class="section-heading">Redirect URIs</h3>';
-        const uriData = await apiGet(`/admin/client-redirect-uris?client_id=${orgMgmt.clientId}&limit=100`);
         html += `<button data-action="add-redirect-uri" data-client-id="${orgMgmt.clientId}" class="btn-blue mb-md">+ Add Redirect URI</button>`;
 
+        html += cutNote(uriData, uriData.redirect_uris);
         if (uriData.redirect_uris.length === 0) {
             html += '<p class="text-muted">No redirect URIs configured.</p>';
         } else {
@@ -525,9 +561,9 @@ async function renderClientDetail(container) {
 
     // Linked Resource Servers
     html += '<h3 class="section-heading">Linked Resource Servers</h3>';
-    const linkData = await apiGet(`/admin/client-resource-servers?client_id=${orgMgmt.clientId}&limit=100`);
     html += `<button data-action="link-client-to-rs" data-client-id="${orgMgmt.clientId}" class="btn-blue mb-md">+ Link Resource Server</button>`;
 
+    html += cutNote(linkData, linkData.links);
     if (linkData.links.length === 0) {
         html += '<p class="text-muted">No resource servers linked.</p>';
     } else {
@@ -547,13 +583,18 @@ async function renderClientDetail(container) {
         });
     }
 
-    container.innerHTML = html;
-    container.querySelectorAll('.copy-btn-placeholder').forEach(placeholder => {
-        placeholder.appendChild(createCopyButton(placeholder.getAttribute('data-copy-text')));
-    });
+    return html;
 }
 
 // ===== CRUD Operations =====
+
+/* Save what an edit form changed of the item it was opened with. Every field sent would
+ * write back what another admin changed meanwhile, and an agent's client, which is
+ * registered from its document, takes a change of is_active and of nothing else. */
+async function saveChanges(endpoint, item, fields) {
+    const changed = Object.entries(fields).filter(([name, value]) => value !== (item[name] ?? ''));
+    if (changed.length > 0) await apiPut(endpoint, Object.fromEntries(changed));
+}
 
 async function editOrganization(orgId) {
     const org = await apiGet(`/admin/organizations?id=${orgId}`);
@@ -572,7 +613,7 @@ async function editOrganization(orgId) {
         e.preventDefault();
         const formData = new FormData(e.target);
         try {
-            await apiPut(`/admin/organizations?id=${orgId}`, {
+            await saveChanges(`/admin/organizations?id=${orgId}`, org, {
                 display_name: formData.get('display_name'),
                 note: formData.get('note'),
                 is_active: formData.get('is_active') === 'on'
@@ -628,7 +669,7 @@ async function editResourceServer(rsId) {
         e.preventDefault();
         const formData = new FormData(e.target);
         try {
-            await apiPut(`/admin/resource-servers?id=${rsId}`, {
+            await saveChanges(`/admin/resource-servers?id=${rsId}`, rs, {
                 display_name: formData.get('display_name'), address: formData.get('address'),
                 note: formData.get('note'), is_active: formData.get('is_active') === 'on',
                 allow_user_provisioning: formData.get('allow_user_provisioning') === 'on'
@@ -752,7 +793,7 @@ async function editClient(clientId) {
             if (client.client_type === 'confidential') {
                 updateData.secret_rotation_seconds = optInt(formData, 'secret_rotation_seconds');
             }
-            await apiPut(`/admin/clients?id=${clientId}`, updateData);
+            await saveChanges(`/admin/clients?id=${clientId}`, client, updateData);
             close(); renderOrgManagement();
         } catch (error) { showAlert('Error: ' + error.message); }
     });
@@ -769,13 +810,13 @@ async function addRedirectURI(clientId) {
     const { modal, close } = showModal('Add Redirect URI', `
         <form id="addURIForm">
             <div class="form-group">
-                <label>Redirect URI <span class="text-error">*</span></label>
+                <label for="uriPath">Redirect URI <span class="text-error">*</span></label>
                 <div class="flex-row">
-                    <select name="uri_scheme" class="form-input input-narrow">
+                    <select name="uri_scheme" aria-label="Scheme" class="form-input input-narrow">
                         <option value="https://">https://</option>
                         <option value="http://">http://</option>
                     </select>
-                    <input type="text" name="uri_path" placeholder="localhost:3000/callback" required maxlength="2000" class="form-input flex-fill">
+                    <input type="text" id="uriPath" name="uri_path" placeholder="localhost:3000/callback" required maxlength="2000" class="form-input flex-fill">
                 </div>
                 <small class="form-hint-inline">Select the scheme and enter the path.</small>
             </div>
@@ -810,11 +851,13 @@ async function deleteRedirectURI(clientId, redirectUri) {
 }
 
 async function linkClientToRS(clientId) {
-    const rsData = await apiGet(`/admin/resource-servers?organization_id=${orgMgmt.orgId}&limit=100`);
-    const currentLinks = await apiGet(`/admin/client-resource-servers?client_id=${clientId}&limit=100`);
+    const [rsData, currentLinks] = await Promise.all([
+        apiGet(`/admin/resource-servers?organization_id=${orgMgmt.orgId}&is_active=true&limit=100`),
+        apiGet(`/admin/client-resource-servers?client_id=${clientId}&limit=100`),
+    ]);
     const linkedIds = new Set(currentLinks.links.map(l => l.resource_server_id));
-    const availableRS = rsData.resource_servers.filter(rs => !linkedIds.has(rs.id) && rs.is_active);
-    if (availableRS.length === 0) { showAlert('No available resource servers to link.'); return; }
+    const availableRS = rsData.resource_servers.filter(rs => !linkedIds.has(rs.id));
+    if (availableRS.length === 0) { showAlert(noneToLink(rsData, rsData.resource_servers, 'resource servers')); return; }
     const options = availableRS.map(rs => ({ value: rs.id, label: `${rs.display_name} (${rs.code_name})` }));
     const { modal, close } = showModal('Link Resource Server', `
         <form id="linkRSForm">
@@ -835,11 +878,13 @@ async function linkClientToRS(clientId) {
 }
 
 async function linkRSToClient(rsId) {
-    const clientData = await apiGet(`/admin/clients?organization_id=${orgMgmt.orgId}&limit=100`);
-    const currentLinks = await apiGet(`/admin/resource-server-clients?resource_server_id=${rsId}&limit=100`);
+    const [clientData, currentLinks] = await Promise.all([
+        apiGet(`/admin/clients?organization_id=${orgMgmt.orgId}&is_active=true&limit=100`),
+        apiGet(`/admin/resource-server-clients?resource_server_id=${rsId}&limit=100`),
+    ]);
     const linkedIds = new Set(currentLinks.links.map(l => l.client_id));
-    const availableClients = clientData.clients.filter(c => !linkedIds.has(c.id) && c.is_active);
-    if (availableClients.length === 0) { showAlert('No available clients to link.'); return; }
+    const availableClients = clientData.clients.filter(c => !linkedIds.has(c.id));
+    if (availableClients.length === 0) { showAlert(noneToLink(clientData, clientData.clients, 'clients')); return; }
     const options = availableClients.map(c => ({ value: c.id, label: `${c.display_name} (${c.code_name})` }));
     const { modal, close } = showModal('Link Client', `
         <form id="linkClientForm">
@@ -963,19 +1008,19 @@ function showSecretModal(keyId, secret, entityId, keyType) {
     const formattedKeyId = formatUUID(keyId);
     const formattedEntityId = formatUUID(entityId);
 
-    const { modal, close, onClose } = showModal('Save Your Secret', `
+    const { modal, onClose } = showModal('Save Your Secret', `
         <div class="warning-box">
             <strong>Warning:</strong> This secret will only be shown once and cannot be retrieved later!
         </div>
         <div class="form-group mb-md">
-            <label class="form-label-bold">Key ID</label>
+            <label class="form-label-bold" for="keyIdValue">Key ID</label>
             <div class="flex-row">
                 <input type="text" id="keyIdValue" value="${escapeHtml(formattedKeyId)}" readonly class="key-display">
                 <button data-action="copy-key-id" class="btn-gray">Copy</button>
             </div>
         </div>
         <div class="form-group mb-md">
-            <label class="form-label-bold">Secret</label>
+            <label class="form-label-bold" for="secretValue">Secret</label>
             <div class="flex-row">
                 <input type="text" id="secretValue" value="${escapeHtml(secret)}" readonly class="key-display">
                 <button data-action="copy-secret" class="btn-green">Copy</button>
@@ -983,9 +1028,9 @@ function showSecretModal(keyId, secret, entityId, keyType) {
         </div>
         <div class="modal-actions">
             <button data-action="download-json" class="btn-teal btn-modal">Download as JSON</button>
-            <button data-action="close-secret-modal" class="btn-blue btn-modal">I've Saved My Secret</button>
+            <button data-action="close-modal" class="btn-blue btn-modal">I've Saved My Secret</button>
         </div>
-    `);
+    `, { showsOnce: true });
 
     modal.querySelector('[data-action="copy-key-id"]').onclick = function(e) {
         e.stopPropagation();
@@ -1033,11 +1078,6 @@ function showSecretModal(keyId, secret, entityId, keyType) {
     };
 
     onClose(renderOrgManagement);
-
-    modal.querySelector('[data-action="close-secret-modal"]').onclick = function(e) {
-        e.stopPropagation();
-        close();
-    };
 }
 
 // ===== Start =====

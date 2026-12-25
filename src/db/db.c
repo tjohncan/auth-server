@@ -1,3 +1,6 @@
+/* clock_gettime */
+#define _POSIX_C_SOURCE 200809L
+
 #include "db/db.h"
 #include "util/log.h"
 #include "util/str.h"
@@ -5,6 +8,9 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <time.h>
+#include <limits.h>
+#include <stdatomic.h>
 
 /* Backend-specific includes (conditionally compiled) */
 #ifdef DB_BACKEND_SQLITE
@@ -19,6 +25,30 @@
 #define MAX_SQL_LENGTH 8192
 
 /*
+ * Statements a connection keeps prepared, by their text. Planning a lookup by key, which
+ * nearly every statement here is, takes longer than running it, on either database.
+ *
+ * The most one connection keeps, which is more texts than the code has. Past this, a
+ * statement is planned each time, and a slot once taken is never given back, so the SQL a
+ * request shapes, an update naming only the columns it was sent, isn't kept at all
+ * (db_prepare_once): hundreds of those would leave /userinfo's planned at every call.
+ */
+#define KEPT_MAX 512
+
+typedef struct {
+    char *sql;            /* NULL: a free slot */
+    unsigned int hash;
+#ifdef DB_BACKEND_SQLITE
+    sqlite3_stmt *stmt;
+    int in_use;           /* between db_prepare and db_finalize */
+#endif
+#ifdef DB_BACKEND_POSTGRESQL
+    unsigned int serial;  /* its name on the server: s<serial> */
+    int ready;            /* 0: to be prepared again, under a name of its own */
+#endif
+} kept_stmt_t;
+
+/*
  * Database handle structure
  */
 struct db_handle_t {
@@ -30,6 +60,11 @@ struct db_handle_t {
     db_session_hook_t session_hook;
     int session_ready;    /* the hook has held since the last (re)connect */
     int in_session_hook;  /* the hook's own statements run ungated */
+
+    kept_stmt_t kept[KEPT_MAX];
+#ifdef DB_BACKEND_POSTGRESQL
+    unsigned int pg_prepared_serial;  /* the last name given */
+#endif
 };
 
 /*
@@ -49,15 +84,24 @@ struct db_stmt_t {
     void *stmt;  /* sqlite3_stmt* (unused for PostgreSQL) */
     db_handle_t *db;  /* Parent database handle */
     char error_msg[512];
+    int once;         /* Not to be kept (db_prepare_once) */
     int param_count;  /* Total parameters in query */
     int bound_count;  /* Number of bind calls (assumes sequential, no re-binding) */
+#ifdef DB_BACKEND_SQLITE
+    kept_stmt_t *kept;  /* the slot it goes back to; NULL if it's this use's alone */
+    /* A write's rows, once it has run to its end (sqlite_run_write): its columns read from
+       these copies, row after row */
+    int ran;
+    sqlite3_value **values;
+    int row, row_count, column_count;
+#endif
 #ifdef DB_BACKEND_POSTGRESQL
     char *pg_query;             /* SQL string (duped from prepare) */
     char **pg_param_values;     /* Parameter value strings */
     int *pg_param_lengths;      /* Parameter lengths */
     int *pg_param_formats;      /* Per param: 0 text, 1 binary (a blob's bytes) */
     char **pg_param_bufs;       /* Allocated buffers for int/blob conversions (to free) */
-    PGresult *pg_result;        /* Current result set from PQexecParams */
+    PGresult *pg_result;        /* Current result set */
     int pg_current_row;         /* Cursor position for step() emulation */
     int pg_total_rows;          /* PQntuples(result) */
     int pg_executed;            /* Has step() been called? */
@@ -89,11 +133,51 @@ static int format_sql(char *buffer, size_t size, const char *format, va_list arg
     return 0;
 }
 
+/*
+ * The slot of a statement among those its connection keeps: the one that holds this text,
+ * or a free one for it (sql NULL), or NULL if there's neither. *hash is the text's.
+ */
+static kept_stmt_t *kept_slot(db_handle_t *db, const char *sql, unsigned int *hash) {
+    unsigned int h = 2166136261u;  /* FNV-1a */
+    for (const unsigned char *c = (const unsigned char *)sql; *c; c++) {
+        h = (h ^ *c) * 16777619u;
+    }
+    *hash = h;
+
+    for (unsigned int i = 0; i < KEPT_MAX; i++) {
+        kept_stmt_t *at = &db->kept[(h + i) % KEPT_MAX];
+        if (!at->sql || (at->hash == h && strcmp(at->sql, sql) == 0)) return at;
+    }
+    return NULL;
+}
+
 /* ============================================================================
  * SQLite Backend (conditionally compiled)
  * ============================================================================ */
 
 #ifdef DB_BACKEND_SQLITE
+
+/*
+ * SQLite: wait for another writer, of this process or another, for 2.2 seconds at most
+ *
+ * SQLite's own wait (sqlite3_busy_timeout) sleeps for 1 ms, then 2, 5 and 10. A write here has
+ * the lock for a small part of one, so two workers that write would spend most of their time
+ * in those sleeps, serving nobody. This looks again every 50 us, twenty times, and then every
+ * millisecond, for whoever holds it longer: a purge, or a maintenance run.
+ */
+static int sqlite_wait_for_writer(void *unused, int tries) {
+    (void)unused;
+    static _Thread_local struct timespec since;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (tries == 0) since = now;
+    if ((now.tv_sec - since.tv_sec) * 1000 + (now.tv_nsec - since.tv_nsec) / 1000000 >= 2200) {
+        return 0;
+    }
+    struct timespec pause = { 0, tries < 20 ? 50000 : 1000000 };
+    nanosleep(&pause, NULL);
+    return 1;
+}
 
 /*
  * SQLite: Connect to database
@@ -112,8 +196,12 @@ static int sqlite_connect(db_handle_t *db, const char *path) {
         return -1;
     }
 
-    /* Wait up to 2.2 seconds if another thread holds the write lock */
-    sqlite3_busy_timeout(conn, 2200);
+    sqlite3_busy_handler(conn, sqlite_wait_for_writer, NULL);
+
+    /* A plan never looks at the values bound: SQLite otherwise plans a kept statement again
+       whenever those it looked at change, which with this schema's partial indexes is every
+       use of every join */
+    sqlite3_db_config(conn, SQLITE_DBCONFIG_ENABLE_QPSG, 1, NULL);
 
     db->connection = conn;
     log_info("Connected to SQLite database: %s", path);
@@ -127,6 +215,12 @@ static int sqlite_disconnect(db_handle_t *db) {
     if (!db->connection) {
         return 0;
     }
+
+    for (int i = 0; i < KEPT_MAX; i++) {
+        sqlite3_finalize(db->kept[i].stmt);
+        free(db->kept[i].sql);
+    }
+    memset(db->kept, 0, sizeof(db->kept));
 
     sqlite3 *conn = (sqlite3 *)db->connection;
     int rc = sqlite3_close_v2(conn);
@@ -300,32 +394,52 @@ static int sqlite_query(db_handle_t *db, db_result_t **result, const char *sql) 
 }
 
 /*
- * SQLite: Prepare statement
+ * SQLite: Prepare statement: the one kept for this text, or a new one, kept if there's
+ * room. The same text prepared again while the kept one is in use gets one of its own.
+ * Not for a PRAGMA that sets something: some act as they're prepared, and a kept one
+ * wouldn't act again (db_execute_trusted keeps nothing).
  */
-static int sqlite_prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql) {
+static int sqlite_prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql, int once) {
     sqlite3 *conn = (sqlite3 *)db->connection;
-    sqlite3_stmt *sqlite_stmt = NULL;
-
-    /* Prepare statement */
-    int rc = sqlite3_prepare_v2(conn, sql, -1, &sqlite_stmt, NULL);
-    if (rc != SQLITE_OK) {
-        snprintf(db->error_msg, sizeof(db->error_msg),
-                "SQLite prepare failed: %s", sqlite3_errmsg(conn));
-        log_error("%s", db->error_msg);
-        log_debug("Failed SQL: %s", sql);
-        return -1;
-    }
 
     /* Allocate statement handle */
     db_stmt_t *s = calloc(1, sizeof(db_stmt_t));
     if (!s) {
         log_error("Failed to allocate statement handle");
-        sqlite3_finalize(sqlite_stmt);
         return -1;
     }
 
+    unsigned int hash = 0;
+    kept_stmt_t *slot = once ? NULL : kept_slot(db, sql, &hash);
+    sqlite3_stmt *sqlite_stmt = NULL;
+    if (slot && slot->sql && !slot->in_use) {
+        sqlite_stmt = slot->stmt;
+    } else {
+        char *copy = slot && !slot->sql ? str_dup(sql) : NULL;
+        int rc = sqlite3_prepare_v3(conn, sql, -1, copy ? SQLITE_PREPARE_PERSISTENT : 0,
+                                    &sqlite_stmt, NULL);
+        if (rc != SQLITE_OK) {
+            snprintf(db->error_msg, sizeof(db->error_msg),
+                    "SQLite prepare failed: %s", sqlite3_errmsg(conn));
+            log_error("%s", db->error_msg);
+            log_debug("Failed SQL: %s", sql);
+            free(copy);
+            free(s);
+            return -1;
+        }
+        if (copy) {
+            slot->sql = copy;
+            slot->hash = hash;
+            slot->stmt = sqlite_stmt;
+        } else {
+            slot = NULL;
+        }
+    }
+    if (slot) slot->in_use = 1;
+
     s->type = db->type;
     s->stmt = sqlite_stmt;
+    s->kept = slot;
     s->db = db;
     s->error_msg[0] = '\0';
     s->param_count = sqlite3_bind_parameter_count(sqlite_stmt);
@@ -432,11 +546,65 @@ static int sqlite_bind_null(db_stmt_t *stmt, int index) {
     return 0;
 }
 
+/* Let go of a write's rows, for the statement to run again or be done with */
+static void sqlite_free_rows(db_stmt_t *stmt) {
+    for (int i = 0; i < stmt->row_count * stmt->column_count; i++) {
+        sqlite3_value_free(stmt->values[i]);
+    }
+    free(stmt->values);
+    stmt->values = NULL;
+    stmt->ran = stmt->row = stmt->row_count = stmt->column_count = 0;
+}
+
+/*
+ * Run a write to its end, keeping the rows its RETURNING gives.
+ *
+ * SQLite gives them first. Outside a transaction it commits when the statement completes,
+ * so a full disk or an I/O error fails the write only then, and whoever reads one row and
+ * stops takes a write that was undone for one that was made. PostgreSQL's rows come with
+ * the commit done. So these are read to the end, each a few short columns, and the first
+ * db_step says whether the write took.
+ *
+ * Returns: SQLITE_DONE, or an error
+ */
+static int sqlite_run_write(db_stmt_t *stmt) {
+    sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
+    int columns = sqlite3_column_count(sqlite_stmt);
+    int capacity = 0, rc;
+
+    while ((rc = sqlite3_step(sqlite_stmt)) == SQLITE_ROW) {
+        if (stmt->row_count == capacity) {
+            int grown = capacity ? capacity * 2 : 1;
+            void *more = realloc(stmt->values, (size_t)grown * (size_t)columns * sizeof(*stmt->values));
+            if (!more) return SQLITE_NOMEM;
+            stmt->values = more;
+            capacity = grown;
+        }
+        sqlite3_value **row = stmt->values + stmt->row_count * columns;
+        int failed = 0;
+        for (int i = 0; i < columns; i++) {
+            row[i] = sqlite3_value_dup(sqlite3_column_value(sqlite_stmt, i));
+            if (!row[i]) failed = 1;
+        }
+        stmt->column_count = columns;
+        stmt->row_count++;
+        if (failed) return SQLITE_NOMEM;
+    }
+    return rc;
+}
+
+/* A column of a write's current row; NULL past the last */
+static sqlite3_value *sqlite_kept_value(const db_stmt_t *stmt, int col) {
+    return stmt->row < stmt->row_count && col >= 0 && col < stmt->column_count
+        ? stmt->values[stmt->row * stmt->column_count + col] : NULL;
+}
+
 /*
  * SQLite: Execute statement / fetch next row
  */
 static int sqlite_step(db_stmt_t *stmt) {
     sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
+    sqlite3 *conn = (sqlite3 *)stmt->db->connection;
 
     /* Validate all parameters are bound */
     if (stmt->bound_count < stmt->param_count) {
@@ -447,14 +615,28 @@ static int sqlite_step(db_stmt_t *stmt) {
         return -1;
     }
 
-    int rc = sqlite3_step(sqlite_stmt);
+    if (stmt->ran) {
+        if (stmt->row < stmt->row_count) stmt->row++;
+        return stmt->row < stmt->row_count ? DB_ROW : DB_DONE;
+    }
+
+    int rc;
+    if (sqlite3_column_count(sqlite_stmt) > 0 && !sqlite3_stmt_readonly(sqlite_stmt) &&
+        sqlite3_get_autocommit(conn)) {
+        rc = sqlite_run_write(stmt);
+        if (rc == SQLITE_DONE) {
+            stmt->ran = 1;
+            return stmt->row_count > 0 ? DB_ROW : DB_DONE;
+        }
+    } else {
+        rc = sqlite3_step(sqlite_stmt);
+    }
 
     if (rc == SQLITE_ROW) {
-        return 100;  /* DB_ROW */
+        return DB_ROW;
     } else if (rc == SQLITE_DONE) {
-        return 101;  /* DB_DONE */
+        return DB_DONE;
     } else {
-        sqlite3 *conn = (sqlite3 *)stmt->db->connection;
         snprintf(stmt->error_msg, sizeof(stmt->error_msg),
                 "SQLite step failed: %s", sqlite3_errmsg(conn));
         log_error("%s", stmt->error_msg);
@@ -468,6 +650,7 @@ static int sqlite_step(db_stmt_t *stmt) {
 static int sqlite_reset(db_stmt_t *stmt) {
     sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
 
+    sqlite_free_rows(stmt);
     int rc = sqlite3_reset(sqlite_stmt);
     if (rc != SQLITE_OK) {
         sqlite3 *conn = (sqlite3 *)stmt->db->connection;
@@ -487,48 +670,68 @@ static int sqlite_reset(db_stmt_t *stmt) {
  * SQLite: Get text column
  */
 static const char *sqlite_column_text(db_stmt_t *stmt, int col) {
-    sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
-    return (const char *)sqlite3_column_text(sqlite_stmt, col);
+    if (stmt->ran) {
+        sqlite3_value *v = sqlite_kept_value(stmt, col);
+        return v ? (const char *)sqlite3_value_text(v) : NULL;
+    }
+    return (const char *)sqlite3_column_text((sqlite3_stmt *)stmt->stmt, col);
 }
 
 /*
  * SQLite: Get int column
  */
 static int sqlite_column_int(db_stmt_t *stmt, int col) {
-    sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
-    return sqlite3_column_int(sqlite_stmt, col);
+    if (stmt->ran) {
+        sqlite3_value *v = sqlite_kept_value(stmt, col);
+        return v ? sqlite3_value_int(v) : 0;
+    }
+    return sqlite3_column_int((sqlite3_stmt *)stmt->stmt, col);
 }
 
 /*
  * SQLite: Get int64 column
  */
 static long long sqlite_column_int64(db_stmt_t *stmt, int col) {
-    sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
-    return sqlite3_column_int64(sqlite_stmt, col);
+    if (stmt->ran) {
+        sqlite3_value *v = sqlite_kept_value(stmt, col);
+        return v ? sqlite3_value_int64(v) : 0;
+    }
+    return sqlite3_column_int64((sqlite3_stmt *)stmt->stmt, col);
 }
 
 /*
  * SQLite: Get blob column
  */
 static const void *sqlite_column_blob(db_stmt_t *stmt, int col) {
-    sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
-    return sqlite3_column_blob(sqlite_stmt, col);
+    if (stmt->ran) {
+        sqlite3_value *v = sqlite_kept_value(stmt, col);
+        return v ? sqlite3_value_blob(v) : NULL;
+    }
+    return sqlite3_column_blob((sqlite3_stmt *)stmt->stmt, col);
 }
 
 /*
  * SQLite: Get column size in bytes
  */
 static int sqlite_column_bytes(db_stmt_t *stmt, int col) {
-    sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
-    return sqlite3_column_bytes(sqlite_stmt, col);
+    if (stmt->ran) {
+        sqlite3_value *v = sqlite_kept_value(stmt, col);
+        return v ? sqlite3_value_bytes(v) : 0;
+    }
+    return sqlite3_column_bytes((sqlite3_stmt *)stmt->stmt, col);
 }
 
 /*
  * SQLite: Get column type
  */
 static int sqlite_column_type(db_stmt_t *stmt, int col) {
-    sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
-    int sqlite_type = sqlite3_column_type(sqlite_stmt, col);
+    int sqlite_type;
+    if (stmt->ran) {
+        sqlite3_value *v = sqlite_kept_value(stmt, col);
+        sqlite_type = v ? sqlite3_value_type(v) : SQLITE_NULL;
+    } else {
+        sqlite_type = sqlite3_column_type((sqlite3_stmt *)stmt->stmt, col);
+    }
 
     /* Map SQLite types to our type constants */
     switch (sqlite_type) {
@@ -542,7 +745,8 @@ static int sqlite_column_type(db_stmt_t *stmt, int col) {
 }
 
 /*
- * SQLite: Finalize statement
+ * SQLite: Finalize statement: a kept one goes back to its slot, run and unbound, since
+ * token hashes and sealed values are among what's bound
  */
 static int sqlite_finalize(db_stmt_t *stmt) {
     if (!stmt || !stmt->stmt) {
@@ -550,7 +754,15 @@ static int sqlite_finalize(db_stmt_t *stmt) {
     }
 
     sqlite3_stmt *sqlite_stmt = (sqlite3_stmt *)stmt->stmt;
-    int rc = sqlite3_finalize(sqlite_stmt);
+    sqlite_free_rows(stmt);
+    int rc;
+    if (stmt->kept) {
+        rc = sqlite3_reset(sqlite_stmt);
+        sqlite3_clear_bindings(sqlite_stmt);
+        stmt->kept->in_use = 0;
+    } else {
+        rc = sqlite3_finalize(sqlite_stmt);
+    }
 
     if (rc != SQLITE_OK) {
         sqlite3 *conn = (sqlite3 *)stmt->db->connection;
@@ -598,6 +810,20 @@ static void pg_reason(const PGresult *result, const PGconn *conn, char *out, siz
 }
 
 /*
+ * What every session is set to, at connect and after a reconnect.
+ *
+ * timezone: the schema's timestamps have no time zone, and C's time(NULL) is UTC epoch,
+ * so PostgreSQL must read naive timestamps as UTC for EXTRACT(EPOCH FROM ...) to agree.
+ *
+ * enable_mergejoin: every statement here looks rows up by key, which a merge join never
+ * suits. With statistics taken while only the earliest accounts had signed in, the
+ * planner takes one to join a later account's session or token to its account, expecting
+ * to stop at the first pins it knows, and walks the account index from its start to that
+ * account.
+ */
+#define PG_SESSION_SETTINGS "SET timezone = 'UTC'; SET enable_mergejoin = off"
+
+/*
  * Connect to PostgreSQL database
  */
 static int pg_connect(db_handle_t *db, const char *connection_string) {
@@ -614,24 +840,26 @@ static int pg_connect(db_handle_t *db, const char *connection_string) {
 
     db->connection = conn;
 
-    /* Force UTC for all timestamp operations on this connection.
-     * The schema uses 'timestamp' (without time zone) columns, and C's
-     * time(NULL) returns UTC epoch — so PG must interpret naive timestamps
-     * as UTC to keep EXTRACT(EPOCH FROM ...) consistent. */
-    PGresult *tz_result = PQexec(conn, "SET timezone = 'UTC'");
-    if (PQresultStatus(tz_result) != PGRES_COMMAND_OK) {
+    PGresult *settings = PQexec(conn, PG_SESSION_SETTINGS);
+    if (PQresultStatus(settings) != PGRES_COMMAND_OK) {
         str_copy(db->error_msg, sizeof(db->error_msg),
-                 "Failed to set timezone on new connection");
+                 "Failed to set the session's settings on a new connection");
         log_error("%s", db->error_msg);
-        PQclear(tz_result);
+        PQclear(settings);
         PQfinish(conn);
         db->connection = NULL;
         return -1;
     }
-    PQclear(tz_result);
+    PQclear(settings);
 
     log_debug("PostgreSQL connected successfully");
     return 0;
+}
+
+/* A new session has none of the statements this one prepared */
+static void pg_prepared_clear(db_handle_t *db) {
+    for (int i = 0; i < KEPT_MAX; i++) free(db->kept[i].sql);
+    memset(db->kept, 0, sizeof(db->kept));
 }
 
 /*
@@ -639,6 +867,7 @@ static int pg_connect(db_handle_t *db, const char *connection_string) {
  */
 static int pg_disconnect(db_handle_t *db) {
     PGconn *conn = (PGconn *)db->connection;
+    pg_prepared_clear(db);
     if (conn) {
         PQfinish(conn);
         db->connection = NULL;
@@ -647,17 +876,53 @@ static int pg_disconnect(db_handle_t *db) {
 }
 
 /*
+ * While the database's host gives no answer, one connection tries it at a time. An
+ * attempt takes all of connect_timeout to fail, and a worker waiting it out serves
+ * nothing else, /health included; with every worker taking its turn, few requests
+ * would be answered until the host came back. So after an attempt that timed out, the
+ * next waits PG_RETRY_PAUSE_MS, one connection makes it, and the statements of the
+ * others fail at once meanwhile. An attempt refused at once, as while PostgreSQL
+ * restarts, costs nothing to repeat, so each connection makes its own.
+ */
+#define PG_RETRY_PAUSE_MS 5000
+
+/* When the next attempt may start, monotonic ms: 0 while the host answers, LLONG_MAX
+ * while one connection makes the attempt */
+static _Atomic long long pg_retry_at;
+
+static long long monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/*
  * Reconnect a dead PostgreSQL connection in place.
  * Uses PQreset (libpq re-establishes using original connect params).
- * Returns 0 on success, -1 if reconnect failed.
+ * Returns 0 on success, -1 if reconnect failed or another attempt comes first.
  */
 static int pg_reconnect(db_handle_t *db) {
     PGconn *conn = (PGconn *)db->connection;
+    long long started = monotonic_ms();
+    long long due = atomic_load(&pg_retry_at);
+
+    if (due != 0 && (started < due ||
+                     !atomic_compare_exchange_strong(&pg_retry_at, &due, LLONG_MAX))) {
+        return -1;
+    }
 
     log_warn("PostgreSQL connection lost, attempting reconnect...");
     PQreset(conn);
 
-    if (PQstatus(conn) != CONNECTION_OK) {
+    /* A new session: the hook holds again before it runs anything else */
+    db->session_ready = 0;
+    pg_prepared_clear(db);
+
+    int connected = PQstatus(conn) == CONNECTION_OK;
+    long long now = monotonic_ms();
+    atomic_store(&pg_retry_at, connected || now - started < 1000 ? 0 : now + PG_RETRY_PAUSE_MS);
+
+    if (!connected) {
         char reason[384];
         pg_reason(NULL, conn, reason, sizeof(reason));
         snprintf(db->error_msg, sizeof(db->error_msg),
@@ -666,16 +931,13 @@ static int pg_reconnect(db_handle_t *db) {
         return -1;
     }
 
-    PGresult *tz_result = PQexec(conn, "SET timezone = 'UTC'");
-    if (PQresultStatus(tz_result) != PGRES_COMMAND_OK) {
-        log_error("Failed to set timezone after reconnect");
-        PQclear(tz_result);
+    PGresult *settings = PQexec(conn, PG_SESSION_SETTINGS);
+    if (PQresultStatus(settings) != PGRES_COMMAND_OK) {
+        log_error("Failed to set the session's settings after a reconnect");
+        PQclear(settings);
         return -1;
     }
-    PQclear(tz_result);
-
-    /* A new session: the hook holds again before it runs anything else */
-    db->session_ready = 0;
+    PQclear(settings);
 
     log_info("PostgreSQL reconnected successfully");
     return 0;
@@ -687,6 +949,15 @@ static int pg_reconnect(db_handle_t *db) {
  * statement isn't run).
  */
 static int pg_session_gate(db_handle_t *db) {
+    /* A connection already known to be dead, whose last reconnect failed or waited for
+     * another's: tried again now, or this statement would be one more to fail on it once
+     * the database is back. It has no transaction open to carry on. */
+    if (PQstatus((PGconn *)db->connection) == CONNECTION_BAD && pg_reconnect(db) != 0) {
+        str_copy(db->error_msg, sizeof(db->error_msg), "No connection to PostgreSQL");
+        log_error("%s", db->error_msg);
+        return -1;
+    }
+
     if (!db->session_hook || db->session_ready || db->in_session_hook) return 0;
     db->in_session_hook = 1;
     int rc = db->session_hook(db);
@@ -853,7 +1124,7 @@ static void pg_clear_params(db_stmt_t *stmt) {
 /*
  * Prepare a PostgreSQL statement
  */
-static int pg_prepare(db_handle_t *db, db_stmt_t **stmt_out, const char *sql) {
+static int pg_prepare(db_handle_t *db, db_stmt_t **stmt_out, const char *sql, int once) {
     int param_count = pg_count_params(sql);
 
     db_stmt_t *stmt = calloc(1, sizeof(db_stmt_t));
@@ -864,6 +1135,7 @@ static int pg_prepare(db_handle_t *db, db_stmt_t **stmt_out, const char *sql) {
 
     stmt->type = DB_TYPE_POSTGRESQL;
     stmt->db = db;
+    stmt->once = once;
     stmt->param_count = param_count;
     stmt->bound_count = 0;
     stmt->pg_executed = 0;
@@ -1051,6 +1323,42 @@ static int pg_bind_null(db_stmt_t *stmt, int index) {
 }
 
 /*
+ * A connection prepares a statement on the server the first time it runs, and sends its
+ * parameters alone from then on. Its name is a serial, never reused, so a statement
+ * forgotten (pg_step) can't meet its old one again.
+ *
+ * Returns the statement's slot, prepared; or NULL, with *failure the result saying why
+ * it couldn't be prepared, or NULL when there's no room for it (sent as text).
+ */
+static kept_stmt_t *pg_prepared_entry(db_handle_t *db, const char *sql, PGresult **failure) {
+    *failure = NULL;
+
+    unsigned int hash;
+    kept_stmt_t *entry = kept_slot(db, sql, &hash);
+    if (!entry) return NULL;
+    if (entry->ready) return entry;
+
+    char *copy = entry->sql ? entry->sql : str_dup(sql);
+    if (!copy) return NULL;
+
+    char name[16];
+    snprintf(name, sizeof(name), "s%u", db->pg_prepared_serial + 1);
+    PGresult *result = PQprepare((PGconn *)db->connection, name, sql, 0, NULL);
+    if (PQresultStatus(result) != PGRES_COMMAND_OK) {
+        if (!entry->sql) free(copy);
+        *failure = result;
+        return NULL;
+    }
+    PQclear(result);
+
+    entry->sql = copy;
+    entry->hash = hash;
+    entry->serial = ++db->pg_prepared_serial;
+    entry->ready = 1;
+    return entry;
+}
+
+/*
  * Execute prepared statement / advance cursor
  */
 static int pg_step(db_stmt_t *stmt) {
@@ -1067,18 +1375,40 @@ static int pg_step(db_stmt_t *stmt) {
         if (pg_session_gate(stmt->db) != 0) return -1;
         PGconn *conn = (PGconn *)stmt->db->connection;
 
-        stmt->pg_result = PQexecParams(conn,
-            stmt->pg_query,
-            stmt->param_count,
-            NULL,                    /* Let server infer types */
-            (const char * const *)stmt->pg_param_values,
-            stmt->pg_param_lengths,
-            stmt->pg_param_formats,
-            0);                      /* Text format results */
+        PGresult *failure = NULL;
+        kept_stmt_t *prepared = stmt->once ? NULL
+                                           : pg_prepared_entry(stmt->db, stmt->pg_query, &failure);
+        if (prepared) {
+            char name[16];
+            snprintf(name, sizeof(name), "s%u", prepared->serial);
+            stmt->pg_result = PQexecPrepared(conn,
+                name,
+                stmt->param_count,
+                (const char * const *)stmt->pg_param_values,
+                stmt->pg_param_lengths,
+                stmt->pg_param_formats,
+                0);                  /* Text format results */
+        } else if (failure) {
+            stmt->pg_result = failure;
+        } else {
+            stmt->pg_result = PQexecParams(conn,
+                stmt->pg_query,
+                stmt->param_count,
+                NULL,                /* Let server infer types */
+                (const char * const *)stmt->pg_param_values,
+                stmt->pg_param_lengths,
+                stmt->pg_param_formats,
+                0);                  /* Text format results */
+        }
 
         ExecStatusType status = PQresultStatus(stmt->pg_result);
 
         if (status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK) {
+            /* "cached plan must not change result type": a column's type changed under it
+             * (DDL run by hand while the server serves). Prepared anew, it works again. */
+            const char *state = PQresultErrorField(stmt->pg_result, PG_DIAG_SQLSTATE);
+            if (prepared && state && strcmp(state, "0A000") == 0) prepared->ready = 0;
+
             char reason[384];
             pg_reason(stmt->pg_result, conn, reason, sizeof(reason));
             snprintf(stmt->error_msg, sizeof(stmt->error_msg),
@@ -1577,7 +1907,7 @@ void db_result_free(db_result_t *result) {
  * Prepared Statement API
  * ============================================================================ */
 
-int db_prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql) {
+static int prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql, int once) {
     if (!db || !stmt || !sql) {
         log_error("Invalid arguments to db_prepare");
         return -1;
@@ -1586,18 +1916,26 @@ int db_prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql) {
     switch (db->type) {
 #ifdef DB_BACKEND_SQLITE
         case DB_TYPE_SQLITE:
-            return sqlite_prepare(db, stmt, sql);
+            return sqlite_prepare(db, stmt, sql, once);
 #endif
 
 #ifdef DB_BACKEND_POSTGRESQL
         case DB_TYPE_POSTGRESQL:
-            return pg_prepare(db, stmt, sql);
+            return pg_prepare(db, stmt, sql, once);
 #endif
 
         default:
             log_error("Database backend not compiled: %d", db->type);
             return -1;
     }
+}
+
+int db_prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql) {
+    return prepare(db, stmt, sql, 0);
+}
+
+int db_prepare_once(db_handle_t *db, db_stmt_t **stmt, const char *sql) {
+    return prepare(db, stmt, sql, 1);
 }
 
 int db_bind_text(db_stmt_t *stmt, int index, const char *value, int len) {

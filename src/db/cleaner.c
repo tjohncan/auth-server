@@ -8,6 +8,7 @@
 #include "util/log.h"
 #include "util/config.h"
 #include "util/str.h"
+#include "util/thread.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -24,6 +25,9 @@
  * the write lock gets it. */
 #define PURGE_BUDGET_MS 2000
 #define PURGE_PAUSE_MS 20
+
+/* How long before the cleaner tries again for a connection it couldn't make */
+#define CONNECT_RETRY_SECONDS 60
 
 /* Hardcoded retention periods (days) - not configurable */
 #define RETENTION_AUTH_CODE_DAYS 1           /* 24 hours */
@@ -136,7 +140,7 @@ static void shuffle_cleaners(table_cleaner_t *arr, int n) {
 }
 
 /*
- * Check if table exists in database
+ * Whether a table is in the database: 1 or 0, or -1 if the query failed
  */
 static int table_exists(db_handle_t *db, const char *table_name) {
 #ifdef DB_BACKEND_SQLITE
@@ -145,17 +149,13 @@ static int table_exists(db_handle_t *db, const char *table_name) {
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
-        return 0;
+        return -1;
     }
 
     if (db_bind_text(stmt, 1, table_name, -1) != 0) {
         db_finalize(stmt);
-        return 0;
+        return -1;
     }
-
-    int exists = (db_step(stmt) == DB_ROW);
-    db_finalize(stmt);
-    return exists;
 #endif
 
 #ifdef DB_BACKEND_POSTGRESQL
@@ -180,35 +180,35 @@ static int table_exists(db_handle_t *db, const char *table_name) {
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
-        return 0;
+        return -1;
     }
 
     if (db_bind_text(stmt, 1, schema, -1) != 0 || db_bind_text(stmt, 2, table, -1) != 0) {
         db_finalize(stmt);
-        return 0;
+        return -1;
     }
-
-    int exists = (db_step(stmt) == DB_ROW);
-    db_finalize(stmt);
-    return exists;
 #endif
+
+    int rc = db_step(stmt);
+    db_finalize(stmt);
+    return rc == DB_ROW ? 1 : rc == DB_DONE ? 0 : -1;
 }
 
 /*
- * Discover history tables and add to cleaner list
+ * Discover history tables and add to cleaner list. Returns 0, or -1 if the query failed.
  */
-static void discover_history_tables(db_handle_t *db, cleaner_config_t *config) {
+static int discover_history_tables(db_handle_t *db, cleaner_config_t *config) {
 #ifdef DB_BACKEND_SQLITE
     /* SQLite: history__* tables in flat namespace */
     const char *sql = "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'history__%' ORDER BY name";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
-        log_warn("Cleaner: failed to discover history tables");
-        return;
+        return -1;
     }
 
-    while (db_step(stmt) == DB_ROW) {
+    int rc;
+    while ((rc = db_step(stmt)) == DB_ROW) {
         const char *table_name = (const char *)db_column_text(stmt, 0);
         if (table_name && cleaner_has_room(table_name)) {
             char *name_copy = str_dup(table_name);
@@ -227,7 +227,6 @@ static void discover_history_tables(db_handle_t *db, cleaner_config_t *config) {
             }
         }
     }
-    db_finalize(stmt);
 #endif
 
 #ifdef DB_BACKEND_POSTGRESQL
@@ -239,11 +238,11 @@ static void discover_history_tables(db_handle_t *db, cleaner_config_t *config) {
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
-        log_warn("Cleaner: failed to discover history tables");
-        return;
+        return -1;
     }
 
-    while (db_step(stmt) == DB_ROW) {
+    int rc;
+    while ((rc = db_step(stmt)) == DB_ROW) {
         const char *full_table_name = (const char *)db_column_text(stmt, 0);
         if (full_table_name && cleaner_has_room(full_table_name)) {
             char *name_copy = str_dup(full_table_name);
@@ -262,8 +261,18 @@ static void discover_history_tables(db_handle_t *db, cleaner_config_t *config) {
             }
         }
     }
-    db_finalize(stmt);
 #endif
+    db_finalize(stmt);
+    return rc == DB_DONE ? 0 : -1;
+}
+
+/* Empties the list of tasks, the history tables' names with it */
+static void forget_cleaners(void) {
+    for (int i = 0; i < g_num_active_cleaners; i++) {
+        if (g_active_cleaners[i].owns_table_name)
+            free((char *)g_active_cleaners[i].table_name);
+    }
+    g_num_active_cleaners = 0;
 }
 
 /*
@@ -325,9 +334,9 @@ static int check_table(db_handle_t *db, table_cleaner_t *cleaner) {
         return -1;
     }
 
-    int has_work = (db_step(stmt) == DB_ROW);
+    int rc = db_step(stmt);
     db_finalize(stmt);
-    return has_work;
+    return rc == DB_ROW ? 1 : rc == DB_DONE ? 0 : -1;
 }
 
 /*
@@ -432,11 +441,10 @@ static int purge_table(db_handle_t *db, cleaner_config_t *config, table_cleaner_
 }
 
 /*
- * Initialize cleaner with static table list + dynamic history tables
+ * Initialize cleaner with static table list + dynamic history tables. Returns 0, or -1 with
+ * the list empty if a query failed: a table missed then would never be purged.
  */
-static void cleaner_init(db_handle_t *db, cleaner_config_t *config) {
-    g_num_active_cleaners = 0;
-
+static int cleaner_init(db_handle_t *db, cleaner_config_t *config) {
     /* Define all possible static cleaners (17 entries, 15 tables) */
 #ifdef DB_BACKEND_SQLITE
     #define PK_SUB "rowid"
@@ -518,7 +526,12 @@ static void cleaner_init(db_handle_t *db, cleaner_config_t *config) {
 
     /* Filter: only include tables that exist */
     for (int i = 0; i < num_all; i++) {
-        if (table_exists(db, all_possible[i].table_name)) {
+        int exists = table_exists(db, all_possible[i].table_name);
+        if (exists < 0) {
+            forget_cleaners();
+            return -1;
+        }
+        if (exists) {
             if (cleaner_has_room(all_possible[i].table_name)) {
                 g_active_cleaners[g_num_active_cleaners++] = all_possible[i];
                 log_info("Cleaner: monitoring %s (retention: %d days)",
@@ -530,9 +543,38 @@ static void cleaner_init(db_handle_t *db, cleaner_config_t *config) {
     }
 
     /* Auto-discover history tables */
-    discover_history_tables(db, config);
+    if (discover_history_tables(db, config) != 0) {
+        forget_cleaners();
+        return -1;
+    }
 
     log_info("Cleaner: initialized with %d tasks", g_num_active_cleaners);
+    return 0;
+}
+
+/*
+ * The cleaner's own connection (not from the pool), holding the instance lock on
+ * PostgreSQL as every serving connection does, and the list of tables read over it. Made
+ * after the workers' connections, it's the one left out when the database is a connection
+ * short or fails over just then, and the server runs on without it, /health and all, with
+ * nothing expired ever purged. So it's tried again until it's made. Returns NULL if told to
+ * stop first.
+ */
+static db_handle_t *cleaner_connect(cleaner_config_t *config) {
+    for (int failures = 0; ; failures++) {
+        db_handle_t *db = NULL;
+        if (db_connect(&db, config->db_type, config->connection_string) == 0) {
+            if ((!config->session_hook || db_set_session_hook(db, config->session_hook) == 0) &&
+                cleaner_init(db, config) == 0) {
+                if (failures > 0) log_info("Cleaner: connected");
+                return db;
+            }
+            db_disconnect(db);
+        }
+        log_error("Cleaner: no connection to the database, so nothing expired is purged until "
+                  "there is: trying again in %d s", CONNECT_RETRY_SECONDS);
+        if (cleaner_wait(CONNECT_RETRY_SECONDS)) return NULL;
+    }
 }
 
 /*
@@ -543,23 +585,9 @@ static void* cleaner_thread_main(void *arg) {
 
     log_info("Cleaner: thread starting");
 
-    /* Create dedicated DB connection (NOT from pool) */
-    db_handle_t *db = NULL;
-    if (db_connect(&db, config->db_type, config->connection_string) != 0) {
-        log_error("Cleaner: failed to create database connection");
-        if (config->connection_string)
-            OPENSSL_cleanse((char *)config->connection_string, strlen(config->connection_string));
-        free((char *)config->connection_string);
-        free(config);
-        return NULL;
-    }
-
-    /* PostgreSQL: the instance lock, as every serving connection holds it */
-    if (config->session_hook && db_set_session_hook(db, config->session_hook) != 0) {
-        log_error("Cleaner: its connection couldn't take the instance lock");
-        db_disconnect(db);
-        if (config->connection_string)
-            OPENSSL_cleanse((char *)config->connection_string, strlen(config->connection_string));
+    db_handle_t *db = cleaner_connect(config);
+    if (!db) {
+        OPENSSL_cleanse((char *)config->connection_string, strlen(config->connection_string));
         free((char *)config->connection_string);
         free(config);
         return NULL;
@@ -567,9 +595,6 @@ static void* cleaner_thread_main(void *arg) {
 
     /* Per-connection pragmas (foreign_keys, synchronous) are set in db_connect().
      * WAL mode is persistent per-file, set once during schema init. */
-
-    /* Build dynamic table list */
-    cleaner_init(db, config);
 
     if (g_num_active_cleaners == 0) {
         log_warn("Cleaner: no tables to monitor, exiting");
@@ -640,12 +665,7 @@ static void* cleaner_thread_main(void *arg) {
 
     log_info("Cleaner: stopped (purged %d batches since last hourly reset)", total_purged);
 
-    /* Free dynamically discovered table names */
-    for (int i = 0; i < g_num_active_cleaners; i++) {
-        if (g_active_cleaners[i].owns_table_name)
-            free((char *)g_active_cleaners[i].table_name);
-    }
-    g_num_active_cleaners = 0;
+    forget_cleaners();
 
     db_disconnect(db);
     if (config->connection_string)
@@ -691,8 +711,9 @@ int cleaner_start(cleaner_config_t *config, pthread_t *thread_out) {
     }
 
     /* Start thread */
-    if (pthread_create(thread_out, NULL, cleaner_thread_main, config_copy) != 0) {
-        log_error("Cleaner: failed to create thread");
+    int rc = thread_create(thread_out, cleaner_thread_main, config_copy);
+    if (rc != 0) {
+        log_error("Cleaner: failed to create thread: %s", strerror(rc));
         free((char *)config_copy->connection_string);
         free(config_copy);
         return -1;

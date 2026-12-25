@@ -27,8 +27,10 @@
 #include "db/init/db_history.h"
 #include "db/queries/user.h"
 #include "crypto/encrypt.h"
+#include "crypto/hmac.h"
 #include "crypto/password.h"
 #include "crypto/random.h"
+#include "crypto/signing_keys.h"
 #include "crypto/sha256.h"
 #include "crypto/totp.h"
 #include <stdio.h>
@@ -70,12 +72,17 @@ typedef struct {
     int status;
     char *location;
     char *cookie;      /* "__Host-session=..." from Set-Cookie, if any */
+    char *challenge;   /* WWW-Authenticate, if any */
+    char *caching;     /* Cache-Control, if any */
+    int guards;        /* How many of the three security headers it has, as they should be */
     char *body;
 } Reply;
 
 static void reply_free(Reply *r) {
     free(r->location);
     free(r->cookie);
+    free(r->challenge);
+    free(r->caching);
     free(r->body);
     memset(r, 0, sizeof(*r));
 }
@@ -103,10 +110,22 @@ static Reply send_raw(const char *raw) {
         if (!r.location && strcasecmp(name, "Location") == 0) {
             r.location = str_dup(value);
         }
-        if (!r.cookie && strcasecmp(name, "Set-Cookie") == 0) {
+        /* Not a cookie without all four, so every sign-in here checks that it has them */
+        if (!r.cookie && strcasecmp(name, "Set-Cookie") == 0 &&
+            strstr(value, "; HttpOnly; Secure; SameSite=Lax; Path=/;")) {
             const char *semi = strchr(value, ';');
             r.cookie = semi ? strndup(value, (size_t)(semi - value)) : str_dup(value);
         }
+        if (!r.challenge && strcasecmp(name, "WWW-Authenticate") == 0) {
+            r.challenge = str_dup(value);
+        }
+        if (!r.caching && strcasecmp(name, "Cache-Control") == 0) {
+            r.caching = str_dup(value);
+        }
+        r.guards += (strcasecmp(name, "Content-Security-Policy") == 0 &&
+                     strcmp(value, HTTP_RESPONSE_CSP) == 0) +
+                    (strcasecmp(name, "X-Frame-Options") == 0 && strcmp(value, "SAMEORIGIN") == 0) +
+                    (strcasecmp(name, "X-Content-Type-Options") == 0 && strcmp(value, "nosniff") == 0);
     }
     r.body = resp->body ? strndup(resp->body, resp->body_length) : str_dup("");
     http_response_free(resp);
@@ -174,6 +193,17 @@ static int string_array(const char *body, const char *key, char out[][32], int m
         if (*p == ',') p++;
     }
     return *p == ']' ? n : -1;
+}
+
+/* Whether s starts with a timestamp as the API sends one, YYYY-MM-DD HH:MM:SS, then
+   the string's closing quote */
+static int api_timestamp(const char *s) {
+    static const char shape[] = "0000-00-00 00:00:00\"";
+    for (size_t i = 0; shape[i]; i++) {
+        int digit = s[i] >= '0' && s[i] <= '9';
+        if (shape[i] == '0' ? !digit : s[i] != shape[i]) return 0;
+    }
+    return 1;
 }
 
 /* First column of a one-row query, as text */
@@ -297,13 +327,95 @@ static int setup(void) {
 }
 
 /* ============================================================================
+ * Page files
+ * ============================================================================ */
+
+/* The script and stylesheet links of a page, and how many of them name a version; the
+   first script's, version and all, into script */
+static int versioned_links(const char *page, int *versioned, char *script, size_t size) {
+    static const char *const dirs[] = { "=\"/js/", "=\"/css/", "=\"/library/" };
+    int links = 0;
+    *versioned = 0;
+    script[0] = '\0';
+    for (int d = 0; d < 3; d++) {
+        for (const char *p = page; (p = strstr(p, dirs[d])) != NULL; p++) {
+            size_t path = strcspn(p + 2, "?\""), whole = strcspn(p + 2, "\"");
+            links++;
+            if (whole == path + strlen("?v=") + 12) (*versioned)++;
+            if (d == 0 && !script[0]) snprintf(script, size, "%.*s", (int)whole, p + 2);
+        }
+    }
+    return links;
+}
+
+/*
+ * A page asks for each of its files by a version made from the file's content, and only a
+ * file asked for by the version it has is kept for good. So after an upgrade no browser
+ * runs one release's script beside another's, as when a sign-in page from its cache lacked
+ * a function the server's scripts call.
+ */
+static int test_page_files(void) {
+    printf("\n=== Page files ===\n");
+
+    Router *api = g_router;
+    g_router = router_create();
+    char script[128], other[160], bare[128];
+    int versioned = 0;
+    if (register_static_files(g_router, g_config) != 0) FAIL("the static files weren't registered");
+    Reply r = request("GET", "/login", NULL, NULL, NULL, NULL);
+    int links = versioned_links(r.body, &versioned, script, sizeof(script));
+    int page = r.status == 200 && r.caching && strcmp(r.caching, "no-cache") == 0;
+    int guards = r.guards;
+    reply_free(&r);
+    if (guards != 3) FAIL("the sign-in page has %d of the 3 security headers", guards);
+    if (!page || links < 4 || versioned != links) {
+        FAIL("the sign-in page may be kept (%d), or names versions for %d of its %d files",
+             !page, versioned, links);
+    }
+
+    size_t path = strcspn(script, "?");
+    snprintf(bare, sizeof(bare), "%.*s", (int)path, script);
+    snprintf(other, sizeof(other), "%s?v=0123456789ab", bare);
+    const char *const targets[] = { script, other, bare };
+    static const char *const kept[] = {
+        "public, max-age=31536000, immutable", "no-store", "public, max-age=3600" };
+    for (int i = 0; i < 3; i++) {
+        r = request("GET", targets[i], NULL, NULL, NULL, NULL);
+        int as_said = r.status == 200 && r.caching && strcmp(r.caching, kept[i]) == 0;
+        if (!as_said) {
+            FAIL("%s answered %d, Cache-Control: %s, not %s", targets[i], r.status,
+                 r.caching ? r.caching : "(none)", kept[i]);
+        }
+        reply_free(&r);
+    }
+
+    /* The pages made from templates too */
+    int rewritten = template_rewrite(static_version_links);
+    router_destroy(g_router);
+    g_router = api;
+    r = request("GET", "/accept-invitation?token=nosuch", NULL, NULL, NULL, NULL);
+    links = versioned_links(r.body, &versioned, script, sizeof(script));
+    int made = r.status == 400;
+    reply_free(&r);
+    static_files_cleanup();
+    template_cleanup();
+    template_init("./templates");
+    if (rewritten != 0 || !made || links < 2 || versioned != links) {
+        FAIL("a page made from a template names versions for %d of its %d files", versioned, links);
+    }
+    printf("✓ pages name their files' versions, and a file is kept for good only by the one it has\n");
+    return 0;
+}
+
+/* ============================================================================
  * Logout
  * ============================================================================ */
 
 /*
  * Logging out closes the session, so its cookie is refused even if the browser
  * kept it. Logging out again with that cookie also answers 200, since nothing
- * is left open, and both answers clear the cookie.
+ * is left open, and both answers clear the cookie. A logout from another origin
+ * is refused: SameSite=Lax lets a form on a sibling subdomain send the cookie.
  */
 static int test_logout(void) {
     printf("\n=== Logout ===\n");
@@ -316,6 +428,20 @@ static int test_logout(void) {
     if (status != 200 || login("leaving", "leaving password", cookie, sizeof(cookie)) != 0) {
         FAIL("could not create and sign in the user");
     }
+
+    r = request("POST", "/logout", cookie,
+                "Sec-Fetch-Site: same-site\r\nOrigin: https://sibling.example\r\n", NULL, "");
+    status = r.status;
+    reply_free(&r);
+    r = request("GET", "/api/user/profile", cookie, NULL, NULL, NULL);
+    int still_open = r.status;
+    reply_free(&r);
+    if (status != 403 || still_open != 200) {
+        FAIL("a logout from a sibling subdomain answered %d, and the session's profile then %d",
+             status, still_open);
+    }
+    printf("✓ a logout from another origin, a sibling subdomain's too, is refused, and the "
+           "session stays\n");
 
     for (int i = 1; i <= 2; i++) {
         r = request("POST", "/logout", cookie, NULL, NULL, "");
@@ -333,6 +459,28 @@ static int test_logout(void) {
     if (status != 401) FAIL("the closed session's cookie got %d", status);
     printf("✓ logout clears the cookie, a second time too, and the closed session is refused\n");
 
+    /* A sign-in replaces the browser's session, which nothing else would close: a copy of its
+       cookie would go on past the logout. One elsewhere stays. */
+    char other[256];
+    if (login("leaving", "leaving password", cookie, sizeof(cookie)) != 0 ||
+        login("leaving", "leaving password", other, sizeof(other)) != 0) {
+        FAIL("could not sign in twice");
+    }
+    r = post_json("/login", cookie, "{\"username\":\"leaving\",\"password\":\"leaving password\"}");
+    status = r.status;
+    reply_free(&r);
+    r = request("GET", "/api/user/profile", cookie, NULL, NULL, NULL);
+    int replaced = r.status;
+    reply_free(&r);
+    r = request("GET", "/api/user/profile", other, NULL, NULL, NULL);
+    int elsewhere = r.status;
+    reply_free(&r);
+    if (status != 200 || replaced != 401 || elsewhere != 200) {
+        FAIL("signing in again answered %d, the session it replaced then %d, and one elsewhere %d",
+             status, replaced, elsewhere);
+    }
+    printf("✓ signing in again closes the session it replaces, and no other\n");
+
     return 0;
 }
 
@@ -347,19 +495,25 @@ static int test_logout(void) {
 static char g_ui_client[33];
 static char g_redirect_enc[128];
 
-/* /authorize as the admin, through the console's client, with this challenge */
-static Reply authorize_with(const char *challenge) {
+/* /authorize for a session, through this client, with this challenge */
+static Reply authorize_as(const char *cookie, const char *client, const char *challenge) {
     char target[512];
     snprintf(target, sizeof(target),
              "/authorize?response_type=code&client_id=%s&redirect_uri=%s&state=st8"
              "&code_challenge=%s&code_challenge_method=S256",
-             g_ui_client, g_redirect_enc, challenge);
-    return request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+             client, g_redirect_enc, challenge);
+    return request("GET", target, cookie, NULL, NULL, NULL);
 }
 
-/* The same with the verifier's challenge; the code from the redirect */
-static int authorize(char *code, size_t size) {
-    Reply r = authorize_with(PKCE_CHALLENGE);
+/* The same as the admin, through the console's client */
+static Reply authorize_with(const char *challenge) {
+    return authorize_as(g_admin_cookie, g_ui_client, challenge);
+}
+
+/* The code from the redirect, for this session, client and challenge */
+static int code_from(const char *cookie, const char *client, const char *challenge,
+                     char *code, size_t size) {
+    Reply r = authorize_as(cookie, client, challenge);
     const char *q = r.location ? strchr(r.location, '?') : NULL;
     char *c = q ? http_query_get_param(q + 1, "code") : NULL;
     char *state = q ? http_query_get_param(q + 1, "state") : NULL;
@@ -371,12 +525,26 @@ static int authorize(char *code, size_t size) {
     return ok ? 0 : -1;
 }
 
-static Reply exchange(const char *code, const char *verifier) {
+/* The admin's, through the console's client, for this challenge */
+static int authorize_for(const char *challenge, char *code, size_t size) {
+    return code_from(g_admin_cookie, g_ui_client, challenge, code, size);
+}
+
+/* The same with the verifier's challenge */
+static int authorize(char *code, size_t size) {
+    return authorize_for(PKCE_CHALLENGE, code, size);
+}
+
+static Reply exchange_as(const char *client, const char *code, const char *verifier) {
     char form[4096];
     snprintf(form, sizeof(form),
              "grant_type=authorization_code&code=%s&redirect_uri=%s&client_id=%s&code_verifier=%s",
-             code, g_redirect_enc, g_ui_client, verifier);
+             code, g_redirect_enc, client, verifier);
     return post_form("/token", form);
+}
+
+static Reply exchange(const char *code, const char *verifier) {
+    return exchange_as(g_ui_client, code, verifier);
 }
 
 static Reply refresh(const char *refresh_token) {
@@ -395,10 +563,14 @@ static int userinfo_status(const char *access_token) {
     return status;
 }
 
+static int admin_create(const char *path, const char *json, const char *key,
+                        char *out, size_t size);
+
 /*
  * A code exchanges once, and only with its PKCE verifier. Presenting it again
  * is treated as theft: the tokens the first exchange issued are revoked. A
- * refresh token rotates, and replaying a rotated one revokes its whole chain.
+ * refresh token rotates, and replaying a rotated one revokes its whole chain;
+ * another client presenting it is refused and revokes nothing.
  */
 static int test_authorization_code_flow(void) {
     printf("\n=== Authorization code, PKCE and refresh rotation ===\n");
@@ -439,6 +611,73 @@ static int test_authorization_code_flow(void) {
     if (status != 400 || !said) FAIL("/token with resource=%%FF answered %d", status);
     printf("✓ a parameter that doesn't decode to text is refused, on a query or a form\n");
 
+    /* A request too long to come back to after sign-in: too long as it is, or once encoded
+       for the login page, which triples each '&' and '='. Nobody has signed in, so it's
+       refused here: padding would else send anyone from this server to any client's. */
+    static const int empty_params[] = { 560, 640 };
+    for (int i = 0; i < 2; i++) {
+        char target[4096];
+        int n = snprintf(target, sizeof(target), "/authorize?response_type=code&client_id=%s"
+                         "&redirect_uri=%s&state=st8&code_challenge=" PKCE_CHALLENGE
+                         "&code_challenge_method=S256", g_ui_client, g_redirect_enc);
+        for (int p = 0; p < empty_params[i] && n < (int)sizeof(target) - 4; p++) {
+            n += snprintf(target + n, sizeof(target) - (size_t)n, "&x=");
+        }
+        bad = request("GET", target, NULL, NULL, NULL, NULL);
+        status = bad.status;
+        said = !bad.location && strstr(bad.body, "too long to sign in with");
+        reply_free(&bad);
+        if (status != 400 || !said) {
+            FAIL("/authorize with %d empty parameters, on its way to sign in, answered %d",
+                 empty_params[i], status);
+        }
+    }
+    printf("✓ a request too long to sign in with, as it is or encoded, is refused here, not at its redirect URI\n");
+
+    /* Anything else wrong with a request is the app's to hear, at its redirect URI, once the
+       user has signed in: before that, a request broken on purpose would send anyone from
+       this server's address to any client's (RFC 9700 Section 4.11.2). A state comes back
+       whole up to 1023 bytes, whatever is in it, and one it can't return is left out. */
+    char state[1025], state_enc[3 * sizeof(state)], target[8192];
+    memset(state, '=', sizeof(state));
+    static const struct {
+        const char *type, *scope;
+        int state_len;
+        const char *cookie, *redirect;  /* NULL: the admin's, and the client's own */
+        int status;
+        const char *says;
+    } asks[] = {
+        { "code", "openid", 1023, NULL, NULL, 302, "code=" },
+        { "code", "", 1023, NULL, NULL, 302, "code=" },  /* no value: as if left out */
+        { "code", "openid", 1024, NULL, NULL, 302, "error=invalid_request&error_description=state%20cannot" },
+        { "code", "a%5Cb", 1023, NULL, NULL, 302, "error=invalid_scope" },
+        { "token", "openid", 1023, NULL, NULL, 302, "error=unsupported_response_type" },
+        { "token", "openid", 9, "", NULL, 302, "/login?return=" },
+        { "token", "openid", 9, NULL, "https%3A%2F%2Fphish.example%2F", 400, NULL },
+    };
+    for (size_t i = 0; i < sizeof(asks) / sizeof(asks[0]); i++) {
+        state[asks[i].state_len] = '\0';
+        str_url_encode(state_enc, sizeof(state_enc), state);
+        state[asks[i].state_len] = '=';
+        snprintf(target, sizeof(target), "/authorize?response_type=%s&client_id=%s&redirect_uri=%s"
+                 "&scope=%s&code_challenge=" PKCE_CHALLENGE "&code_challenge_method=S256&state=%s",
+                 asks[i].type, g_ui_client, asks[i].redirect ? asks[i].redirect : g_redirect_enc,
+                 asks[i].scope, state_enc);
+        Reply r = request("GET", target, asks[i].cookie ? asks[i].cookie : g_admin_cookie,
+                          NULL, NULL, NULL);
+        char *back = r.location ? http_query_get_param(r.location, "state") : NULL;
+        int whole = asks[i].state_len == 1023 ? back && strcmp(back, state_enc) == 0 : !back;
+        int right = r.status == asks[i].status && whole &&
+                    (asks[i].says ? r.location && strstr(r.location, asks[i].says) : !r.location);
+        free(back);
+        if (!right) {
+            FAIL("/authorize, request %zu: answered %d, to '%.200s', its state whole or left out: %d",
+                 i, r.status, r.location ? r.location : "", whole);
+        }
+        reply_free(&r);
+    }
+    printf("✓ what's wrong with a request is told to the app, after the sign-in; a 1023-byte state comes back whole\n");
+
     /* The one-time link forms read a body as a form, so another type would pass it by that
        check, and an invitation would take a password no sign-in can send */
     static const char *const link_forms[] = {
@@ -462,10 +701,18 @@ static int test_authorization_code_flow(void) {
     }
     printf("✓ the one-time link forms take form-encoded bodies alone\n");
 
-    /* 1. The wrong verifier is refused and the right one exchanges, so the
-          refusal was PKCE's (it's checked before the code is spent) */
+    /* 1. A verifier shorter than RFC 7636's 43 characters is refused, though its
+          challenge (S256 of "x") is a proper one and it matches it. The wrong verifier
+          is refused and the right one exchanges, so the refusal was PKCE's (it's checked
+          before the code is spent). */
+    if (authorize_for("LXEWQrcmsEQBYnyp-6wy9chTD7GQPMTbAiWHF5IaSIE", code, sizeof(code)) != 0) {
+        FAIL("/authorize did not redirect with a code");
+    }
+    Reply r = exchange(code, "x");
+    if (r.status != 400) FAIL("a one-character PKCE verifier answered %d", r.status);
+    reply_free(&r);
     if (authorize(code, sizeof(code)) != 0) FAIL("/authorize did not redirect with a code");
-    Reply r = exchange(code, "wrong-verifier-wrong-verifier-wrong-verifier-x");
+    r = exchange(code, "wrong-verifier-wrong-verifier-wrong-verifier-x");
     if (r.status != 400) FAIL("an exchange with the wrong PKCE verifier answered %d", r.status);
     reply_free(&r);
     r = exchange(code, PKCE_VERIFIER);
@@ -475,7 +722,51 @@ static int test_authorization_code_flow(void) {
     }
     reply_free(&r);
     if (userinfo_status(access) != 200) FAIL("a fresh access token is refused at /userinfo");
-    printf("✓ a code exchanges only with its PKCE verifier\n");
+
+    /* /userinfo knows a token by the hash of all of it, so nothing in one can be changed:
+       not whom it's for, nor the signature, nor how it says it's signed */
+    char header_part[512], payload[1024], forged[3][2048];
+    const char *dot1 = strchr(access, '.'), *dot2 = dot1 ? strchr(dot1 + 1, '.') : NULL;
+    int payload_len = dot2 ? crypto_base64url_decode(dot1 + 1, (size_t)(dot2 - dot1 - 1),
+                                                     (unsigned char *)payload, sizeof(payload) - 1) : -1;
+    if (payload_len <= 0) FAIL("the access token isn't a JWT");
+    payload[payload_len] = '\0';
+    char *sub = strstr(payload, "\"sub\":\"");
+    if (!sub) FAIL("the access token has no sub");
+    memset(sub + 7, 'a', 32);  /* someone else's */
+    char payload_enc[1400];
+    crypto_base64url_encode((unsigned char *)payload, (size_t)payload_len, payload_enc, sizeof(payload_enc));
+    snprintf(forged[0], sizeof(forged[0]), "%.*s.%s%s", (int)(dot1 - access), access, payload_enc, dot2);
+    snprintf(forged[1], sizeof(forged[1]), "%s", access);
+    char *middle = forged[1] + (dot2 - access) + 40;
+    *middle = *middle == 'A' ? 'B' : 'A';
+    crypto_base64url_encode((const unsigned char *)"{\"alg\":\"none\"}", 14, header_part, sizeof(header_part));
+    snprintf(forged[2], sizeof(forged[2]), "%s%.*s.", header_part, (int)(dot2 - dot1), dot1);
+    for (int i = 0; i < 3; i++) {
+        int answered = userinfo_status(forged[i]);
+        if (answered != 401) FAIL("/userinfo answered %d to forged token %d", answered, i);
+    }
+    printf("✓ /userinfo refuses a token with its subject, signature or algorithm changed\n");
+
+    /* An authentication scheme and a media type have no case (RFC 9110), and a longer
+       type isn't the one it begins with */
+    char header[4096];
+    snprintf(header, sizeof(header), "Authorization: bearer %s\r\n", access);
+    r = request("GET", "/userinfo", NULL, header, NULL, NULL);
+    int lower = r.status;
+    reply_free(&r);
+    static const char *const types[] = { "Application/JSON; charset=utf-8", "application/jsonp" };
+    int typed[2];
+    for (int i = 0; i < 2; i++) {
+        r = request("POST", "/login", NULL, NULL, types[i], "{\"username\":\"nobody\"}");
+        typed[i] = r.status;
+        reply_free(&r);
+    }
+    if (lower != 200 || typed[0] == 415 || typed[1] != 415) {
+        FAIL("the scheme 'bearer' answered %d, %s %d and %s %d", lower, types[0], typed[0],
+             types[1], typed[1]);
+    }
+    printf("✓ a code exchanges only with its PKCE verifier, 43 to 128 unreserved characters\n");
 
     /* 2. The same code again: refused, and the tokens it issued are revoked */
     r = exchange(code, PKCE_VERIFIER);
@@ -508,6 +799,38 @@ static int test_authorization_code_flow(void) {
     reply_free(&r);
     if (userinfo_status(access) != 401) FAIL("replay left the chain's access token live");
     printf("✓ a refresh token rotates once; replaying it revokes the chain\n");
+
+    /* 3b. A rotated token sent under another client's ID, a public one that needs no
+           secret: refused, and the grant it came from goes on */
+    char other[33], json[512];
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"bystander\","
+             "\"display_name\":\"Bystander\",\"client_type\":\"public\","
+             "\"grant_type\":\"authorization_code\",\"access_token_ttl_seconds\":600,"
+             "\"issue_refresh_tokens\":true}", g_org_id);
+    if (admin_create("/api/admin/clients", json, "id", other, sizeof(other)) != 0) {
+        FAIL("could not make a second public client");
+    }
+    if (authorize(code, sizeof(code)) != 0) FAIL("/authorize did not redirect with a code");
+    r = exchange(code, PKCE_VERIFIER);
+    if (r.status != 200 || field(&r, "refresh_token", rt, sizeof(rt)) != 0) {
+        FAIL("the code exchange answered %d", r.status);
+    }
+    reply_free(&r);
+    r = refresh(rt);
+    if (r.status != 200 || field(&r, "refresh_token", rt2, sizeof(rt2)) != 0) {
+        FAIL("rotating a refresh token answered %d", r.status);
+    }
+    reply_free(&r);
+    char stolen[512];
+    snprintf(stolen, sizeof(stolen), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+             rt, other);
+    r = post_form("/token", stolen);
+    if (r.status != 400) FAIL("another client's rotated token answered %d", r.status);
+    reply_free(&r);
+    r = refresh(rt2);
+    if (r.status != 200) FAIL("another client's replay of a rotated token ended its grant");
+    reply_free(&r);
+    printf("✓ another client's replay of a rotated token is refused and ends nothing\n");
 
     /* 4. Logging out after two rotations: revoking the newest refresh token
           revokes every access token of the grant, the exchange's included */
@@ -635,7 +958,9 @@ static int test_authorization_code_flow(void) {
  * ============================================================================ */
 
 /* The headers of a user's own click on a link, which a consent link needs */
-#define CLICKED "Sec-Fetch-Site: same-origin\r\nSec-Fetch-User: ?1\r\n"
+#define FOLLOWED(site) "Sec-Fetch-Site: " site "\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n"
+#define CLICKED FOLLOWED("same-origin") "Sec-Fetch-User: ?1\r\n"
+#define CLICKED_IN_SAFARI FOLLOWED("same-origin")
 
 /* The link on a consent page whose token carries verdict, its &amp; unescaped: 0 or -1 */
 static int consent_link(const char *page, const char *verdict, char *out, size_t size) {
@@ -769,7 +1094,7 @@ static int test_redirect_uris(void) {
         char authorize_target[512];
         snprintf(authorize_target, sizeof(authorize_target),
                  "/authorize?response_type=code&client_id=%s&redirect_uri=%s&state=st8"
-                 "&code_challenge=%s&code_challenge_method=S256",
+                 "&scope=press%%20Allow&code_challenge=%s&code_challenge_method=S256",
                  g_ui_client, loopback[i].presented, PKCE_CHALLENGE);
         r = request("GET", authorize_target, g_admin_cookie, NULL, NULL, NULL);
         status = r.status;
@@ -790,7 +1115,10 @@ static int test_redirect_uris(void) {
     const char *port_uri = "http://localhost:54321/callback";
     size_t port_len = strlen(port_uri);
     char allow[4096], deny[4096], code[2048] = "";
-    int named = strstr(page, "<h1>Management UI</h1>") != NULL;
+    /* The client and the account, and the scopes each on a line of its own: any program can
+       write this link, and its words mustn't read as the page's */
+    int named = strstr(page, "<h1>Management UI</h1>") && strstr(page, "<strong>admin</strong>") &&
+                strstr(page, "<li><code>press</code></li><li><code>Allow</code></li>");
     int warned = strstr(page, "a program on this computer") != NULL;
     int armed = strstr(page, "<script src=\"/js/consent-arm.js\"></script>") &&
                 strstr(page, "class=\"consent-actions\"");
@@ -938,9 +1266,10 @@ static int admin_create(const char *path, const char *json, const char *key,
 }
 
 /* A table the server can't find, and its return: a failed read, where a test
-   needs one. One at a time. On one connection, SQLite fails at the query's prepare
-   and PostgreSQL at its step. legacy_alter_table: SQLite otherwise checks the rename
-   against every view and trigger, and renaming a table some of them name fails. */
+   needs one. One at a time. The query fails at its step, or on SQLite at its prepare
+   if the connection hasn't run it before. legacy_alter_table: SQLite otherwise checks
+   the rename against every view and trigger, and renaming a table some of them name
+   fails. */
 #ifdef DB_BACKEND_POSTGRESQL
 #define HIDE_TABLE(schema, table) "ALTER TABLE " schema table " RENAME TO zz_hidden"
 #define SHOW_TABLE(schema, table) "ALTER TABLE " schema "zz_hidden RENAME TO " table
@@ -972,13 +1301,10 @@ static int token_form(const char *path, const char *form, char *body, size_t siz
     return status;
 }
 
-/* "Authorization: Basic ..." for an ID and a secret, in standard base64 with padding, as
-   an off-the-shelf OAuth library sends it (each part is URL-encoded first; these need none
-   but what the caller does) */
-static void basic_header(const char *id, const char *secret, char *out, size_t size) {
-    char plain[512], b64[768];
-    snprintf(plain, sizeof(plain), "%s:%s", id, secret);
-    size_t n = crypto_base64url_encode((const unsigned char *)plain, strlen(plain), b64, sizeof(b64) - 4);
+/* "Authorization: Basic ..." for these bytes, in standard base64 with padding */
+static void basic_header_bytes(const char *plain, size_t len, char *out, size_t size) {
+    char b64[768];
+    size_t n = crypto_base64url_encode((const unsigned char *)plain, len, b64, sizeof(b64) - 4);
     for (size_t i = 0; i < n; i++) {
         if (b64[i] == '-') b64[i] = '+';
         else if (b64[i] == '_') b64[i] = '/';
@@ -986,6 +1312,14 @@ static void basic_header(const char *id, const char *secret, char *out, size_t s
     while (n % 4) b64[n++] = '=';
     b64[n] = '\0';
     snprintf(out, size, "Authorization: Basic %s\r\n", b64);
+}
+
+/* The header for an ID and a secret, as an off-the-shelf OAuth library sends it (each
+   part is URL-encoded first; these need none but what the caller does) */
+static void basic_header(const char *id, const char *secret, char *out, size_t size) {
+    char plain[512];
+    int len = snprintf(plain, sizeof(plain), "%s:%s", id, secret);
+    basic_header_bytes(plain, (size_t)len, out, size);
 }
 
 /*
@@ -1022,6 +1356,14 @@ static int test_client_credentials(void) {
         FAIL("client key create answered %d", r.status);
     }
     reply_free(&r);
+    /* Listed, it says when it was made in the API's one form, on either database */
+    char keys[128];
+    snprintf(keys, sizeof(keys), "/api/admin/client-keys?client_id=%s", svc);
+    r = request("GET", keys, g_admin_cookie, NULL, NULL, NULL);
+    const char *made = strstr(r.body, "\"generated_at\":\"");
+    int formed = r.status == 200 && made && api_timestamp(made + strlen("\"generated_at\":\""));
+    reply_free(&r);
+    if (!formed) FAIL("a listed client key's generated_at isn't YYYY-MM-DD HH:MM:SS");
     snprintf(json, sizeof(json), "{\"resource_server_id\":\"%s\"}", rs_a);
     r = post_json("/api/admin/resource-server-keys", g_admin_cookie, json);
     if (field(&r, "key_id", ka, sizeof(ka)) != 0 || field(&r, "secret", sa, sizeof(sa)) != 0) {
@@ -1047,6 +1389,37 @@ static int test_client_credentials(void) {
     if (introspect_active(token, rs_a, ka, sa) != 1) FAIL("RS A sees its own token inactive");
     if (introspect_active(token, rs_b, kb, sb) != 0) FAIL("RS B can see RS A's token");
     printf("✓ a client_credentials token introspects active for its server only\n");
+
+    /* 1a. Its client signs nobody in: /authorize says so, with no code /token would refuse */
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"redirect_uri\":"
+             "\"https://svc.example/cb\"}", svc);
+    r = post_json("/api/admin/client-redirect-uris", g_admin_cookie, json);
+    int uri = r.status;
+    reply_free(&r);
+    snprintf(json, sizeof(json), "/authorize?response_type=code&client_id=%s"
+             "&redirect_uri=https%%3A%%2F%%2Fsvc.example%%2Fcb"
+             "&code_challenge=" PKCE_CHALLENGE "&code_challenge_method=S256", svc);
+    r = request("GET", json, g_admin_cookie, NULL, NULL, NULL);
+    int told = r.status == 302 && r.location &&
+               strstr(r.location, "https://svc.example/cb?error=unauthorized_client") == r.location;
+    if (uri != 200 || !told) {
+        FAIL("/authorize for a client_credentials client answered %d, to '%s'", r.status,
+             r.location ? r.location : "");
+    }
+    reply_free(&r);
+    printf("✓ a client_credentials client is refused at /authorize, not given a code\n");
+
+    /* 1a. Credentials that don't authenticate get a 401 (RFC 7662 section 2.3), not
+           "active": false, which would make a resource server with a broken key turn
+           every user away with nothing pointing at the key */
+    snprintf(form, sizeof(form), "token=%s&resource_server_id=%s&resource_server_key_id=%s"
+             "&resource_server_secret=not-the-secret", token, rs_a, ka);
+    r = post_form("/introspect", form);
+    int refused = r.status == 401 && strstr(r.body, "\"invalid_client\"") != NULL;
+    if (!refused) FAIL("a wrong resource server secret at /introspect answered %d: %s", r.status, r.body);
+    reply_free(&r);
+    printf("✓ a resource server whose credentials don't authenticate gets 401 at /introspect\n");
+    if (introspect_active("", rs_a, ka, sa) != 0) FAIL("an empty token wasn't answered as inactive");
 
     /* 1b. The standard methods, as off-the-shelf libraries send them. A generated secret
            begins with its key's ID, so client_secret_post needs no client_key_id, and
@@ -1075,18 +1448,62 @@ static int test_client_credentials(void) {
     basic_header(svc, encoded, header, sizeof(header));
     r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded", "grant_type=client_credentials");
     int wrong = r.status, wrong_client = r.body && strstr(r.body, "invalid_client") != NULL;
+    int challenged = r.challenge && strncmp(r.challenge, "Basic realm=", 12) == 0;
+    reply_free(&r);
+    /* The same secret in the form: 401 without the challenge, which on a page of this
+       origin's would have the browser ask its user to sign in */
+    snprintf(form, sizeof(form), "grant_type=client_credentials&client_id=%s&client_secret=%s",
+             svc, encoded);
+    r = post_form("/token", form);
+    challenged = challenged && r.status == 401 && !r.challenge;
+    reply_free(&r);
+    /* A client the server doesn't know: 401 and the challenge too, by Basic */
+    basic_header("00000000000000000000000000000000", "x", header, sizeof(header));
+    r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded",
+                "grant_type=refresh_token&refresh_token=x");
+    int unknown = r.status;
+    challenged = challenged && r.challenge && strncmp(r.challenge, "Basic realm=", 12) == 0;
     reply_free(&r);
     r = request("GET", "/.well-known/oauth-authorization-server", NULL, NULL, NULL, NULL);
     int listed = r.body && strstr(r.body, "\"client_secret_basic\",\"client_secret_post\"]") &&
                  strstr(r.body, "\"refresh_token\",\"client_credentials\"]");
     reply_free(&r);
     if (post != 200 || basic != 200 || basic_decoded != 200 || two_methods != 400 ||
-        wrong != 401 || !wrong_client || !listed) {
+        wrong != 401 || !wrong_client || unknown != 401 || !challenged || !listed) {
         FAIL("client_secret_post answered %d, client_secret_basic %d, with its parts URL-encoded "
-             "%d, both at once %d, a wrong secret %d, and the metadata lists them: %d",
-             post, basic, basic_decoded, two_methods, wrong, listed);
+             "%d, both at once %d, a wrong secret %d, an unknown client %d (challenged: %d), and "
+             "the metadata lists them: %d", post, basic, basic_decoded, two_methods, wrong,
+             unknown, challenged, listed);
     }
-    printf("✓ client_secret_basic and client_secret_post work with a generated secret alone\n");
+    printf("✓ client_secret_basic and client_secret_post work with a generated secret alone, "
+           "and a refusal carries the challenge\n");
+
+    /* Basic credentials that don't decode are malformed: %00 in the ID or in the secret,
+       or a NUL byte among the decoded bytes, which mustn't leave a prefix of what was sent
+       to name a client by */
+    static const char *const undecodable[] = {
+        "an encoded NUL in the ID", "an encoded NUL in the secret", "a NUL byte after the ID"
+    };
+    char plain[256];
+    int plain_len = snprintf(plain, sizeof(plain), "%s?x:%s", svc, cs);
+    plain[strlen(svc)] = '\0';
+    for (int i = 0; i < 3; i++) {
+        if (i == 0) {
+            snprintf(encoded, sizeof(encoded), "%s%%00", svc);
+            basic_header(encoded, cs, header, sizeof(header));
+        } else if (i == 1) {
+            snprintf(encoded, sizeof(encoded), "%.33s%%00%s", cs, cs + 33);
+            basic_header(svc, encoded, header, sizeof(header));
+        } else {
+            basic_header_bytes(plain, (size_t)plain_len, header, sizeof(header));
+        }
+        r = request("POST", "/token", NULL, header, "application/x-www-form-urlencoded",
+                    "grant_type=client_credentials");
+        int status = r.status, malformed = r.body && strstr(r.body, "Malformed Basic credentials");
+        reply_free(&r);
+        if (status != 401 || !malformed) FAIL("Basic credentials with %s answered %d", undecodable[i], status);
+    }
+    printf("✓ Basic credentials that don't decode, or hold a NUL byte, are malformed\n");
 
     /* A check that fails says nothing about the token: no answer, not "inactive" */
     db_handle_t *conn = db_pool_get_connection();
@@ -1242,6 +1659,35 @@ static int test_field_kinds(void) {
            field(&r, "display_name", name, sizeof(name)) == 0 && strcmp(name, "Renamed") == 0;
     reply_free(&r);
     if (!kept) FAIL("a refused update with display_name 12345 changed the client");
+
+    /* 4b. The primary address: null clears it, and a value of another kind, which would
+           otherwise count as null, doesn't */
+    if (db_execute_direct(db_pool_get_connection(),
+            "INSERT INTO " TBL_USER_EMAIL " (user_account_pin, email_address, email_hash, is_primary) "
+            "SELECT MIN(pin), 'x', 'kinds', " BOOL_TRUE " FROM " TBL_USER_ACCOUNT) != 0) {
+        FAIL("could not give the admin a primary address");
+    }
+    int answers[2];
+    char primaries[2][8];
+    for (int i = 0; i < 2; i++) {
+        r = post_json("/api/user/emails/set-primary", g_admin_cookie,
+                      i ? "{\"email\":null}" : "{\"email\":5}");
+        answers[i] = r.status;
+        reply_free(&r);
+        if (query_text("SELECT COUNT(*) FROM " TBL_USER_EMAIL " WHERE email_hash = 'kinds' "
+                       "AND is_primary = " BOOL_TRUE, primaries[i], sizeof(primaries[i])) != 0) {
+            FAIL("could not count the primary addresses");
+        }
+    }
+    if (db_execute_direct(db_pool_get_connection(),
+            "DELETE FROM " TBL_USER_EMAIL " WHERE email_hash = 'kinds'") != 0) {
+        FAIL("could not take the address away");
+    }
+    if (answers[0] != 400 || strcmp(primaries[0], "1") != 0 ||
+        answers[1] != 200 || strcmp(primaries[1], "0") != 0) {
+        FAIL("setting the primary address to 5 answered %d, leaving %s; to null, %d, leaving %s",
+             answers[0], primaries[0], answers[1], primaries[1]);
+    }
 
     /* 5. The admin listener's bodies too: an organization key's secret as a number,
           which a generated secret would otherwise stand in for */
@@ -1545,7 +1991,9 @@ static int test_mfa_gates(void) {
 
     /* 4. A new password closes the session left waiting on MFA, which could
           still submit codes against the daily cap, and not the signed-in one:
-          changed by the user, by a reset link, or by the operator */
+          changed by the user, by a reset link, or by the operator. It voids the
+          account's other reset links, too: one someone kept could set another
+          password over it. */
     char sql[512], reset_hash[SHA256_HEX_LENGTH], set_json[160], pending_cookie[256];
     if (crypto_sha256_hex("mfa-reset", 9, reset_hash, sizeof(reset_hash)) != 0) FAIL("sha256");
     snprintf(sql, sizeof(sql),
@@ -1563,6 +2011,20 @@ static int test_mfa_gates(void) {
             snprintf(pending_cookie, sizeof(pending_cookie), "%s", third);
         } else if (login("mfa-user", passwords[i], pending_cookie, sizeof(pending_cookie)) != 0) {
             FAIL("could not open a session waiting on MFA");
+        }
+        /* A reset link from before the new password, as someone else could have kept */
+        char spare[16], spare_hash[SHA256_HEX_LENGTH], spare_sql[512];
+        snprintf(spare, sizeof(spare), "mfa-spare-%d", i);
+        if (crypto_sha256_hex(spare, strlen(spare), spare_hash, sizeof(spare_hash)) != 0) {
+            FAIL("sha256");
+        }
+        snprintf(spare_sql, sizeof(spare_sql),
+                 "INSERT INTO " TBL_PASSWORD_RESET_TOKEN " (id, user_account_pin, token, "
+                 "issued_at, expected_expiry) SELECT " NEW_ID ", pin, '%s', " NOW ", "
+                 INTERVAL_SECONDS("3600") " FROM " TBL_USER_ACCOUNT " WHERE id = "
+                 ID_FROM_HEX("%s"), spare_hash, user_id);
+        if (db_execute_direct(db_pool_get_connection(), spare_sql) != 0) {
+            FAIL("could not plant a reset link");
         }
         int changed;
         if (i == 0) {
@@ -1587,13 +2049,16 @@ static int test_mfa_gates(void) {
         r = request("GET", "/api/user/profile", second, NULL, NULL, NULL);
         int signed_in = r.status;
         reply_free(&r);
-        if (pending != 401 || signed_in != 200) {
+        int kept = user_consume_password_reset_token(db_pool_get_connection(), spare,
+                                                     "a kept link's password");
+        if (pending != 401 || signed_in != 200 || kept != 1) {
             FAIL("after %s, the pending session's verify got %d, the signed-in session's "
-                 "profile %d", ways[i], pending, signed_in);
+                 "profile %d, and a reset link from before it %d", ways[i], pending,
+                 signed_in, kept);
         }
     }
-    printf("✓ a new password, however set, closes the session waiting on MFA; the signed-in "
-           "one stays\n");
+    printf("✓ a new password, however set, closes the session waiting on MFA and voids the "
+           "reset links from before it; the signed-in session stays\n");
 
     /* 5. A refused MFA request answers 404 or 409, not 500. Another user's method
           answers as an unknown one does, so method ids can't be told apart. The
@@ -1654,6 +2119,27 @@ static int test_mfa_gates(void) {
     reply_free(&r);
     if (!own || !none) FAIL("the masked recovery codes weren't the caller's own, or only theirs");
     printf("✓ a user lists their own recovery codes, masked, and no one else's\n");
+
+    /* 7. Removing the last method ends the recovery codes with it. When they can't be
+          looked up, that's a fault, not "none": 500, and the method stays */
+    db_handle_t *conn = db_pool_get_connection();
+    if (db_execute_direct(conn, HIDE_TABLE(SECURITY_, "recovery_code_set")) != 0) {
+        FAIL("could not hide the recovery codes");
+    }
+    r = request("DELETE", target, second, NULL, NULL, NULL);
+    int unreadable = r.status;
+    reply_free(&r);
+    if (db_execute_direct(conn, SHOW_TABLE(SECURITY_, "recovery_code_set")) != 0) {
+        FAIL("could not show the recovery codes");
+    }
+    r = request("DELETE", target, second, NULL, NULL, NULL);
+    int removed = r.status;
+    reply_free(&r);
+    if (unreadable != 500 || removed != 200) {
+        FAIL("removing the last method while the recovery codes couldn't be read answered %d, "
+             "and then %d", unreadable, removed);
+    }
+    printf("✓ the last method goes with its recovery codes, or answers 500 and stays\n");
 
     return 0;
 }
@@ -1790,6 +2276,59 @@ static int test_mfa_daily_cap(void) {
     }
     printf("✓ an attempt with an ill-formed User-Agent is recorded, the header cleaned\n");
 
+    /* 6. Five failures within a minute refuse a right code too; the same five, two minutes
+          old, don't */
+    int limited[2];
+    if (totp_now(secret, code, sizeof(code)) != 0) FAIL("could not make a TOTP code");
+    snprintf(json, sizeof(json), "{\"method_id\":\"%s\",\"code\":\"%s\"}", method, code);
+    for (int old = 0; old < 2; old++) {
+        if (db_execute_trusted(conn, "DELETE FROM " TBL_USER_MFA_USAGE " WHERE user_mfa_pin = "
+                                     "(SELECT pin FROM " TBL_USER_MFA " WHERE id = " ID_FROM_HEX("%s") ")",
+                               method) != 0) {
+            FAIL("could not clear the attempts");
+        }
+        for (int i = 0; i < 5; i++) {
+            if (db_execute_trusted(conn, "INSERT INTO " TBL_USER_MFA_USAGE " (user_mfa_pin, submitted_at, "
+                                         "success) SELECT pin, %s, " BOOL_FALSE " FROM " TBL_USER_MFA " "
+                                         "WHERE id = " ID_FROM_HEX("%s"),
+                                   old ? SECONDS_AGO("120") : NOW, method) != 0) {
+                FAIL("could not plant failures");
+            }
+        }
+        r = post_json("/api/user/mfa/verify", cookie, json);
+        limited[old] = r.status;
+        reply_free(&r);
+    }
+    if (limited[0] != 429 || limited[1] != 200) {
+        FAIL("a right code after five failures answered %d within the minute, %d after it",
+             limited[0], limited[1]);
+    }
+    printf("✓ five failed codes within a minute refuse a right one\n");
+
+    /* 7. Ten methods an account at most, one started and left unconfirmed included: nothing
+          else limits them, and the list of them is read whole */
+    int setups = 1;  /* the phone */
+    do {
+        r = post_json("/api/user/mfa/totp/setup", cookie, "{\"display_name\":\"spare\"}");
+        status = r.status;
+        if (status == 200 && field(&r, "method_id", method, sizeof(method)) != 0) status = -1;
+        reply_free(&r);
+    } while (status == 200 && ++setups < 20);
+    if (setups != 10 || status != 409) {
+        FAIL("an account got %d MFA methods, and then %d", setups, status);
+    }
+    snprintf(json, sizeof(json), "/api/user/mfa/methods?id=%s", method);
+    r = request("DELETE", json, cookie, NULL, NULL, NULL);
+    int gone = r.status;
+    reply_free(&r);
+    r = post_json("/api/user/mfa/totp/setup", cookie, "{\"display_name\":\"spare\"}");
+    status = r.status;
+    reply_free(&r);
+    if (gone != 200 || status != 200) {
+        FAIL("with one of ten removed (%d), a setup answered %d", gone, status);
+    }
+    printf("✓ an account has ten MFA methods at most, unconfirmed ones included\n");
+
     return 0;
 }
 
@@ -1833,7 +2372,8 @@ static int test_admin_socket_caller(void) {
  * public one they're refused however local the request looks. And a browser
  * that can reach the admin port over loopback is not the operator: a web page
  * rebinding its own name to 127.0.0.1 sends its name as Host, and Origin and
- * Sec-Fetch-* besides. Any one of them is refused; curl's requests pass.
+ * Sec-Fetch-* besides. Any one of them is refused, as is a request a proxy forwarded;
+ * curl's requests pass.
  */
 static int test_localhost_only(void) {
     printf("\n=== Localhost only ===\n");
@@ -1857,6 +2397,10 @@ static int test_localhost_only(void) {
         { "POST", "/api/admin/organization-keys" },
         { "GET", "/api/admin/organization-keys" },
         { "DELETE", "/api/admin/organization-keys?id=ffffffffffffffffffffffffffffffff" },
+        { "GET", "/api/admin/org-admins" },
+        { "DELETE", "/api/admin/org-admins" },
+        { "POST", "/api/admin/organizations/activate" },
+        { "POST", "/api/admin/organizations/deactivate" },
     };
     for (size_t i = 0; i < sizeof(operator_routes) / sizeof(operator_routes[0]); i++) {
         const char *method = operator_routes[i].method, *target = operator_routes[i].target;
@@ -1889,10 +2433,12 @@ static int test_localhost_only(void) {
         "Host: rebind.attacker.example:8080\r\n",
         "Host: localhost:8080\r\nOrigin: http://localhost:3000\r\n",
         "Host: localhost:8080\r\nSec-Fetch-Mode: navigate\r\n",
+        "Host: localhost:8080\r\nX-Forwarded-For: 203.0.113.9\r\n",
+        "Host: localhost:8080\r\nX-Real-IP: 203.0.113.9\r\n",
     };
     for (size_t i = 0; i < sizeof(browser) / sizeof(browser[0]); i++) {
         int status = list_orgs_status(browser[i]);
-        if (status != 403) FAIL("a browser-made request (case %zu) answered %d", i + 1, status);
+        if (status != 403) FAIL("a browser-made or proxied request (case %zu) answered %d", i + 1, status);
     }
     Reply r = admin_port("POST", "/api/admin/users/set-password", browser[0],
                          "{\"user_id\":\"ffffffffffffffffffffffffffffffff\","
@@ -1900,7 +2446,7 @@ static int test_localhost_only(void) {
     int status = r.status;
     reply_free(&r);
     if (status != 403) FAIL("a rebound set-password answered %d", status);
-    printf("✓ a foreign Host, an Origin or a Sec-Fetch-* header is refused (403)\n");
+    printf("✓ a foreign Host, an Origin, a Sec-Fetch-* or a proxy's header is refused (403)\n");
 
     static const char *const local[] = {
         NULL, "Host: localhost:8080\r\n", "Host: LOCALHOST\r\n",
@@ -1924,6 +2470,133 @@ static int post_status(const char *path, const char *json) {
     int status = r.status;
     reply_free(&r);
     return status;
+}
+
+/* An organization's is_active, read from the database: "on" or "off" */
+static int org_switch(const char *code_name, char *out, size_t size) {
+    char sql[192];
+    snprintf(sql, sizeof(sql), "SELECT CASE WHEN is_active THEN 'on' ELSE 'off' END FROM "
+             TBL_ORGANIZATION " WHERE code_name = '%s'", code_name);
+    return query_text(sql, out, size);
+}
+
+/*
+ * The operator over a tenant, on the admin listener. Its admins are listed and
+ * taken away, the grant ending at the user's next request, a deactivated account's
+ * included, and the organization is switched off and on. A tenant's admin switches
+ * its own organization back on, but once the operator has taken the admins away (and
+ * the keys), nothing the tenant holds can, a reactivated account included.
+ */
+static int test_operator_org_control(void) {
+    printf("\n=== The operator over an organization ===\n");
+
+    char org_id[33] = "", cookie[256], target[96], state[8];
+    Reply r = admin_port("POST", "/api/admin/organizations", NULL,
+                         "{\"code_name\":\"evictme\",\"display_name\":\"Evict Me\"}");
+    if (r.status == 200) field(&r, "organization_id", org_id, sizeof(org_id));
+    reply_free(&r);
+    if (!org_id[0] ||
+        post_status("/api/admin/users", "{\"username\":\"tenantadm\","
+                                        "\"password\":\"tenant admin password\"}") != 200 ||
+        post_status("/api/admin/org-admins", "{\"username\":\"tenantadm\","
+                                             "\"org_code_name\":\"evictme\"}") != 200 ||
+        login("tenantadm", "tenant admin password", cookie, sizeof(cookie)) != 0) {
+        FAIL("could not make an organization with an admin, signed in");
+    }
+    snprintf(target, sizeof(target), "/api/admin/organizations?id=%s", org_id);
+
+    r = admin_port("GET", "/api/admin/org-admins?org_code_name=evictme", NULL, NULL);
+    int listed = r.status == 200 && strstr(r.body, "\"username\":\"tenantadm\"") &&
+                 strstr(r.body, "\"total\":1");
+    reply_free(&r);
+    if (!listed) FAIL("the organization's admins, listed, didn't hold its admin");
+
+    /* Switched off by the operator, and back on by the tenant's own admin */
+    const char *evictme = "{\"organization_code_name\":\"evictme\"}";
+    int off = post_status("/api/admin/organizations/deactivate", evictme);
+    if (off != 200 || org_switch("evictme", state, sizeof(state)) != 0 || strcmp(state, "off") != 0) {
+        FAIL("deactivating the organization answered %d, and left it %s", off, state);
+    }
+    r = request("PUT", target, cookie, NULL, "application/json", "{\"is_active\":true}");
+    int back = r.status;
+    reply_free(&r);
+    if (back != 200 || org_switch("evictme", state, sizeof(state)) != 0 || strcmp(state, "on") != 0) {
+        FAIL("the organization's admin switching it back on answered %d", back);
+    }
+    printf("✓ the operator switches an organization off; its own admin can switch it back\n");
+
+    /* Its admin taken away: the same session is refused, and the switch stays off */
+    r = admin_port("DELETE", "/api/admin/org-admins", NULL,
+                   "{\"username\":\"tenantadm\",\"org_code_name\":\"evictme\"}");
+    int removed = r.status;
+    reply_free(&r);
+    off = post_status("/api/admin/organizations/deactivate", evictme);
+    r = request("PUT", target, cookie, NULL, "application/json", "{\"is_active\":true}");
+    back = r.status;
+    reply_free(&r);
+    r = admin_port("GET", "/api/admin/org-admins?org_code_name=evictme", NULL, NULL);
+    int none = r.status == 200 && strstr(r.body, "\"admins\":[]") && strstr(r.body, "\"total\":0");
+    reply_free(&r);
+    if (removed != 200 || off != 200 || back != 404 || !none ||
+        org_switch("evictme", state, sizeof(state)) != 0 || strcmp(state, "off") != 0) {
+        FAIL("taking the admin away answered %d, deactivating %d, and the old admin's "
+             "switch back %d, leaving the organization %s", removed, off, back, state);
+    }
+    printf("✓ an admin the operator takes away can't switch the organization back on\n");
+
+    /* An admin whose account the operator deactivated first, as the compromise steps
+       and an eviction do: the grant is taken away all the same, here by the user_id the
+       listing gives, and the account, reactivated, administers nothing */
+    char leaver[33] = "", json[160];
+    r = admin_port("POST", "/api/admin/users", NULL,
+                   "{\"username\":\"leaver\",\"password\":\"leaver password\"}");
+    if (r.status == 200) field(&r, "user_id", leaver, sizeof(leaver));
+    reply_free(&r);
+    snprintf(json, sizeof(json), "{\"user_id\":\"%s\"}", leaver);
+    if (!leaver[0] ||
+        post_status("/api/admin/org-admins", "{\"username\":\"leaver\","
+                                             "\"org_code_name\":\"evictme\"}") != 200 ||
+        post_status("/api/admin/users/deactivate", json) != 200) {
+        FAIL("could not make a second admin and deactivate its account");
+    }
+    snprintf(json, sizeof(json), "{\"user_id\":\"%s\",\"org_code_name\":\"evictme\"}", leaver);
+    r = admin_port("DELETE", "/api/admin/org-admins", NULL, json);
+    removed = r.status;
+    reply_free(&r);
+    r = admin_port("GET", "/api/admin/org-admins?org_code_name=evictme", NULL, NULL);
+    none = r.status == 200 && strstr(r.body, "\"total\":0");
+    reply_free(&r);
+    snprintf(json, sizeof(json), "{\"user_id\":\"%s\"}", leaver);
+    if (post_status("/api/admin/users/activate", json) != 200 ||
+        login("leaver", "leaver password", cookie, sizeof(cookie)) != 0) {
+        FAIL("could not reactivate the second admin's account and sign in");
+    }
+    r = request("PUT", target, cookie, NULL, "application/json", "{\"is_active\":true}");
+    back = r.status;
+    reply_free(&r);
+    if (removed != 200 || !none || back != 404 ||
+        org_switch("evictme", state, sizeof(state)) != 0 || strcmp(state, "off") != 0) {
+        FAIL("taking a deactivated account's grant answered %d; reactivated, its switch back "
+             "answered %d, leaving the organization %s", removed, back, state);
+    }
+    printf("✓ a deactivated admin's grant is taken away too, and reactivation doesn't bring it back\n");
+
+    /* On again, from the admin listener; unknown organizations are 404s */
+    int on = post_status("/api/admin/organizations/activate", evictme);
+    int unknown = post_status("/api/admin/organizations/activate",
+                              "{\"organization_code_name\":\"nosuchorg\"}");
+    r = admin_port("DELETE", "/api/admin/org-admins", NULL,
+                   "{\"username\":\"tenantadm\",\"org_code_name\":\"nosuchorg\"}");
+    int unknown_grant = r.status;
+    reply_free(&r);
+    if (on != 200 || org_switch("evictme", state, sizeof(state)) != 0 || strcmp(state, "on") != 0 ||
+        unknown != 404 || unknown_grant != 404) {
+        FAIL("activating answered %d, leaving it %s; for an unknown organization %d and %d",
+             on, state, unknown, unknown_grant);
+    }
+    printf("✓ the operator switches it back on; an unknown organization is a 404\n");
+
+    return 0;
 }
 
 /*
@@ -1951,7 +2624,7 @@ static int test_account_recovery(void) {
              user_id);
     if (query_text(sql, pin, sizeof(pin)) != 0 ||
         user_create_invitation_token(db_pool_get_connection(), atoll(pin), 0, 3600, NULL,
-                                     invite) != 0 ||
+                                     invite, NULL) != 0 ||
         crypto_sha256_hex("recovery-reset", 14, reset_hash, sizeof(reset_hash)) != 0) {
         FAIL("could not plant an invitation");
     }
@@ -1982,13 +2655,18 @@ static int test_account_recovery(void) {
     printf("✓ the operator sets a password, no outstanding link can override it, and sessions stay\n");
 
     /* 2. The recovery order: deactivate, set, reactivate. Nothing signs in until
-          reactivation, and then only the password set */
-    snprintf(json, sizeof(json), "{\"user_id\":\"%s\"}", user_id);
-    status = post_status("/api/admin/users/deactivate", json);
+          reactivation, and then only the password set. A code the old session took
+          just before doesn't exchange once the account is back, either */
+    char held[2048];
+    if (code_from(before, g_ui_client, PKCE_CHALLENGE, held, sizeof(held)) != 0) {
+        FAIL("could not take an authorization code");
+    }
+    /* By username, which is all an operator may know, and which finds the account
+       once it's deactivated too */
+    status = post_status("/api/admin/users/deactivate", "{\"username\":\"recovered\"}");
     if (status != 200) FAIL("deactivating answered %d", status);
-    snprintf(json, sizeof(json), "{\"user_id\":\"%s\",\"password\":\"the recovered password\"}",
-             user_id);
-    status = post_status("/api/admin/users/set-password", json);
+    status = post_status("/api/admin/users/set-password",
+                         "{\"username\":\"recovered\",\"password\":\"the recovered password\"}");
     if (status != 200) FAIL("set-password on a deactivated account answered %d", status);
     if (login("recovered", "the recovered password", cookie, sizeof(cookie)) == 0 ||
         login("recovered", "the new password", cookie, sizeof(cookie)) == 0) {
@@ -2001,12 +2679,25 @@ static int test_account_recovery(void) {
         login("recovered", "the new password", cookie, sizeof(cookie)) == 0) {
         FAIL("after reactivation, the password set doesn't sign in, or the one before it does");
     }
-    printf("✓ deactivate, set, reactivate: nothing signs in until then, and only the new password\n");
+    r = exchange(held, PKCE_VERIFIER);
+    status = r.status;
+    reply_free(&r);
+    if (status != 400) FAIL("a code taken before the deactivation answered %d once reactivated", status);
+    printf("✓ deactivate, set, reactivate: nothing signs in until then, only the new password, "
+           "and a code taken before exchanges at no point\n");
 
     /* 3. An unknown user is 404, and the minimum length applies */
     status = post_status("/api/admin/users/set-password",
                          "{\"user_id\":\"ffffffffffffffffffffffffffffffff\",\"password\":\"whatever\"}");
     if (status != 404) FAIL("set-password for an unknown user answered %d", status);
+    snprintf(json, sizeof(json), "{\"user_id\":\"%s\",\"username\":\"recovered\"}", user_id);
+    int both = post_status("/api/admin/users/activate", json);
+    int neither = post_status("/api/admin/users/activate", "{}");
+    int unknown = post_status("/api/admin/users/activate", "{\"username\":\"nobody-here\"}");
+    if (both != 400 || neither != 400 || unknown != 404) {
+        FAIL("a user named twice answered %d, not named %d, and by an unknown name %d",
+             both, neither, unknown);
+    }
     snprintf(json, sizeof(json), "{\"user_id\":\"%s\",\"password\":\"\"}", user_id);
     status = post_status("/api/admin/users/set-password", json);
     if (status != 400) FAIL("set-password with an empty password answered %d", status);
@@ -2108,6 +2799,25 @@ static int test_usernames(void) {
 #define ALLOW_UPDATES "DROP TRIGGER refuse_update"
 #endif
 
+/* A trigger that has a table's inserts or updates fail as they commit, and its removal: the
+   disk fills, or fails, once the statement itself is done. One at a time. */
+#define COMMIT_TABLES \
+    "CREATE TABLE zz_none (id INTEGER PRIMARY KEY); " \
+    "CREATE TABLE zz_later (none INTEGER REFERENCES zz_none (id) DEFERRABLE INITIALLY DEFERRED); "
+#ifdef DB_BACKEND_POSTGRESQL
+#define REFUSE_COMMIT(op, table) COMMIT_TABLES \
+    "CREATE FUNCTION refuse_commit() RETURNS trigger LANGUAGE plpgsql " \
+    "AS $$ BEGIN INSERT INTO zz_later VALUES (1); RETURN NULL; END $$; " \
+    "CREATE TRIGGER refuse_commit AFTER " op " ON " table " " \
+    "FOR EACH ROW EXECUTE FUNCTION refuse_commit()"
+#define ALLOW_COMMIT "DROP FUNCTION refuse_commit() CASCADE; DROP TABLE zz_later; DROP TABLE zz_none"
+#else
+#define REFUSE_COMMIT(op, table) COMMIT_TABLES \
+    "CREATE TRIGGER refuse_commit AFTER " op " ON " table " " \
+    "BEGIN INSERT INTO zz_later VALUES (1); END"
+#define ALLOW_COMMIT "DROP TRIGGER refuse_commit; DROP TABLE zz_later; DROP TABLE zz_none"
+#endif
+
 /*
  * A bootstrap that fails part-way makes nothing. With its last step, the
  * org-admin grant, refused, it answers 500 and leaves neither the organization
@@ -2193,6 +2903,15 @@ static int test_database_failures(void) {
     reply_free(&r);
     if (status != 200 || !got) FAIL("the same token, without the scope, answered %d", status);
 
+    /* Sent without a value, a parameter is as if left out (RFC 6749 Section 3.2) */
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s"
+             "&scope=&resource=&client_key_id=&client_secret=", rt, g_ui_client);
+    r = post_form("/token", form);
+    status = r.status;
+    got = field(&r, "refresh_token", rt, sizeof(rt)) == 0;
+    reply_free(&r);
+    if (status != 200 || !got) FAIL("a refresh with empty parameters answered %d", status);
+
     /* A second resource server linked, so a refresh that names none has no one to fall
        back on: invalid_target, and the same token works when it names one */
     char json[512], second[33], link[256];
@@ -2224,6 +2943,40 @@ static int test_database_failures(void) {
     reply_free(&r);
     if (status != 200) FAIL("unlinking the second resource server answered %d", status);
     printf("✓ a refused resource or scope leaves the refresh token working\n");
+
+    /* A rotated token replayed while its grant can't be revoked: 500, so the client
+       keeps it and tries again. A refusal would have it dropped, and the revocation
+       with it, while the grant's tokens live. Once the database works, the same
+       replay is refused, and the grant's newest token with it */
+    char newest[256];
+    r = refresh(rt);
+    got = r.status == 200 && field(&r, "refresh_token", newest, sizeof(newest)) == 0;
+    reply_free(&r);
+    if (!got || db_execute_direct(conn, HIDE_TABLE(SESSION_, "access_token")) != 0) {
+        FAIL("could not rotate the token, or hide the access tokens");
+    }
+    r = refresh(rt);
+    status = r.status;
+    reply_free(&r);
+    if (db_execute_direct(conn, SHOW_TABLE(SESSION_, "access_token")) != 0) {
+        FAIL("could not show the access tokens");
+    }
+    r = refresh(rt);
+    int again = r.status;
+    reply_free(&r);
+    r = refresh(newest);
+    int left = r.status;
+    reply_free(&r);
+    if (status != 500 || again != 400 || left != 400) {
+        FAIL("a replay whose revocation failed answered %d; once it could revoke, %d, and the "
+             "grant's newest token %d", status, again, left);
+    }
+    if (authorize(code, sizeof(code)) != 0) FAIL("/authorize did not redirect with a code");
+    r = exchange(code, PKCE_VERIFIER);
+    got = r.status == 200 && field(&r, "refresh_token", rt, sizeof(rt)) == 0;
+    reply_free(&r);
+    if (!got) FAIL("the code exchange failed");
+    printf("✓ a replay that can't be revoked answers 500, and once it can, its grant ends\n");
 
     /* A client lookup that fails, not a client that isn't there */
     if (db_execute_direct(conn, HIDE_TABLE(SECURITY_, "client")) != 0) {
@@ -2257,6 +3010,65 @@ static int test_database_failures(void) {
         FAIL("the same password, once the database worked, didn't sign in");
     }
     printf("✓ a sign-in the database fails answers 500, not \"Invalid credentials\"\n");
+
+    /* The same when it's the commit that fails, after the write itself: a sign-in, and a
+       logout, which mustn't say the session is closed when it isn't */
+    if (db_execute_direct(conn, REFUSE_COMMIT("INSERT", TBL_BROWSER)) != 0) {
+        FAIL("could not make sessions' commits fail");
+    }
+    r = post_json("/login", NULL, "{\"username\":\"admin\",\"password\":\"correct horse battery\"}");
+    int signing_in = r.status, given = r.cookie != NULL;
+    reply_free(&r);
+    if (db_execute_direct(conn, ALLOW_COMMIT) != 0 ||
+        db_execute_direct(conn, REFUSE_COMMIT("UPDATE", TBL_BROWSER)) != 0) {
+        FAIL("could not move the failing commit");
+    }
+    r = request("POST", "/logout", cookie, NULL, NULL, "");
+    int logging_out = r.status;
+    reply_free(&r);
+    if (db_execute_direct(conn, ALLOW_COMMIT) != 0) FAIL("could not let sessions commit again");
+    r = request("GET", "/api/user/profile", cookie, NULL, NULL, NULL);
+    int still_open = r.status;
+    reply_free(&r);
+    if (signing_in != 500 || given || logging_out != 500 || still_open != 200) {
+        FAIL("with their commit failing, a sign-in answered %d%s and a logout %d, its session "
+             "then answering %d", signing_in, given ? " with a cookie" : "", logging_out, still_open);
+    }
+    printf("✓ a sign-in or logout whose commit fails answers 500, not success\n");
+
+#ifdef EMAIL_SUPPORT
+    /* A sign-in link whose session can't be stored: 500, and the link still signs in.
+       A link is a row with a known token hash: all its redemption reads */
+    char link_hash[SHA256_HEX_LENGTH], plant[768], pin[24];
+    if (query_text("SELECT pin FROM " TBL_USER_ACCOUNT " WHERE username_hash IS NOT NULL "
+                   "ORDER BY pin LIMIT 1", pin, sizeof(pin)) != 0 ||
+        crypto_sha256_hex("fault-link", 10, link_hash, sizeof(link_hash)) != 0) {
+        FAIL("could not find an account for a sign-in link");
+    }
+    snprintf(plant, sizeof(plant),
+             "UPDATE " TBL_USER_ACCOUNT " SET allow_passwordless_login = " BOOL_TRUE " WHERE pin = %s; "
+             "INSERT INTO " TBL_PASSWORDLESS_LOGIN_TOKEN " (id, user_account_pin, token, email_address, "
+             "issued_at, expected_expiry) VALUES (" NEW_ID ", %s, '%s', 'fault@example.com', " NOW ", "
+             INTERVAL_SECONDS("600") ")",
+             pin, pin, link_hash);
+    if (db_execute_direct(conn, plant) != 0 ||
+        db_execute_direct(conn, REFUSE_INSERTS(TBL_BROWSER)) != 0) {
+        FAIL("could not plant a sign-in link, or make sessions refuse");
+    }
+    r = post_form("/passwordless-login", "token=fault-link");
+    status = r.status;
+    reply_free(&r);
+    if (db_execute_direct(conn, ALLOW_INSERTS) != 0) FAIL("could not drop the trigger");
+    r = post_form("/passwordless-login", "token=fault-link");
+    int again_status = r.status;
+    int signed_in = r.cookie != NULL;
+    reply_free(&r);
+    if (status != 500 || again_status != 200 || !signed_in) {
+        FAIL("a sign-in link whose session couldn't be stored answered %d, and then %d%s",
+             status, again_status, signed_in ? "" : " with no session");
+    }
+    printf("✓ a sign-in link the database fails answers 500, and still signs in\n");
+#endif
 
     /* 3. A list whose query fails, not an empty list */
     char target[128];
@@ -2455,6 +3267,27 @@ static int test_database_failures(void) {
     if (authorize(code, sizeof(code)) != 0) FAIL("/authorize, once the database worked, made no code");
     printf("✓ /authorize answers a failed server with 500 or server_error, by whether it can redirect\n");
 
+    /* 7. An org admin's read or update of one client, its query failing, answers 500: a
+          404 would say the client isn't there, and nothing would retry */
+    char one_client[128];
+    snprintf(one_client, sizeof(one_client), "/api/admin/clients?id=%s", g_ui_client);
+    if (db_execute_direct(conn, HIDE_TABLE(SECURITY_, "client")) != 0) FAIL("could not hide the clients");
+    r = request("GET", one_client, g_admin_cookie, NULL, NULL, NULL);
+    int read_status = r.status;
+    reply_free(&r);
+    r = request("PUT", one_client, g_admin_cookie, NULL, "application/json", "{\"note\":\"n\"}");
+    int update_status = r.status;
+    reply_free(&r);
+    if (db_execute_direct(conn, SHOW_TABLE(SECURITY_, "client")) != 0) FAIL("could not show the clients");
+    r = request("GET", one_client, g_admin_cookie, NULL, NULL, NULL);
+    int read_again = r.status;
+    reply_free(&r);
+    if (read_status != 500 || update_status != 500 || read_again != 200) {
+        FAIL("with its query failing, reading a client answered %d and updating it %d; once the "
+             "database worked, reading it %d", read_status, update_status, read_again);
+    }
+    printf("✓ an org admin's read or update of one item answers 500 for a database failure, not 404\n");
+
     return 0;
 }
 
@@ -2571,7 +3404,8 @@ static int test_failed_mfa_completion(void) {
     r = request("GET", "/api/user/mfa/recovery-codes", second, NULL, NULL, NULL);
     int gated = r.status;
     reply_free(&r);
-    r = post_json("/api/user/mfa/recover", second, recover);
+    r = request("POST", "/api/user/mfa/recover", second, "X-Real-IP: 203.0.113.9\r\n",
+                "application/json", recover);
     int valid = r.status == 200 && strstr(r.body, "\"valid\":true") != NULL;
     status = r.status;
     reply_free(&r);
@@ -2581,6 +3415,12 @@ static int test_failed_mfa_completion(void) {
     if (gated != 403 || !valid || opened != 200) {
         FAIL("after the failure the session got %d, the same code answered %d (valid: %d), and "
              "then the session got %d", gated, status, valid, opened);
+    }
+    /* The code that let someone past the factor keeps where from */
+    char from[64];
+    if (query_text("SELECT used_from_ip FROM " TBL_RECOVERY_CODE " WHERE is_used = " BOOL_TRUE " "
+                   "ORDER BY pin DESC LIMIT 1", from, sizeof(from)) != 0 || strcmp(from, "203.0.113.9") != 0) {
+        FAIL("the recovery code's use was kept as from '%s'", from);
     }
     printf("✓ a right code the session can't record answers 500, and a recovery code stays good\n");
 
@@ -2880,6 +3720,13 @@ static int client_documents_checks(void) {
     status = register_status(query, with_jwks, body, sizeof(body));
     if (status != 200) FAIL("a document with public keys only was answered %d: %s", status, body);
     snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s", rs);
+    /* A 0-second session limit, under which no sign-in through it could finish */
+    char zero_session[512];
+    snprintf(zero_session, sizeof(zero_session), "%s&any_user=true&maximum_session_seconds=0", query);
+    status = register_status(zero_session, doc, body, sizeof(body));
+    if (status != 400 || !strstr(body, "maximum_session_seconds")) {
+        FAIL("registering with a 0-second session limit was answered %d: %s", status, body);
+    }
     int no_any_user = register_status(query, doc, NULL, 0);
     int unknown_rs = register_status("url=" CLAUDE_DOC_URL "&resource_server_id="
                                      "0123456789abcdef0123456789abcdef&any_user=true", doc, NULL, 0);
@@ -2922,11 +3769,12 @@ static int client_documents_checks(void) {
              "{\"client_id\":\"https://claude.ai/as-a-resource\",\"client_name\":\"x\","
              "\"redirect_uris\":[\"http://localhost/cb\"]}");
     int is_resource = register_status(query, as_resource, body, sizeof(body));
+    int whose = strstr(body, lookalike) && strstr(body, "in organization system\"");
     snprintf(query, sizeof(query), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", other_rs);
     int taken = register_status(query, doc, NULL, 0);
-    if (is_resource != 409 || taken != 409) {
-        FAIL("a URL that is a resource server's address answered %d, and one registered for "
-             "the same address in another organization %d", is_resource, taken);
+    if (is_resource != 409 || !whose || taken != 409) {
+        FAIL("a URL that is a resource server's address answered %d (%s), and one registered "
+             "for the same address in another organization %d", is_resource, body, taken);
     }
 
     /* 7. The organization's own admin may deactivate the agent's client, and nothing more:
@@ -3203,6 +4051,34 @@ static int test_client_documents(void) {
                      "&code_challenge=" PKCE_CHALLENGE "&code_challenge_method=S256" \
                      "&scope=read&resource=%s"
 
+/* A consent page's Allow link for this session, as one made age seconds ago reads: its
+   token signed with the server's own key, over what consent_mac (oauth_http.c) signs */
+static int allow_link_aged(const char *link, const char *cookie, int age, char *out, size_t size) {
+    const char *query = strchr(link, '?'), *end = strstr(link, "&consent=");
+    const char *session = strchr(cookie, '=');
+    signing_key_t *key = NULL;
+    if (!query || !end || !session ||
+        signing_key_get_or_rotate(db_pool_get_connection(), SIGNING_KEY_AUTH_REQUEST, &key) != 0) {
+        return -1;
+    }
+    unsigned char secret_bytes[256], mac[HMAC_SHA256_LENGTH];
+    int secret_len = crypto_base64url_decode(key->current_secret, strlen(key->current_secret),
+                                             secret_bytes, sizeof(secret_bytes));
+    signing_key_free(key);
+    char data[4096], mac_b64[64];
+    long long when = (long long)time(NULL) - age;
+    int n = snprintf(data, sizeof(data), "consent\n%s\n%lld\nallow\n%.*s", session + 1, when,
+                     (int)(end - query - 1), query + 1);
+    if (secret_len <= 0 || n < 0 || (size_t)n >= sizeof(data) ||
+        crypto_hmac_sha256(secret_bytes, (size_t)secret_len, (const unsigned char *)data, (size_t)n,
+                           mac, sizeof(mac)) != 0 ||
+        crypto_base64url_encode(mac, sizeof(mac), mac_b64, sizeof(mac_b64)) == 0) {
+        return -1;
+    }
+    snprintf(out, size, "%.*s&consent=allow.%lld.%s", (int)(end - link), link, when, mac_b64);
+    return 0;
+}
+
 static int url_sign_in_checks(void) {
     char json[1024], rs[33], target[2048], link[4096], body[4096], form[4096];
 
@@ -3230,7 +4106,12 @@ static int url_sign_in_checks(void) {
     int page_status = r.status;
     snprintf(body, sizeof(body), "%s", r.body ? r.body : "");
     reply_free(&r);
-    int host_first = strstr(body, "<h1>claude.ai</h1>") != NULL;
+    /* Beside the resource server's name, which its organization writes, the host it's at; and
+       who's signed in */
+    int host_first = strstr(body, "<h1>claude.ai</h1>") &&
+                     strstr(body, "</strong> (<code>mcp.signin.example</code>)") &&
+                     strstr(body, "<strong>admin</strong>") &&
+                     strstr(body, "<li><code>read</code></li>");
     int name_escaped = strstr(body, "Claude &lt;script&gt;x&lt;/script&gt;") && !strstr(body, "<script>");
     int warned = strstr(body, "a program on this computer") != NULL;
     /* Allow and Deny wait until the page has been in front of the user (consent-arm.js) */
@@ -3238,7 +4119,7 @@ static int url_sign_in_checks(void) {
                 strstr(body, "class=\"consent-actions\"");
     if (page_status != 200 || !host_first || !name_escaped || !warned || !armed ||
         consent_link(body, "allow", link, sizeof(link)) != 0) {
-        FAIL("the consent page answered %d (host first %d, name escaped %d, warned %d, links "
+        FAIL("the consent page answered %d (hosts, account and scope %d, name escaped %d, warned %d, links "
              "wait %d): %s", page_status, host_first, name_escaped, warned, armed,
              strstr(body, "<body>"));
     }
@@ -3248,10 +4129,13 @@ static int url_sign_in_checks(void) {
     /* 1b. A redirect over https to this computer gets the warning too, however its address
            is spelled, as a browser reads it: the document is registered for a second
            resource server, with an https redirect URI for each spelling, and one elsewhere,
-           which the page names instead */
+           which the page names instead. This server's address puts another host where a
+           user's name goes, and past a backslash, where a browser ends a host: the page
+           shows the one it's at */
     char rs2[33], doc2[1024], query2[320], body2[4096], target2[2048];
     snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"signin_mcp2\","
-             "\"display_name\":\"Signin MCP 2\",\"address\":\"https://mcp2.signin.example/mcp\"}", g_org_id);
+             "\"display_name\":\"Signin MCP 2\",\"address\":\"https://mcp.signin.example@"
+             "mcp2.signin.example\\\\@mcp.signin.example/mcp\"}", g_org_id);
     if (admin_create("/api/admin/resource-servers", json, "id", rs2, sizeof(rs2)) != 0) return 1;
     static const struct { const char *uri, *encoded; int computer; } https_redirects[] = {
         { "https://localhost:8443/callback", "https%3A%2F%2Flocalhost%3A8443%2Fcallback", 1 },
@@ -3279,15 +4163,39 @@ static int url_sign_in_checks(void) {
     }
     for (size_t i = 0; i < sizeof(https_redirects) / sizeof(https_redirects[0]); i++) {
         snprintf(target2, sizeof(target2), SIGNIN_QUERY, SIGNIN_URL_ENC, https_redirects[i].encoded,
-                 "https%3A%2F%2Fmcp2.signin.example%2Fmcp");
+                 "https%3A%2F%2Fmcp.signin.example%40mcp2.signin.example%5C%40mcp.signin.example%2Fmcp");
         r = request("GET", target2, g_admin_cookie, NULL, NULL, NULL);
-        int page = r.status == 200 && r.body != NULL;
+        int page = r.status == 200 && r.body && strstr(r.body, "(<code>mcp2.signin.example</code>)");
         int warned = page && strstr(r.body, "a program on this computer") != NULL;
         reply_free(&r);
         if (!page || warned != https_redirects[i].computer) {
             FAIL("an https redirect to %s answered a page %d, %s the warning", https_redirects[i].uri,
                  page, warned ? "with" : "without");
         }
+    }
+
+    /* 1c. A consent page the server fails to make comes after the redirect URI is trusted,
+           so the failure goes there as server_error, as any client's would, and the agent
+           listening on it hears of it */
+    db_handle_t *keys_db = db_pool_get_connection();
+    if (db_execute_direct(keys_db, "UPDATE " TBL_AUTH_REQUEST_SIGNING " SET current_generated_at = "
+                                   SECONDS_BEFORE("current_generated_at", "60") "; "
+                                   "ALTER TABLE " TBL_AUTH_REQUEST_SIGNING
+                                   " RENAME COLUMN current_secret TO zz_secret") != 0) {
+        FAIL("could not make the auth request key unreadable");
+    }
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    int failed_status = r.status;
+    int sent_back = r.location && strncmp(r.location, "http://localhost:54321/callback?", 32) == 0 &&
+                    strstr(r.location, "error=server_error") && strstr(r.location, "state=s1");
+    reply_free(&r);
+    if (db_execute_direct(keys_db, "ALTER TABLE " TBL_AUTH_REQUEST_SIGNING
+                                   " RENAME COLUMN zz_secret TO current_secret") != 0) {
+        FAIL("could not make the auth request key readable");
+    }
+    if (failed_status != 302 || !sent_back) {
+        FAIL("a consent page the server failed to make answered %d, not server_error at the "
+             "redirect URI", failed_status);
     }
 
     /* 2. Refused, each without a redirect: a tampered token, a click a browser didn't vouch
@@ -3312,7 +4220,10 @@ static int url_sign_in_checks(void) {
     struct { const char *target, *cookie, *headers; } refused[] = {
         { tampered, g_admin_cookie, CLICKED },
         { link, g_admin_cookie, "Sec-Fetch-Site: same-origin\r\n" },
-        { link, g_admin_cookie, CLICKED "Sec-Purpose: prefetch\r\n" },
+        { link, g_admin_cookie, FOLLOWED("same-origin") "Sec-Fetch-User: ?0\r\n" },
+        { link, g_admin_cookie, FOLLOWED("cross-site") },
+        { link, g_admin_cookie, FOLLOWED("none") },
+        { link, g_admin_cookie, CLICKED_IN_SAFARI "Sec-Purpose: prefetch\r\n" },
         { after, g_admin_cookie, CLICKED },
         { link, "__Host-session=0123456789abcdef", CLICKED },
         { plus, g_admin_cookie, CLICKED },
@@ -3327,8 +4238,9 @@ static int url_sign_in_checks(void) {
                                               redirected ? " with a redirect" : "");
     }
 
-    /* 3. Deny: access_denied at the redirect URI */
-    r = request("GET", deny, g_admin_cookie, CLICKED, NULL, NULL);
+    /* 3. Deny: access_denied at the redirect URI. Safari, and any browser on an iPhone, sends
+          no Sec-Fetch-User */
+    r = request("GET", deny, g_admin_cookie, CLICKED_IN_SAFARI, NULL, NULL);
     int denied = r.status == 302 && r.location && strstr(r.location, "error=access_denied");
     reply_free(&r);
     if (!denied) FAIL("Deny didn't answer access_denied");
@@ -3342,6 +4254,21 @@ static int url_sign_in_checks(void) {
                   strstr(r.location, "&state=s1") && strstr(r.location, "&iss=");
     reply_free(&r);
     if (!allowed) FAIL("Allow didn't answer a code with state and iss");
+
+    /* 4b. Ten minutes, and no longer */
+    int aged_status[2];
+    for (int i = 0; i < 2; i++) {
+        char aged[4200];
+        if (allow_link_aged(link, g_admin_cookie, i ? 700 : 500, aged, sizeof(aged)) != 0) {
+            FAIL("could not make an older Allow link");
+        }
+        r = request("GET", aged, g_admin_cookie, CLICKED_IN_SAFARI, NULL, NULL);
+        aged_status[i] = r.status;
+        reply_free(&r);
+    }
+    if (aged_status[0] != 302 || aged_status[1] != 400) {
+        FAIL("an Allow link 500 s old answered %d, and one 700 s old %d", aged_status[0], aged_status[1]);
+    }
 
     /* 5. The code under another URL is refused, and under its own exchanges; the refresh
           token then rotates without resource, and revoked, refreshes no more. A URL client
@@ -3462,6 +4389,61 @@ static int url_sign_in_checks(void) {
     }
     if (connected_ago < 9 * 86400) {
         FAIL("a grant begun ten days back, refreshed since, lists as connected %lld s ago", connected_ago);
+    }
+
+    /* 5b2. An agent whose document doesn't list refresh_token keeps only an access token
+            from its sign-in. Connected Apps lists it, and disconnecting it revokes that
+            token, as withdrawal would. */
+    char rs3[33], rs3_key[33], rs3_secret[128], doc3[512], query3[320], client3[33] = "";
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"signin_mcp3\","
+             "\"display_name\":\"Signin MCP 3\",\"address\":\"https://mcp3.signin.example/mcp\"}", g_org_id);
+    if (admin_create("/api/admin/resource-servers", json, "id", rs3, sizeof(rs3)) != 0) return 1;
+    snprintf(json, sizeof(json), "{\"resource_server_id\":\"%s\"}", rs3);
+    r = post_json("/api/admin/resource-server-keys", g_admin_cookie, json);
+    if (field(&r, "key_id", rs3_key, sizeof(rs3_key)) != 0 ||
+        field(&r, "secret", rs3_secret, sizeof(rs3_secret)) != 0) {
+        FAIL("an RS key create answered %d", r.status);
+    }
+    reply_free(&r);
+    snprintf(doc3, sizeof(doc3), "{\"client_id\":\"" CLAUDE_DOC_URL "\",\"client_name\":\"No refresh\","
+             "\"redirect_uris\":[\"http://localhost/callback\"],\"token_endpoint_auth_method\":\"none\"}");
+    snprintf(query3, sizeof(query3), "url=" CLAUDE_DOC_URL "&resource_server_id=%s&any_user=true", rs3);
+    if (register_status(query3, doc3, body, sizeof(body)) != 200) FAIL("registering without refresh_token: %s", body);
+    char *id3 = json_get_string(body, "client_id");
+    if (id3) snprintf(client3, sizeof(client3), "%s", id3);
+    free(id3);
+    snprintf(target, sizeof(target), SIGNIN_QUERY, SIGNIN_URL_ENC, SIGNIN_REDIRECT_ENC,
+             "https%3A%2F%2Fmcp3.signin.example%2Fmcp");
+    r = request("GET", target, g_admin_cookie, NULL, NULL, NULL);
+    char link3[4096];
+    int paged = r.status == 200 && r.body && consent_link(r.body, "allow", link3, sizeof(link3)) == 0;
+    reply_free(&r);
+    if (!paged) FAIL("no consent page for the agent without refresh_token");
+    r = request("GET", link3, g_admin_cookie, CLICKED, NULL, NULL);
+    c = r.location ? strstr(r.location, "?code=") : NULL;
+    code[0] = '\0';
+    if (c) snprintf(code, sizeof(code), "%.*s", (int)strcspn(c + 6, "&"), c + 6);
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&redirect_uri=%s"
+             "&client_id=%s&code_verifier=" PKCE_VERIFIER, code, SIGNIN_REDIRECT_ENC, SIGNIN_URL_ENC);
+    int exchanged3 = token_form("/token", form, body, sizeof(body));
+    char *at3 = json_get_string(body, "access_token");
+    char *rt_none = json_get_string(body, "refresh_token");
+    int access_only = at3 && !rt_none;
+    free(rt_none);
+    r = request("GET", "/api/user/connected-apps", g_admin_cookie, NULL, NULL, NULL);
+    int listed3 = r.status == 200 && r.body && client3[0] && strstr(r.body, client3);
+    reply_free(&r);
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\"}", client3);
+    r = request("DELETE", "/api/user/connected-apps", g_admin_cookie, NULL, "application/json", json);
+    int disconnected3 = r.status;
+    reply_free(&r);
+    int active3 = at3 ? introspect_active(at3, rs3, rs3_key, rs3_secret) : -1;
+    free(at3);
+    if (exchanged3 != 200 || !access_only || !listed3 || disconnected3 != 200 || active3 != 0) {
+        FAIL("an agent without refresh_token exchanged %d (access token only %d), listed %d, "
+             "disconnecting answered %d, and its token then introspected %d", exchanged3,
+             access_only, listed3, disconnected3, active3);
     }
 
     /* 5c. The operator withdraws the registration: the grant is revoked, and the URL signs
@@ -3720,6 +4702,7 @@ static int url_sign_in_checks(void) {
     printf("✓ consent is refused tampered, in another session, unclicked, prefetched or not last\n");
     printf("✓ a consent token's time has one spelling, and one out of range is refused\n");
     printf("✓ a redirect to this computer gets the warning, over https too\n");
+    printf("✓ a consent page the server fails to make answers server_error at the redirect URI\n");
     printf("✓ its codes and tokens are its own: another URL, a secret or a revoked token is refused\n");
     printf("✓ an assertion is client authentication too, and any grant but its two is refused, naming them\n");
     printf("✓ a code with its signature altered is refused under its own URL\n");
@@ -3727,6 +4710,7 @@ static int url_sign_in_checks(void) {
     printf("✓ an unregistered URL gets a page, and the agent's UUID can't skip consent\n");
     printf("✓ that page repeats no words a link chose, only a plain host name\n");
     printf("✓ the account lists the connected agent, and disconnecting it revokes its grant\n");
+    printf("✓ an agent that keeps only access tokens is listed, and disconnecting it revokes them\n");
     printf("✓ an agent lists as connected since its grant began, which a refresh doesn't move\n");
     printf("✓ the operator withdraws a registration: its grants revoked, its URL signing in no more, "
            "until registered again\n");
@@ -3813,7 +4797,7 @@ static int test_password_length(void) {
              user_id);
     if (!created || query_text(sql, pin, sizeof(pin)) != 0 ||
         user_create_invitation_token(db_pool_get_connection(), atoll(pin), 0, 3600, NULL,
-                                     invite) != 0) {
+                                     invite, NULL) != 0) {
         FAIL("could not create the user and an invitation");
     }
 
@@ -3847,7 +4831,9 @@ static int test_password_length(void) {
  * link to it that sets the password. A verification link outstanding when the
  * account is deactivated is void after reactivation, like the other links: an
  * address someone added while they held the account doesn't verify after the
- * operator's recovery, so it can't then take reset links.
+ * operator's recovery, so it can't then take reset links. Verification emails are
+ * five an hour per account and five per address, and removing an address doesn't
+ * start either count over. A verified address can always be removed.
  */
 static int test_email_links(void) {
     printf("\n=== Emailed links ===\n");
@@ -3877,10 +4863,14 @@ static int test_email_links(void) {
     r = post_form("/verify-email", form);
     if (r.status != 200) FAIL("the verification link answered %d", r.status);
     reply_free(&r);
-    r = post_json("/request-password-reset", NULL, "{\"email\":\"mailer@example.com\"}");
+    /* Asked for in another case, which finds the account, it goes to the address that was
+       verified: at a host that tells the two apart, the other is another mailbox */
+    r = post_json("/request-password-reset", NULL, "{\"email\":\"Mailer@Example.com\"}");
     if (r.status != 200) FAIL("requesting a reset answered %d", r.status);
     reply_free(&r);
-    if (mail_token("mailer@example.com", token, sizeof(token)) != 0) FAIL("no reset mail");
+    if (mail_token("mailer@example.com", token, sizeof(token)) != 0) {
+        FAIL("no reset mail to the verified address");
+    }
     snprintf(form, sizeof(form), "token=%s&password=the+reset+password", token);
     r = post_form("/reset-password", form);
     if (r.status != 200) FAIL("the reset link answered %d", r.status);
@@ -3890,6 +4880,36 @@ static int test_email_links(void) {
         FAIL("after the reset, the new password doesn't sign in, or the old one does");
     }
     printf("✓ an address verifies by its mailed link, and a reset link to it sets the password\n");
+
+    /* 1b. With no command to send email with: 503, for any address, and no link made, which
+           would count against the hour's five */
+    char *command = g_config->email_command;
+    ((config_t *)g_config)->email_command = NULL;
+    static const char *const asked[] = {
+        "/email-verification-token", "/request-password-reset", "/request-passwordless-login" };
+    int unsent[3];
+    for (int i = 0; i < 3; i++) {
+        r = post_json(asked[i], cookie, "{\"email\":\"mailer@example.com\"}");
+        unsent[i] = r.status;
+        reply_free(&r);
+    }
+    ((config_t *)g_config)->email_command = command;
+    char links[8];
+    if (unsent[0] != 503 || unsent[1] != 503 || unsent[2] != 503 ||
+        query_text("SELECT COUNT(*) FROM " TBL_EMAIL_VERIFICATION_TOKEN, links, sizeof(links)) != 0 ||
+        strcmp(links, "1") != 0) {
+        FAIL("with no email command, a verification answered %d, a reset %d and a sign-in link %d, "
+             "with %s verification links made", unsent[0], unsent[1], unsent[2], links);
+    }
+    printf("✓ a server with nothing to send email with says so, and makes no link\n");
+
+    /* 1c. Verified, it has nothing to verify, and gets no more verification emails */
+    r = post_json("/email-verification-token", cookie, "{\"email\":\"mailer@example.com\"}");
+    int again = r.status;
+    reply_free(&r);
+    if (again != 400 || !mail_none()) {
+        FAIL("asking to verify an address verified already answered %d", again);
+    }
 
     /* 2. A verification link outstanding at deactivation is void after
           reactivation */
@@ -3913,6 +4933,101 @@ static int test_email_links(void) {
     if (r.status != 400) FAIL("a verification link from before deactivation answered %d", r.status);
     reply_free(&r);
     printf("✓ deactivation voids an outstanding verification link\n");
+
+    /* 2b. Verification emails are five an hour per account, across its addresses, the
+           two above included. An address mailed within the hour can't be removed, so
+           removing it and adding it back doesn't start the count over. */
+    if (login("mailer", "the reset password", cookie, sizeof(cookie)) != 0) FAIL("can't sign in");
+    r = post_json("/api/user/emails", cookie, "{\"email\":\"third@example.com\"}");
+    added = r.status;
+    reply_free(&r);
+    if (added != 200) FAIL("adding a third address answered %d", added);
+    int mailed = 0, refused = 0;
+    while (!refused && mailed < 5) {
+        r = post_json("/email-verification-token", cookie, "{\"email\":\"third@example.com\"}");
+        sent = r.status;
+        reply_free(&r);
+        if (sent != 200) {
+            refused = sent;
+        } else if (mail_token("third@example.com", token, sizeof(token)) != 0) {
+            FAIL("a verification answered 200 with no mail");
+        } else {
+            mailed++;
+        }
+    }
+    if (mailed != 3 || refused != 400) {
+        FAIL("with two sent in the hour, a third address got %d more, then %d", mailed, refused);
+    }
+    r = request("DELETE", "/api/user/emails", cookie, NULL, "application/json",
+                "{\"email\":\"third@example.com\"}");
+    int removed = r.status;
+    reply_free(&r);
+    r = post_json("/api/user/emails", cookie, "{\"email\":\"fourth@example.com\"}");
+    added = r.status;
+    reply_free(&r);
+    r = post_json("/email-verification-token", cookie, "{\"email\":\"fourth@example.com\"}");
+    sent = r.status;
+    reply_free(&r);
+    if (removed != 409 || added != 200 || sent != 400) {
+        FAIL("past the cap, removing a mailed address answered %d, and a fourth address's "
+             "verification %d", removed, sent);
+    }
+    printf("✓ five verification emails an hour per account; an address mailed within it stays\n");
+
+    /* 2c. Five an hour per address too, whichever accounts ask: two accounts that hold
+           one address share its five, each well under its own */
+    char sharer[2][256];
+    for (int i = 0; i < 2; i++) {
+        char json_user[96], name[16];
+        snprintf(name, sizeof(name), "sharer%d", i + 1);
+        snprintf(json_user, sizeof(json_user), "{\"username\":\"%s\",\"password\":\"%s password\"}",
+                 name, name);
+        r = admin_port("POST", "/api/admin/users", NULL, json_user);
+        int made = r.status;
+        reply_free(&r);
+        char password[32];
+        snprintf(password, sizeof(password), "%s password", name);
+        if (made != 200 || login(name, password, sharer[i], sizeof(sharer[i])) != 0) {
+            FAIL("could not make and sign in %s", name);
+        }
+        r = post_json("/api/user/emails", sharer[i], "{\"email\":\"shared@example.com\"}");
+        added = r.status;
+        reply_free(&r);
+        if (added != 200) FAIL("%s adding the shared address answered %d", name, added);
+    }
+    for (int i = 0; i < 5; i++) {
+        r = post_json("/email-verification-token", sharer[i < 3 ? 0 : 1],
+                      "{\"email\":\"shared@example.com\"}");
+        sent = r.status;
+        reply_free(&r);
+        if (sent != 200 || mail_token("shared@example.com", token, sizeof(token)) != 0) {
+            FAIL("verification %d of five to the shared address answered %d", i + 1, sent);
+        }
+    }
+    r = post_json("/email-verification-token", sharer[1], "{\"email\":\"shared@example.com\"}");
+    sent = r.status;
+    reply_free(&r);
+    if (sent != 400 || !mail_none()) {
+        FAIL("a sixth verification email to one address in the hour, from an account that "
+             "had sent two, answered %d", sent);
+    }
+    printf("✓ five verification emails an hour per address, whichever accounts ask\n");
+
+    /* 2d. Verified, an address can be removed at once, whatever went to it in the hour: it
+           takes reset links, and one an intruder added is the owner's to be rid of */
+    snprintf(form, sizeof(form), "token=%s", token);
+    r = post_form("/verify-email", form);
+    int verified = r.status;
+    reply_free(&r);
+    r = request("DELETE", "/api/user/emails", sharer[1], NULL, "application/json",
+                "{\"email\":\"shared@example.com\"}");
+    removed = r.status;
+    reply_free(&r);
+    if (verified != 200 || removed != 200) {
+        FAIL("an address verified within the hour (%d) answered %d to being removed",
+             verified, removed);
+    }
+    printf("✓ a verified address takes no verification email, and can be removed at once\n");
 
     /* 3. A request whose query fails isn't "check your inbox", for any address */
     const char *unknown = "{\"email\":\"nobody@example.com\"}";
@@ -3947,6 +5062,60 @@ static int test_email_links(void) {
         FAIL("an unknown address, once the database worked, answered %d and %d", reset, passwordless);
     }
     printf("✓ a request for an emailed link answers 500 when its query fails\n");
+
+    /* 4. Anyone can ask for a sign-in link to someone's address, with a return_to of
+          their own. The link goes on to that sign-in only in the browser that asked for
+          it; elsewhere it signs in and goes to the account. It goes on by a page, never a
+          redirect: Chrome refuses a cross-origin hop in the redirects that answer the
+          confirmation page's form, under its form-action 'self'. */
+    if (login("mailer", "the reset password", cookie, sizeof(cookie)) != 0) FAIL("can't sign in");
+    r = post_json("/api/user/passwordless-login", cookie, "{\"enabled\":true}");
+    if (r.status != 200) FAIL("allowing passwordless sign-in answered %d", r.status);
+    reply_free(&r);
+    /* The login page sends the authorize query to the request page URL-encoded, as one
+       parameter, and the page's form posts it back as the query itself: left encoded,
+       the confirmed link would go to an /authorize that reads nothing */
+    r = request("GET", "/request-passwordless-login?return_to=response_type%3Dcode%26client_id%3Dc"
+                "%26state%3Ds", NULL, NULL, NULL, NULL);
+    int carried = r.status == 200 &&
+                  strstr(r.body, "value=\"response_type=code&amp;client_id=c&amp;state=s\"") != NULL;
+    reply_free(&r);
+    if (!carried) FAIL("the request page didn't carry the authorize query decoded");
+    const char *ask = "{\"email\":\"mailer@example.com\","
+                      "\"return_to\":\"response_type=code&client_id=c&state=s\"}";
+    static const char *const browsers[] = { "another browser", "the browser that asked" };
+    for (int i = 0; i < 2; i++) {
+        char mark[160];
+        r = post_json("/request-passwordless-login", NULL, ask);
+        snprintf(mark, sizeof(mark), "%s", r.cookie ? r.cookie : "");
+        int status = r.status;
+        reply_free(&r);
+        if (status != 200 || strncmp(mark, "__Host-passwordless-return=", 27) != 0) {
+            FAIL("asking for a sign-in link answered %d, marking the browser '%s'", status, mark);
+        }
+        if (mail_token("mailer@example.com", token, sizeof(token)) != 0) FAIL("no sign-in mail");
+        snprintf(form, sizeof(form), "token=%s", token);
+        /* The other browser has a session already, which this one replaces */
+        r = request("POST", "/passwordless-login", i ? mark : cookie, NULL,
+                    "application/x-www-form-urlencoded", form);
+        const char *expected = i
+            ? "content=\"0;url=/authorize?response_type=code&amp;client_id=c&amp;state=s\""
+            : "content=\"0;url=/\"";
+        int signed_in = r.cookie && strncmp(r.cookie, "__Host-session=", 15) == 0;
+        int went = r.status == 200 && !r.location && strstr(r.body, expected) != NULL;
+        if (!signed_in || !went) {
+            FAIL("a sign-in link in %s answered %d%s%s: %s", browsers[i], r.status,
+                 r.location ? ", redirecting to " : "", r.location ? r.location : "", r.body);
+        }
+        reply_free(&r);
+    }
+    r = request("GET", "/api/user/profile", cookie, NULL, NULL, NULL);
+    int replaced = r.status;
+    reply_free(&r);
+    if (replaced != 401) FAIL("a sign-in link left the session it replaced open (%d)", replaced);
+    printf("✓ the request page carries the login page's authorize query decoded\n");
+    printf("✓ a sign-in link goes on, by a page, to the sign-in it was asked for only in the "
+           "browser that asked\n");
 
     return 0;
 }
@@ -4012,10 +5181,97 @@ static int invited(const Reply *r, const char *email, char *token, size_t size) 
 #endif
 }
 
+/* A resource server's calls about a user of this client: link, or unlink */
+static int client_user(const char *method, const char *client, const char *user) {
+    char json[sizeof(g_rs_auth) + 160];
+    snprintf(json, sizeof(json), "{%s,\"client_id\":\"%s\",\"user_id\":\"%s\"}",
+             g_rs_auth, client, user);
+    Reply r = request(method, "/api/rs/client-users", NULL, NULL, "application/json", json);
+    int status = r.status;
+    reply_free(&r);
+    return status;
+}
+
+/*
+ * Unlinking a user from a client ends what they hold through it, and linking them
+ * again brings none of it back: a code they took before the unlink doesn't exchange
+ * after. With the resource server and key test_provisioning made.
+ */
+static int test_unlinked_code(void) {
+    printf("\n=== A code outlives no unlink ===\n");
+
+    char json[512], rs[33], client[33], user[33], cookie[256], code[2048], redirect[256];
+    if (sscanf(g_rs_auth, "\"resource_server_id\":\"%32[0-9a-f]\"", rs) != 1) {
+        FAIL("no resource server to call as");
+    }
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"unlinking\","
+             "\"display_name\":\"Unlinking\",\"client_type\":\"public\","
+             "\"grant_type\":\"authorization_code\",\"access_token_ttl_seconds\":600,"
+             "\"issue_refresh_tokens\":true}", g_org_id);
+    if (admin_create("/api/admin/clients", json, "id", client, sizeof(client)) != 0) return 1;
+    snprintf(redirect, sizeof(redirect), "%s/callback", g_config->public_base_url);
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"redirect_uri\":\"%s\"}", client, redirect);
+    Reply r = post_json("/api/admin/client-redirect-uris", g_admin_cookie, json);
+    int uri = r.status;
+    reply_free(&r);
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"resource_server_id\":\"%s\"}", client, rs);
+    r = post_json("/api/admin/client-resource-servers", g_admin_cookie, json);
+    int linked = r.status;
+    reply_free(&r);
+    r = admin_port("POST", "/api/admin/users", NULL,
+                   "{\"username\":\"unlinked\",\"password\":\"an unlinked password\"}");
+    int made = r.status == 200 && field(&r, "user_id", user, sizeof(user)) == 0;
+    reply_free(&r);
+    if (uri != 200 || linked != 200 || !made ||
+        login("unlinked", "an unlinked password", cookie, sizeof(cookie)) != 0 ||
+        client_user("POST", client, user) != 200 ||
+        code_from(cookie, client, PKCE_CHALLENGE, code, sizeof(code)) != 0) {
+        FAIL("could not set up a client, a user linked to it, and a code (%d, %d)", uri, linked);
+    }
+
+    int off = client_user("DELETE", client, user);
+    int on = client_user("POST", client, user);
+    r = exchange_as(client, code, PKCE_VERIFIER);
+    int status = r.status;
+    reply_free(&r);
+    if (off != 200 || on != 200 || status != 400) {
+        FAIL("unlinking answered %d, linking again %d, and the code taken before then %d",
+             off, on, status);
+    }
+    printf("✓ a code taken before an unlink doesn't exchange once the user is linked again\n");
+
+    /* The console offers a client pointed at it to the admins of the client's organization.
+       To anyone else an organization has linked to it, it isn't there: a page of them would
+       hide the real console. The client's resource server stands for the console's API. */
+    char target[400], callback[256], admin_id[33];
+    str_url_encode(callback, sizeof(callback), redirect);
+    snprintf(target, sizeof(target), "/api/user/management-setups?callback_url=%s"
+             "&api_url=https%%3A%%2F%%2Fprov.example", callback);
+    r = request("GET", "/api/user/profile", g_admin_cookie, NULL, NULL, NULL);
+    int known = field(&r, "user_id", admin_id, sizeof(admin_id)) == 0;
+    reply_free(&r);
+    if (!known || client_user("POST", client, admin_id) != 200) {
+        FAIL("could not link the organization's admin to the client");
+    }
+    int offered[2];
+    for (int i = 0; i < 2; i++) {
+        r = request("GET", target, i ? g_admin_cookie : cookie, NULL, NULL, NULL);
+        offered[i] = r.status != 200 ? -r.status : strstr(r.body, client) != NULL;
+        reply_free(&r);
+    }
+    if (offered[0] != 0 || offered[1] != 1) {
+        FAIL("a console client was offered to a linked user (%d), and to a linked admin (%d)",
+             offered[0], offered[1]);
+    }
+    printf("✓ a client pointed at the console is offered to its organization's admins alone\n");
+    return 0;
+}
+
 /*
  * Provisioning an address twice makes one account, not two. With email support
  * one still pending is invited again, to the mailbox, up to five times an hour,
- * and only the newest invitation works once it's handed off. Without, it isn't:
+ * and only the newest invitation works once it's handed off; an address is mailed
+ * five an hour across accounts, and past that a new username with it makes none. Without, it isn't:
  * the link would come back to whichever resource server asked. Accepted, the
  * address is verified and finds the account without inviting it. A deactivated
  * pending account is found, and not invited. In a build without email support
@@ -4052,6 +5308,27 @@ static int test_provisioning(void) {
     int refused = r.status == 400 && strstr(r.body, "username must be text");
     reply_free(&r);
     if (!refused) FAIL("provisioning with a numeric username wasn't refused naming it");
+
+    /* 0b. An account whose invitation can't be stored isn't made: asking again would find it,
+           and only the call that makes an account gets its link */
+    char retried[33], link[64];
+    db_handle_t *conn = db_pool_get_connection();
+    if (db_execute_direct(conn, REFUSE_INSERTS(TBL_INVITATION_TOKEN)) != 0) {
+        FAIL("could not make invitations refuse");
+    }
+    r = provision("kim", "kim@example.com");
+    int unstored = r.status;
+    reply_free(&r);
+    if (db_execute_direct(conn, ALLOW_INSERTS) != 0) FAIL("could not drop the trigger");
+    r = provision("kim", "kim@example.com");
+    int again = r.status == 200 && field(&r, "user_id", retried, sizeof(retried)) == 0 &&
+                provisioned(&r, retried, 1) && invited(&r, "kim@example.com", link, sizeof(link)) == 0;
+    if (unstored != 500 || !again) {
+        FAIL("provisioning whose invitation couldn't be stored answered %d, and then %d: %s",
+             unstored, r.status, r.body);
+    }
+    reply_free(&r);
+    printf("✓ an account is made with its invitation, or not at all\n");
 
     /* 1. A new address gets an account and an invitation. The same address
           again finds that account rather than making another. With email
@@ -4100,7 +5377,9 @@ static int test_provisioning(void) {
                               "issued_at = " SECONDS_BEFORE("issued_at", "2")) != 0) {
             FAIL("could not date the earlier invitations");
         }
-        r = provision(AS("pending"), "pending@example.com");
+        /* However it's spelled, the account is found, and the link goes to its own address:
+           accepting it verifies that one, and the other spelling can be someone else's mailbox */
+        r = provision(AS("pending"), i == 4 ? "PENDING@example.com" : "pending@example.com");
         if (!provisioned(&r, user, 0) ||
             invited(&r, "pending@example.com", tokens[i], sizeof(tokens[i])) != 0) {
             FAIL("provisioning a pending address again answered %d: %s", r.status, r.body);
@@ -4123,6 +5402,30 @@ static int test_provisioning(void) {
     if (!mail_none()) FAIL("a sixth invitation in the hour was emailed");
     printf("✓ five invitations an hour, then none\n");
 
+    /* 2a. Five an hour to an address, too, whichever accounts they're for: a new
+           username with it makes an account of its own, which is mailed while the
+           address has had fewer, and past that the request answers 429 and makes none */
+    for (int i = 1; i <= 6; i++) {
+        char name[16], token[64];
+        snprintf(name, sizeof(name), "flood%d", i);
+        r = provision(name, "flood@example.com");
+        int status = r.status;
+        int mailed = status == 200 && strstr(r.body, "\"created\":true") &&
+                     invited(&r, "flood@example.com", token, sizeof(token)) == 0;
+        reply_free(&r);
+        if (i <= 5 ? !mailed : status != 429) {
+            FAIL("a new username with an address mailed %d times in the hour answered %d",
+                 i - 1, status);
+        }
+    }
+    char lookup[sizeof(g_rs_auth) + 32];
+    snprintf(lookup, sizeof(lookup), "{%s,\"username\":\"flood6\"}", g_rs_auth);
+    r = post_json("/api/rs/users/lookup", NULL, lookup);
+    int found = r.status;
+    reply_free(&r);
+    if (found != 404 || !mail_none()) FAIL("a refused provisioning made an account, or mailed");
+    printf("✓ five invitations an hour to an address, across accounts; then 429, and no account\n");
+
     /* A hand-off that fails (here, mail that can't be rendered) sends nothing,
        says so, and leaves the link the user already has working */
     char first[64];
@@ -4143,19 +5446,45 @@ static int test_provisioning(void) {
     printf("✓ a failed hand-off says so, and the link the user has still works\n");
 #endif
 
-    /* 3. Accepted, the address is verified, and finds the account without
-          inviting it. The account has no username: it signs in by the address,
-          with or without email support */
+    /* 3. Accepted, an invitation that went to the mailbox verifies the address, which
+          then finds the account without inviting it, and signs in. One handed back to
+          the resource server proved nothing about the mailbox, so it verifies nothing:
+          the address stays unverified, another account's claim to it stays, and the
+          account signs in by its username. */
     char accepted[33], token[64], cookie[256];
+#ifndef EMAIL_SUPPORT
+    char claimant[33], claimant_json[64];
+    r = admin_port("POST", "/api/admin/users", NULL,
+                   "{\"username\":\"claimant\",\"email\":\"accepted@example.com\","
+                   "\"password\":\"claimant password\"}");
+    int claimed = r.status == 200 && field(&r, "user_id", claimant, sizeof(claimant)) == 0;
+    reply_free(&r);
+    if (!claimed) FAIL("could not give another account the address");
+#endif
     r = provision(AS("accepted"), "accepted@example.com");
     if (r.status != 200 || field(&r, "user_id", accepted, sizeof(accepted)) != 0 ||
         invited(&r, "accepted@example.com", token, sizeof(token)) != 0) {
         FAIL("provisioning a new address answered %d", r.status);
     }
     reply_free(&r);
+    /* A reset link outstanding when the invitation is accepted, as someone else could
+       have kept: it can't set another password over the one the invitation sets */
+    char kept_hash[SHA256_HEX_LENGTH], kept_sql[512];
+    if (crypto_sha256_hex("accepted-reset", 14, kept_hash, sizeof(kept_hash)) != 0) FAIL("sha256");
+    snprintf(kept_sql, sizeof(kept_sql),
+             "INSERT INTO " TBL_PASSWORD_RESET_TOKEN " (id, user_account_pin, token, issued_at, "
+             "expected_expiry) SELECT " NEW_ID ", pin, '%s', " NOW ", " INTERVAL_SECONDS("3600") " "
+             "FROM " TBL_USER_ACCOUNT " WHERE id = " ID_FROM_HEX("%s"), kept_hash, accepted);
+    if (db_execute_direct(db_pool_get_connection(), kept_sql) != 0) FAIL("could not plant a reset link");
     if (user_consume_invitation_token(db_pool_get_connection(), token, "an accepted password") != 0) {
         FAIL("a fresh invitation was refused");
     }
+    if (user_consume_password_reset_token(db_pool_get_connection(), "accepted-reset",
+                                          "a kept link's password") != 1) {
+        FAIL("a reset link outstanding when the invitation was accepted can still set a password");
+    }
+    printf("✓ accepting an invitation voids the account's reset links from before it\n");
+#ifdef EMAIL_SUPPORT
     r = provision(NULL, "accepted@example.com");
     if (!provisioned(&r, accepted, 0) || strstr(r.body, "\"invitation\"") ||
         !strstr(r.body, "\"is_verified\":true")) {
@@ -4168,6 +5497,24 @@ static int test_provisioning(void) {
         FAIL("an account provisioned by address can't sign in by it, or signs in with anything");
     }
     printf("✓ a verified address signs in, and finds its account alone\n");
+#else
+    r = provision(NULL, "accepted@example.com");
+    int unverified = r.status == 400;
+    reply_free(&r);
+    snprintf(claimant_json, sizeof(claimant_json), "{\"user_id\":\"%s\"}", claimant);
+    r = admin_port("GET", "/api/admin/users/emails", NULL, claimant_json);
+    int kept = r.status == 200 && strstr(r.body, "accepted@example.com") != NULL;
+    reply_free(&r);
+    if (!unverified || !kept) {
+        FAIL("a handed-back invitation, accepted, verified the address (%d), or another "
+             "account lost its claim to it (%d)", !unverified, !kept);
+    }
+    if (login("accepted@example.com", "an accepted password", cookie, sizeof(cookie)) == 0 ||
+        login("accepted", "an accepted password", cookie, sizeof(cookie)) != 0) {
+        FAIL("the account signs in by an address it never proved, or not by its username");
+    }
+    printf("✓ a handed-back invitation, accepted, verifies nothing, and another account's claim stays\n");
+#endif
 
     /* 4. Deactivated while pending: found, inactive, and not invited */
     char banned[33];
@@ -4244,6 +5591,411 @@ static int test_provisioning(void) {
              new_refused, add_refused);
     }
     printf("✓ an address stored before the pattern still finds its account; new ones must match\n");
+
+    return 0;
+}
+
+/* ============================================================================
+ * Refusals
+ * ============================================================================ */
+
+/* An account of this name, its password "<name> password", signed in: its ID and cookie */
+static int make_user(const char *name, char *user_id, char *cookie, size_t size) {
+    char json[160], password[64];
+    snprintf(password, sizeof(password), "%s password", name);
+    snprintf(json, sizeof(json), "{\"username\":\"%s\",\"password\":\"%s\"}", name, password);
+    Reply r = admin_port("POST", "/api/admin/users", NULL, json);
+    int made = r.status == 200 && field(&r, "user_id", user_id, 33) == 0;
+    reply_free(&r);
+    return made ? login(name, password, cookie, size) : -1;
+}
+
+/* A refusal, and the same request once it has what it lacked, so it can't have been
+   refused for another reason */
+static int told_apart(const char *what, int refused, int allowed) {
+    if (!refused) {
+        printf("✗ %s was let through\n", what);
+    } else if (!allowed) {
+        printf("✗ %s was refused, and so was the request beside it that should work\n", what);
+    }
+    return refused && allowed;
+}
+
+/*
+ * The checks no flow above meets: those sign in as the bootstrap admin, through the
+ * console's client, which is public, universal and asks for no MFA. Here a confidential
+ * client that needs a link, a user it's linked to and one it isn't, and another
+ * organization's admin. With the resource server and key test_provisioning made.
+ */
+static int test_refusals(void) {
+    printf("\n=== Refusals ===\n");
+
+    db_handle_t *db = db_pool_get_connection();
+    char json[768], client[33], key[33], secret[128], member_id[33], other_id[33];
+    char rs[33], rs_key[33], rs_secret[128];
+    char member[256], stranger[256], rival[256], another[256];
+    char C[24], U[24], R[24];  /* the client's, the member's and the resource server's pins */
+    if (sscanf(g_rs_auth, "\"resource_server_id\":\"%32[0-9a-f]\",\"resource_server_key_id\":"
+               "\"%32[0-9a-f]\",\"resource_server_secret\":\"%127[^\"]\"", rs, rs_key, rs_secret) != 3) {
+        FAIL("no resource server to call as");
+    }
+    if (make_user("member", member_id, member, sizeof(member)) != 0 ||
+        make_user("stranger", other_id, stranger, sizeof(stranger)) != 0 ||
+        make_user("rival", other_id, rival, sizeof(rival)) != 0 ||
+        post_status("/api/admin/organizations",
+                    "{\"code_name\":\"rivals\",\"display_name\":\"Rivals\"}") != 200 ||
+        post_status("/api/admin/org-admins",
+                    "{\"username\":\"rival\",\"org_code_name\":\"rivals\"}") != 200) {
+        FAIL("could not make the users, or the second organization");
+    }
+    snprintf(json, sizeof(json), "{\"organization_id\":\"%s\",\"code_name\":\"vault\","
+             "\"display_name\":\"Vault\",\"client_type\":\"confidential\","
+             "\"grant_type\":\"authorization_code\",\"access_token_ttl_seconds\":600,"
+             "\"issue_refresh_tokens\":true}", g_org_id);
+    if (admin_create("/api/admin/clients", json, "id", client, sizeof(client)) != 0) return 1;
+    char uris[2][320];
+    snprintf(uris[0], sizeof(uris[0]), "%s/callback", g_config->public_base_url);
+    snprintf(uris[1], sizeof(uris[1]), "https://vault.example/callback");
+    for (int i = 0; i < 3; i++) {
+        if (i < 2) {
+            snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"redirect_uri\":\"%s\"}", client, uris[i]);
+        } else {
+            snprintf(json, sizeof(json), "{\"client_id\":\"%s\",\"resource_server_id\":\"%s\"}", client, rs);
+        }
+        Reply set = post_json(i < 2 ? "/api/admin/client-redirect-uris"
+                                    : "/api/admin/client-resource-servers", g_admin_cookie, json);
+        int status = set.status;
+        reply_free(&set);
+        if (status != 200) FAIL("setting up the client answered %d", status);
+    }
+    snprintf(json, sizeof(json), "{\"client_id\":\"%s\"}", client);
+    Reply r = post_json("/api/admin/client-keys", g_admin_cookie, json);
+    int keyed = field(&r, "key_id", key, sizeof(key)) == 0 &&
+                field(&r, "secret", secret, sizeof(secret)) == 0;
+    reply_free(&r);
+    char sql[256];
+    snprintf(sql, sizeof(sql), "SELECT pin FROM " TBL_USER_ACCOUNT " WHERE id = " ID_FROM_HEX("%s"),
+             member_id);
+    int pinned = query_text(sql, U, sizeof(U)) == 0 &&
+                 query_text("SELECT pin FROM " TBL_CLIENT " WHERE code_name = 'vault'", C, sizeof(C)) == 0;
+    snprintf(sql, sizeof(sql), "SELECT pin FROM " TBL_RESOURCE_SERVER " WHERE id = " ID_FROM_HEX("%s"), rs);
+    pinned = pinned && query_text(sql, R, sizeof(R)) == 0;
+    if (!keyed || !pinned || client_user("POST", client, member_id) != 200) {
+        FAIL("could not make the client's key, or link its user");
+    }
+
+    /* 1. /authorize: the user's link to the client, MFA by the user's choice or by the
+          client's alone, and the client's limit on a session's age */
+    char code[2048];
+    int refused = code_from(stranger, client, PKCE_CHALLENGE, code, sizeof(code)) != 0;
+    int allowed = code_from(member, client, PKCE_CHALLENGE, code, sizeof(code)) == 0;
+    if (!told_apart("a user the client isn't linked to", refused, allowed)) return 1;
+    for (int i = 0; i < 2; i++) {
+        /* A user requires MFA only once enrolled, which a check on the row holds to */
+        const char *asks = i ? "UPDATE " TBL_CLIENT " SET require_mfa = %s WHERE pin = %s"
+                             : "UPDATE " TBL_USER_ACCOUNT " SET has_mfa = " BOOL_TRUE ", "
+                               "require_mfa = %s WHERE pin = %s";
+        const char *pin = i ? C : U;
+        int set = db_execute_trusted(db, asks, BOOL_TRUE, pin);
+        refused = code_from(member, client, PKCE_CHALLENGE, code, sizeof(code)) != 0;
+        set |= db_execute_trusted(db, "UPDATE " TBL_BROWSER " SET mfa_completed = " BOOL_TRUE " "
+                                      "WHERE user_account_pin = %s", U);
+        allowed = code_from(member, client, PKCE_CHALLENGE, code, sizeof(code)) == 0;
+        set |= db_execute_trusted(db, "UPDATE " TBL_BROWSER " SET mfa_completed = " BOOL_FALSE " "
+                                      "WHERE user_account_pin = %s", U);
+        set |= db_execute_trusted(db, asks, BOOL_FALSE, pin);
+        if (set != 0) FAIL("could not require MFA");
+        if (!told_apart(i ? "a password alone, where the client requires MFA"
+                          : "a password alone, for a user who requires MFA", refused, allowed)) return 1;
+    }
+    int aged = db_execute_trusted(db, "UPDATE " TBL_CLIENT " SET maximum_session_seconds = 60 "
+                                      "WHERE pin = %s", C);
+    aged |= db_execute_trusted(db, "UPDATE " TBL_BROWSER " SET started_at = " SECONDS_AGO("120") " "
+                                   "WHERE user_account_pin = %s", U);
+    refused = code_from(member, client, PKCE_CHALLENGE, code, sizeof(code)) != 0;
+    aged |= db_execute_trusted(db, "UPDATE " TBL_BROWSER " SET started_at = " NOW " "
+                                   "WHERE user_account_pin = %s", U);
+    allowed = code_from(member, client, PKCE_CHALLENGE, code, sizeof(code)) == 0;
+    aged |= db_execute_trusted(db, "UPDATE " TBL_CLIENT " SET maximum_session_seconds = NULL "
+                                   "WHERE pin = %s", C);
+    if (aged != 0) FAIL("could not age the session");
+    if (!told_apart("a session older than the client takes", refused, allowed)) return 1;
+    printf("✓ /authorize wants the user's link, MFA where either asks for it, and a session "
+           "young enough\n");
+
+    /* 2. /token: the redirect URI the code went to, the client's own key at a refresh as at
+          the exchange, and a key no older than the client allows */
+    char form[4096], credentials[256], access[2048], rt[256];
+    snprintf(credentials, sizeof(credentials), "client_id=%s&client_key_id=%s&client_secret=%s",
+             client, key, secret);
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&%s&code_verifier=" PKCE_VERIFIER
+             "&redirect_uri=https%%3A%%2F%%2Fvault.example%%2Fcallback", code, credentials);
+    refused = token_form("/token", form, NULL, 0) == 400;
+    snprintf(form, sizeof(form), "grant_type=authorization_code&code=%s&%s&code_verifier=" PKCE_VERIFIER
+             "&redirect_uri=%s", code, credentials, g_redirect_enc);
+    r = post_form("/token", form);
+    allowed = r.status == 200 && field(&r, "refresh_token", rt, sizeof(rt)) == 0;
+    reply_free(&r);
+    if (!told_apart("a code presented with another redirect URI", refused, allowed)) return 1;
+    for (int i = 0; i < 2; i++) {
+        int dated = 0;
+        if (i == 0) {
+            snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&client_id=%s",
+                     rt, client);
+        } else {
+            dated = db_execute_trusted(db, "UPDATE " TBL_CLIENT " SET secret_rotation_seconds = 3600 "
+                                           "WHERE pin = %s", C);
+            dated |= db_execute_trusted(db, "UPDATE " TBL_CLIENT_KEY " SET generated_at = "
+                                            SECONDS_AGO("7200") " WHERE client_pin = %s", C);
+            snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&%s", rt, credentials);
+        }
+        refused = token_form("/token", form, NULL, 0) == 401;
+        if (i == 1) {
+            dated |= db_execute_trusted(db, "UPDATE " TBL_CLIENT_KEY " SET generated_at = " NOW " "
+                                            "WHERE client_pin = %s", C);
+        }
+        snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&%s", rt, credentials);
+        r = post_form("/token", form);
+        allowed = r.status == 200 && field(&r, "refresh_token", rt, sizeof(rt)) == 0 &&
+                  field(&r, "access_token", access, sizeof(access)) == 0;
+        reply_free(&r);
+        if (dated != 0) FAIL("could not age the client's key");
+        if (!told_apart(i ? "a client key older than its client allows"
+                          : "a confidential client without its secret", refused, allowed)) return 1;
+    }
+    printf("✓ /token wants the code's redirect URI, and a confidential client's key, not aged out\n");
+
+    /* 3. What a live access token rests on, each taken away and given back: /introspect and
+          /userinfo both read it at every use. And what else each stops: c a code, r a
+          refresh, l the resource server's own calls. */
+    static const char *const stops[8] = { "cr", "cr", "crl", "rl", "cr", "r", "r", "" };
+    char fits[8][2][256];
+    static const char *const without[8] = {
+        "a deactivated client's token", "a deactivated user's token",
+        "a deactivated organization's token", "a deactivated resource server's token",
+        "an unlinked user's token", "a token for a resource server its client was unlinked from",
+        "a token of a grant whose first refresh token is revoked", "an expired token",
+    };
+    for (int on = 0; on < 2; on++) {
+        const char *flag = on ? BOOL_TRUE : BOOL_FALSE;
+        snprintf(fits[0][on], 256, "UPDATE " TBL_CLIENT " SET is_active = %s WHERE pin = %s", flag, C);
+        snprintf(fits[1][on], 256, "UPDATE " TBL_USER_ACCOUNT " SET is_active = %s WHERE pin = %s", flag, U);
+        snprintf(fits[2][on], 256, "UPDATE " TBL_ORGANIZATION " SET is_active = %s "
+                 "WHERE code_name = 'system'", flag);
+        snprintf(fits[3][on], 256, "UPDATE " TBL_RESOURCE_SERVER " SET is_active = %s WHERE pin = %s", flag, R);
+        snprintf(fits[4][on], 256, on ? "INSERT INTO " TBL_CLIENT_USER " (client_pin, user_account_pin) "
+                 "VALUES (%s, %s)" : "DELETE FROM " TBL_CLIENT_USER " WHERE client_pin = %s "
+                 "AND user_account_pin = %s", C, U);
+        snprintf(fits[5][on], 256, on ? "INSERT INTO " TBL_CLIENT_RESOURCE_SERVER
+                 " (organization_pin, client_pin, resource_server_pin) SELECT organization_pin, %s, pin "
+                 "FROM " TBL_RESOURCE_SERVER " WHERE pin = %s" : "DELETE FROM "
+                 TBL_CLIENT_RESOURCE_SERVER " WHERE client_pin = %s AND resource_server_pin = %s", C, R);
+        snprintf(fits[6][on], 256, "UPDATE " TBL_REFRESH_TOKEN " SET is_revoked = %s WHERE client_pin = %s "
+                 "AND origin_refresh_token_id IS NULL", on ? BOOL_FALSE : BOOL_TRUE, C);
+        snprintf(fits[7][on], 256, "UPDATE " TBL_ACCESS_TOKEN " SET expected_expiry = %s WHERE client_pin = %s",
+                 on ? INTERVAL_SECONDS("600") : SECONDS_AGO("1"), C);
+    }
+    for (int i = 0; i < 8; i++) {
+        int seen[2], answered[2];
+        char got[2][4] = { "", "" };
+        for (int on = 0; on < 2; on++) {
+            if (db_execute_direct(db, fits[i][on]) != 0) FAIL("could not make %s", without[i]);
+            seen[on] = introspect_active(access, rs, rs_key, rs_secret);
+            answered[on] = userinfo_status(access);
+            if (code_from(member, client, PKCE_CHALLENGE, code, sizeof(code)) == 0) strcat(got[on], "c");
+            snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&%s", rt, credentials);
+            r = post_form("/token", form);
+            if (r.status == 200 && field(&r, "refresh_token", rt, sizeof(rt)) == 0) strcat(got[on], "r");
+            reply_free(&r);
+            snprintf(json, sizeof(json), "{%s,\"username\":\"member\"}", g_rs_auth);
+            r = post_json("/api/rs/users/lookup", NULL, json);
+            if (r.status == 200) strcat(got[on], "l");
+            reply_free(&r);
+        }
+        if (!told_apart(without[i], seen[0] != 1 && answered[0] == 401 && !strpbrk(got[0], stops[i]),
+                        seen[1] == 1 && answered[1] == 200 && strcmp(got[1], "crl") == 0)) return 1;
+    }
+    printf("✓ an access token ends with its client, user, organization, resource server, either "
+           "link, its grant, or its time, and so do new ones\n");
+
+    /* 4. /revoke takes a client's own tokens alone: another's stay as they were */
+    snprintf(form, sizeof(form), "token=%s&client_id=%s", access, g_ui_client);
+    int answered = token_form("/revoke", form, NULL, 0);
+    refused = answered == 200 && userinfo_status(access) == 200;
+    snprintf(form, sizeof(form), "token=%s&%s", access, credentials);
+    allowed = token_form("/revoke", form, NULL, 0) == 200 && userinfo_status(access) == 401;
+    if (!told_apart("another client's revocation of a token", refused, allowed)) return 1;
+    printf("✓ a client revokes its own tokens alone\n");
+
+    /* 5. An address is good for signing in, for a reset link, or for an app to be told,
+          once verified */
+    r = post_json("/api/user/emails", member, "{\"email\":\"member@example.com\"}");
+    int added = r.status;
+    reply_free(&r);
+    if (added != 200) FAIL("adding an address answered %d", added);
+    refused = login("member@example.com", "member password", another, sizeof(another)) != 0;
+#ifdef EMAIL_SUPPORT
+    char token[128], bearer[2200];
+    r = post_json("/request-password-reset", NULL, "{\"email\":\"member@example.com\"}");
+    refused = refused && r.status == 200 && mail_none();
+    reply_free(&r);
+    /* Nor does /userinfo give it to an app, which would take it for the user's */
+    r = post_json("/api/user/emails/set-primary", member, "{\"email\":\"member@example.com\"}");
+    int primary = r.status;
+    reply_free(&r);
+    snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&%s", rt, credentials);
+    r = post_form("/token", form);
+    if (primary != 200 || field(&r, "access_token", access, sizeof(access)) != 0) {
+        FAIL("making the address primary answered %d, and a refresh %d", primary, r.status);
+    }
+    reply_free(&r);
+    snprintf(bearer, sizeof(bearer), "Authorization: Bearer %s\r\n", access);
+    r = request("GET", "/userinfo", NULL, bearer, NULL, NULL);
+    refused = refused && r.status == 200 && !strstr(r.body, "email");
+    reply_free(&r);
+#endif
+    if (db_execute_trusted(db, "UPDATE " TBL_USER_EMAIL " SET is_verified = " BOOL_TRUE ", "
+                               "verified_at = " NOW " WHERE user_account_pin = %s", U) != 0) {
+        FAIL("could not verify the address");
+    }
+    allowed = login("member@example.com", "member password", another, sizeof(another)) == 0;
+#ifdef EMAIL_SUPPORT
+    r = post_json("/request-password-reset", NULL, "{\"email\":\"member@example.com\"}");
+    allowed = allowed && r.status == 200 &&
+              mail_token("member@example.com", token, sizeof(token)) == 0;
+    reply_free(&r);
+    r = request("GET", "/userinfo", NULL, bearer, NULL, NULL);
+    allowed = allowed && strstr(r.body, "\"email\":\"member@example.com\",\"email_verified\":true");
+    reply_free(&r);
+#endif
+    if (!told_apart("an address nobody verified", refused, allowed)) return 1;
+    printf("✓ an unverified address signs no one in, and gets no reset link\n");
+
+    /* 5a. A new password wants the current one: a session someone left open isn't enough. Nor
+           is a link past its time. */
+    r = post_json("/api/user/password", member, "{\"current_password\":\"not the password\","
+                                                "\"new_password\":\"member password\"}");
+    refused = r.status == 401;
+    reply_free(&r);
+    r = post_json("/api/user/password", member, "{\"current_password\":\"member password\","
+                                                "\"new_password\":\"member password\"}");
+    allowed = r.status == 200;
+    reply_free(&r);
+    if (!told_apart("a password change without the current one", refused, allowed)) return 1;
+#ifdef EMAIL_SUPPORT
+    /* The change voided the link above, so this is another */
+    r = post_json("/request-password-reset", NULL, "{\"email\":\"member@example.com\"}");
+    reply_free(&r);
+    if (mail_token("member@example.com", token, sizeof(token)) != 0) FAIL("no reset link to age");
+    snprintf(form, sizeof(form), "token=%s&password=member+password", token);
+    for (int on = 0; on < 2; on++) {
+        if (db_execute_trusted(db, "UPDATE " TBL_PASSWORD_RESET_TOKEN " SET expected_expiry = %s "
+                                   "WHERE user_account_pin = %s",
+                               on ? INTERVAL_SECONDS("600") : SECONDS_AGO("60"), U) != 0) {
+            FAIL("could not date the reset link");
+        }
+        r = post_form("/reset-password", form);
+        *(on ? &allowed : &refused) = r.status == (on ? 200 : 400);
+        reply_free(&r);
+    }
+    if (!told_apart("a reset link past its time", refused, allowed)) return 1;
+#endif
+    printf("✓ a new password wants the current one, or a link in time\n");
+
+    /* 5b. Twenty addresses to an account: nothing takes an unverified one away but its user */
+    int held = 1;
+    for (added = 200; added == 200 && held < 30; ) {
+        snprintf(json, sizeof(json), "{\"email\":\"member%d@example.com\"}", held);
+        r = post_json("/api/user/emails", member, json);
+        added = r.status;
+        reply_free(&r);
+        if (added == 200) held++;
+    }
+    if (added != 409 || held != 20) FAIL("an account took %d addresses, then answered %d", held, added);
+    printf("✓ an account takes twenty addresses, and no more\n");
+
+#ifdef EMAIL_SUPPORT
+    /* 6. Sign-in links: for an account that has them on */
+    int mailed[2];
+    for (int on = 0; on < 2; on++) {
+        if (db_execute_trusted(db, "UPDATE " TBL_USER_ACCOUNT " SET allow_passwordless_login = %s "
+                                   "WHERE pin = %s", on ? BOOL_TRUE : BOOL_FALSE, U) != 0) {
+            FAIL("could not switch sign-in links");
+        }
+        r = post_json("/request-passwordless-login", NULL, "{\"email\":\"member@example.com\"}");
+        reply_free(&r);
+        mailed[on] = on ? mail_token("member@example.com", token, sizeof(token)) == 0 : !mail_none();
+    }
+    if (!told_apart("a sign-in link for an account that has them off", !mailed[0], mailed[1])) return 1;
+
+    /* One's form posted from another site is login CSRF, the attacker's own link signing
+       this browser in as them; and one past its time is no link */
+    char link_hash[SHA256_HEX_LENGTH];
+    if (crypto_sha256_hex("another-site", 12, link_hash, sizeof(link_hash)) != 0 ||
+        db_execute_trusted(db, "INSERT INTO " TBL_PASSWORDLESS_LOGIN_TOKEN " (id, user_account_pin, "
+                               "token, email_address, issued_at, expected_expiry) VALUES (" NEW_ID
+                               ", %s, '%s', 'member@example.com', " NOW ", " INTERVAL_SECONDS("600") ")",
+                               U, link_hash) != 0) {
+        FAIL("could not plant a sign-in link");
+    }
+    r = request("POST", "/passwordless-login", NULL,
+                "Sec-Fetch-Site: cross-site\r\nOrigin: https://evil.example\r\n",
+                "application/x-www-form-urlencoded", "token=another-site");
+    refused = r.status == 403 && !r.cookie;
+    reply_free(&r);
+    int late = 0;
+    for (int on = 0; on < 2; on++) {
+        if (db_execute_trusted(db, "UPDATE " TBL_PASSWORDLESS_LOGIN_TOKEN " SET expected_expiry = %s "
+                                   "WHERE token = '%s'",
+                               on ? INTERVAL_SECONDS("600") : SECONDS_AGO("60"), link_hash) != 0) {
+            FAIL("could not date the sign-in link");
+        }
+        r = post_form("/passwordless-login", "token=another-site");
+        *(on ? &allowed : &late) = on ? r.status == 200 && r.cookie : r.status == 400 && !r.cookie;
+        reply_free(&r);
+    }
+    if (!told_apart("a sign-in link's form, from another site", refused, allowed) ||
+        !told_apart("a sign-in link past its time", late, allowed)) return 1;
+    printf("✓ a sign-in link is for an account that has them on, in time, and from its own form\n");
+#endif
+
+    /* 7. Provisioning needs the resource server's switch */
+    snprintf(json, sizeof(json), "{%s,\"username\":\"member\"}", g_rs_auth);
+    int looked[2];
+    for (int on = 0; on < 2; on++) {
+        if (db_execute_trusted(db, "UPDATE " TBL_RESOURCE_SERVER " SET allow_user_provisioning = %s "
+                                   "WHERE pin = %s", on ? BOOL_TRUE : BOOL_FALSE, R) != 0) {
+            FAIL("could not switch provisioning");
+        }
+        r = post_json("/api/rs/users/lookup", NULL, json);
+        looked[on] = r.status;
+        reply_free(&r);
+    }
+    if (!told_apart("a resource server that may not provision", looked[0] == 403, looked[1] == 200)) return 1;
+    printf("✓ provisioning needs its switch on\n");
+
+    /* 8. An organization's keys are its own admins' to revoke */
+    const char *const kinds[2][2] = { { "client-keys", key }, { "resource-server-keys", rs_key } };
+    for (int i = 0; i < 2; i++) {
+        char target[96];
+        snprintf(target, sizeof(target), "/api/admin/%s?id=%s", kinds[i][0], kinds[i][1]);
+        r = request("DELETE", target, rival, NULL, NULL, NULL);
+        refused = r.status == 404;
+        reply_free(&r);
+        r = request("DELETE", target, g_admin_cookie, NULL, NULL, NULL);
+        allowed = r.status == 200;
+        reply_free(&r);
+        if (!told_apart(i ? "another organization's admin, revoking a resource server's key"
+                          : "another organization's admin, revoking a client's key", refused, allowed)) return 1;
+        /* Revoked, it opens nothing: it did in 3 */
+        snprintf(form, sizeof(form), "grant_type=refresh_token&refresh_token=%s&%s", rt, credentials);
+        snprintf(json, sizeof(json), "{%s,\"username\":\"member\"}", g_rs_auth);
+        r = i ? post_json("/api/rs/users/lookup", NULL, json) : post_form("/token", form);
+        int opened = r.status;
+        reply_free(&r);
+        if (opened != 401) FAIL("a revoked key of %s answered %d", kinds[i][0], opened);
+    }
+    printf("✓ another organization's admin can't revoke its keys, and a revoked one opens nothing\n");
 
     return 0;
 }
@@ -4329,13 +6081,14 @@ int main(void) {
     g_router = router_create();
     register_routes(g_router);
 
-    int failed = setup() || test_logout() || test_authorization_code_flow() ||
+    int failed = setup() || test_page_files() || test_logout() || test_authorization_code_flow() ||
                  test_redirect_uris() || test_issuer() ||
                  test_client_credentials() || test_field_kinds() ||
                  test_active_clashes() ||
                  test_mfa_gates() || test_mfa_daily_cap() ||
                  test_localhost_only() || test_admin_socket_caller() ||
-                 test_account_recovery() || test_usernames() || test_failed_bootstrap() ||
+                 test_account_recovery() || test_operator_org_control() ||
+                 test_usernames() || test_failed_bootstrap() ||
                  test_database_failures() || test_failed_first_confirm() ||
                  test_failed_mfa_completion() ||
                  test_operator_addresses() ||
@@ -4345,7 +6098,7 @@ int main(void) {
 #ifdef EMAIL_SUPPORT
                  test_email_links() ||
 #endif
-                 test_provisioning();
+                 test_provisioning() || test_unlinked_code() || test_refusals();
 
     router_destroy(g_router);
     db_pool_shutdown();

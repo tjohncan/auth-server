@@ -12,7 +12,11 @@ server {
         root /var/www/certbot;
     }
 
+    # Compose asks here whether nginx is up. The one location on this port that reaches the
+    # server, with the general limits the rest has on 443.
     location /health {
+        limit_req zone=auth_limit burst=100 nodelay;
+        limit_conn conn_limit 50;
         proxy_pass http://auth_backend/health;
         proxy_http_version 1.0;
     }
@@ -42,24 +46,50 @@ server {
     # there's nothing to staple, and nginx would only warn about it.
 
     # Security headers (repeated from nginx.conf http block — server-level
-    # add_header directives override http-level ones, so we must be explicit)
+    # add_header directives override http-level ones, so we must be explicit).
+    # X-Content-Type-Options, X-Frame-Options and the Content-Security-Policy come
+    # from the auth server itself, on every response it makes.
     add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
-    add_header X-Frame-Options "SAMEORIGIN" always;
-    add_header X-Content-Type-Options "nosniff" always;
     add_header X-XSS-Protection "0" always;
-    add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'self'; manifest-src 'self'; base-uri 'self';" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
     add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
 
     client_max_body_size 1m;
 
-    # Rate limiting (10 req/s per IP, burst of 20)
-    limit_req zone=auth_limit burst=20 nodelay;
-    limit_conn conn_limit 10;
+    # How every location here hands its request to the auth server; each adds its
+    # proxy_pass and any limits of its own. A location with a proxy_set_header of its own
+    # would lose all four of these headers, so none has one.
+    proxy_http_version 1.0;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_connect_timeout 30s;
+    proxy_send_timeout 30s;
+    proxy_read_timeout 30s;
+    proxy_buffering on;
+    # Holds the server's whole header block. The longest the server sends, a redirect from
+    # /authorize with the longest redirect_uri, scope and state it takes, comes to about
+    # 5.5 KB; at 4k nginx would answer it with a 502.
+    proxy_buffer_size 8k;
+    proxy_buffers 8 4k;
+
+    # Rate limiting (10 req/s per IP, burst of 100: see nginx.conf)
+    limit_req zone=auth_limit burst=100 nodelay;
+    limit_conn conn_limit 50;
 
     location /health {
         proxy_pass http://auth_backend/health;
-        proxy_http_version 1.0;
+    }
+
+    # The pages' own files: wide limits of their own, so that a page's two dozen don't use
+    # up the general ones for everyone behind the same address (see nginx.conf). A limit_req
+    # or limit_conn in a location REPLACES the server-level one, so these count against
+    # static_limit and static_conn alone.
+    location ~ ^/(css|js|library|favicon)/|^/favicon\.ico$ {
+        limit_req zone=static_limit burst=200 nodelay;
+        limit_conn static_conn 100;
+        proxy_pass http://auth_backend;
     }
 
     # Credential submission — strict per-IP limit (see nginx.conf for the reasoning).
@@ -76,20 +106,9 @@ server {
     # page, and counting page views against the password-guessing budget would lock out
     # everyone behind a shared IP while doing nothing to an attacker who only POSTs.
     location = /login {
-        limit_req zone=auth_limit burst=20 nodelay;
+        limit_req zone=auth_limit burst=100 nodelay;
         limit_req zone=login_limit burst=10 nodelay;
-        proxy_http_version 1.0;
         proxy_pass http://auth_backend;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_connect_timeout 30s;
-        proxy_send_timeout 30s;
-        proxy_read_timeout 30s;
-        proxy_buffering on;
-        proxy_buffer_size 4k;
-        proxy_buffers 8 4k;
     }
 
     # Recovery codes: the same strict per-IP limit as /login, and the same budget (one
@@ -97,54 +116,71 @@ server {
     # (README.md, "Rate limiting is the edge's job"): a code is 80 random bits, and a
     # per-user limit would let whoever holds the password lock the user out of recovery.
     location = /api/user/mfa/recover {
-        limit_req zone=auth_limit burst=20 nodelay;
+        limit_req zone=auth_limit burst=100 nodelay;
         limit_req zone=login_limit burst=10 nodelay;
-        proxy_http_version 1.0;
         proxy_pass http://auth_backend;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_connect_timeout 30s;
-        proxy_send_timeout 30s;
-        proxy_read_timeout 30s;
-        proxy_buffering on;
-        proxy_buffer_size 4k;
-        proxy_buffers 8 4k;
+    }
+
+    # Password change: it checks the current password on every call, so a stolen session
+    # could guess the account's password here, and with new_password set to the guess, a
+    # right one changes nothing the owner would notice. The same limit and budget as /login.
+    location = /api/user/password {
+        limit_req zone=auth_limit burst=100 nodelay;
+        limit_req zone=login_limit burst=10 nodelay;
+        proxy_pass http://auth_backend;
+    }
+
+    # A reset link or a sign-in link asked for: each mails someone, and takes a little longer
+    # for an address with an account than for one without (README.md, "Deliberate
+    # Tradeoffs"). The same limit and budget as /login keep one source from asking about a
+    # list of addresses.
+    location = /request-password-reset {
+        limit_req zone=auth_limit burst=100 nodelay;
+        limit_req zone=login_limit burst=10 nodelay;
+        proxy_pass http://auth_backend;
+    }
+    location = /request-passwordless-login {
+        limit_req zone=auth_limit burst=100 nodelay;
+        limit_req zone=login_limit burst=10 nodelay;
+        proxy_pass http://auth_backend;
+    }
+
+    # An address added to an account: the answer says whether another account has verified it
+    # (README.md, "Deliberate Tradeoffs"). The same limit and budget, on POST alone: the
+    # path also lists a user's addresses and removes one.
+    location = /api/user/emails {
+        limit_req zone=auth_limit burst=100 nodelay;
+        limit_req zone=login_limit burst=10 nodelay;
+        proxy_pass http://auth_backend;
+    }
+
+    # A new username asked for: the answer says whether another account has it (README.md,
+    # "Deliberate Tradeoffs"). The same limit and budget.
+    location = /api/user/username {
+        limit_req zone=auth_limit burst=100 nodelay;
+        limit_req zone=login_limit burst=10 nodelay;
+        proxy_pass http://auth_backend;
+    }
+
+    # Token checks by resource servers, each one address asking for all its users: wide
+    # limits of its own in place of the general ones, on requests in progress too, or a burst
+    # would stop at the general 50 (see nginx.conf).
+    location = /introspect {
+        limit_req zone=introspect_limit burst=400 nodelay;
+        limit_conn introspect_conn 400;
+        proxy_pass http://auth_backend;
     }
 
     # Token revocation — public clients may revoke with client_id alone, so this is an
     # unauthenticated write path. Harmless (you need the token itself to revoke it), but
     # rate-limited so it cannot be hammered. See nginx.conf.
     location = /revoke {
-        limit_req zone=auth_limit burst=20 nodelay;
+        limit_req zone=auth_limit burst=100 nodelay;
         limit_req zone=revoke_limit burst=10 nodelay;
-        proxy_http_version 1.0;
         proxy_pass http://auth_backend;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_connect_timeout 30s;
-        proxy_send_timeout 30s;
-        proxy_read_timeout 30s;
-        proxy_buffering on;
-        proxy_buffer_size 4k;
-        proxy_buffers 8 4k;
     }
 
     location / {
-        proxy_http_version 1.0;
         proxy_pass http://auth_backend;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_connect_timeout 30s;
-        proxy_send_timeout 30s;
-        proxy_read_timeout 30s;
-        proxy_buffering on;
-        proxy_buffer_size 4k;
-        proxy_buffers 8 4k;
     }
 }

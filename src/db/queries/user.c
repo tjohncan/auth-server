@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "db/queries/user.h"
+#include "db/queries/oauth.h"
 #include "db/db_sql.h"
 #include "crypto/random.h"
 #include "crypto/password.h"
@@ -109,16 +110,17 @@ int user_email_exists(db_handle_t *db, const char *email, long long user_account
     }
 }
 
-int user_id_exists(db_handle_t *db, const unsigned char *user_id) {
+int user_id_exists(db_handle_t *db, const unsigned char *user_id, int active_only) {
     if (!db || !user_id) {
         log_error("Invalid arguments to user_id_exists");
         return -1;
     }
 
-    const char *sql =
-        "SELECT 1 FROM " TBL_USER_ACCOUNT " "
-        "WHERE id = " P"1 AND is_active = " BOOL_TRUE " "
-        "LIMIT 1";
+    const char *sql = active_only
+        ? "SELECT 1 FROM " TBL_USER_ACCOUNT " "
+          "WHERE id = " P"1 AND is_active = " BOOL_TRUE " "
+          "LIMIT 1"
+        : "SELECT 1 FROM " TBL_USER_ACCOUNT " WHERE id = " P"1 LIMIT 1";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -141,7 +143,7 @@ int user_id_exists(db_handle_t *db, const unsigned char *user_id) {
     }
 }
 
-int user_lookup_id_by_username(db_handle_t *db, const char *username,
+int user_lookup_id_by_username(db_handle_t *db, const char *username, int active_only,
                                 unsigned char *out_user_id) {
     if (!db || !username || !out_user_id) {
         log_error("Invalid arguments to user_lookup_id_by_username");
@@ -157,10 +159,11 @@ int user_lookup_id_by_username(db_handle_t *db, const char *username,
         return -1;
     }
 
-    const char *sql =
-        "SELECT id FROM " TBL_USER_ACCOUNT " "
-        "WHERE username_hash = " P"1 AND is_active = " BOOL_TRUE " "
-        "LIMIT 1";
+    const char *sql = active_only
+        ? "SELECT id FROM " TBL_USER_ACCOUNT " "
+          "WHERE username_hash = " P"1 AND is_active = " BOOL_TRUE " "
+          "LIMIT 1"
+        : "SELECT id FROM " TBL_USER_ACCOUNT " WHERE username_hash = " P"1 LIMIT 1";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -380,7 +383,7 @@ int user_create(db_handle_t *db, const char *username,
 
 int user_verify_password(db_handle_t *db, const char *username,
                          const char *password, long long *out_pin,
-                         unsigned char *out_id) {
+                         unsigned char *out_id, int *out_require_mfa) {
     if (!db || !username || !password) {
         log_error("Invalid arguments to user_verify_password");
         return -1;
@@ -396,7 +399,7 @@ int user_verify_password(db_handle_t *db, const char *username,
     }
 
     const char *sql =
-        "SELECT pin, id, salt, hash_iterations, secret_hash FROM " TBL_USER_ACCOUNT " "
+        "SELECT pin, id, salt, hash_iterations, secret_hash, require_mfa FROM " TBL_USER_ACCOUNT " "
         "WHERE username_hash = " P"1 AND is_active = " BOOL_TRUE " "
         "AND secret_hash IS NOT NULL "
         "LIMIT 1";
@@ -428,6 +431,7 @@ int user_verify_password(db_handle_t *db, const char *username,
     const char *salt_ptr = (const char *)db_column_text(stmt, 2);
     int iterations = db_column_int(stmt, 3);
     const char *hash_ptr = (const char *)db_column_text(stmt, 4);
+    int require_mfa = db_column_int(stmt, 5);
 
     if (!id || id_len != 16 || !salt_ptr || !hash_ptr) {
         log_error("NULL or malformed fields in user_account");
@@ -455,13 +459,16 @@ int user_verify_password(db_handle_t *db, const char *username,
     OPENSSL_cleanse(salt, sizeof(salt));
     OPENSSL_cleanse(hash, sizeof(hash));
 
-    /* If password valid, return pin and id if requested */
+    /* If password valid, return what was requested */
     if (valid == 1) {
         if (out_pin != NULL) {
             *out_pin = pin;
         }
         if (out_id != NULL) {
             memcpy(out_id, user_id, 16);
+        }
+        if (out_require_mfa != NULL) {
+            *out_require_mfa = require_mfa;
         }
     }
 
@@ -470,7 +477,7 @@ int user_verify_password(db_handle_t *db, const char *username,
 
 int user_verify_password_by_email(db_handle_t *db, const char *email,
                                    const char *password, long long *out_pin,
-                                   unsigned char *out_id) {
+                                   unsigned char *out_id, int *out_require_mfa) {
     if (!db || !email || !password) {
         log_error("Invalid arguments to user_verify_password_by_email");
         return -1;
@@ -486,7 +493,7 @@ int user_verify_password_by_email(db_handle_t *db, const char *email,
     }
 
     const char *sql =
-        "SELECT ua.pin, ua.id, ua.salt, ua.hash_iterations, ua.secret_hash "
+        "SELECT ua.pin, ua.id, ua.salt, ua.hash_iterations, ua.secret_hash, ua.require_mfa "
         "FROM " TBL_USER_EMAIL " ue "
         "JOIN " TBL_USER_ACCOUNT " ua ON ua.pin = ue.user_account_pin "
         "WHERE ue.email_hash = " P"1 AND ue.is_verified = " BOOL_TRUE " "
@@ -521,6 +528,7 @@ int user_verify_password_by_email(db_handle_t *db, const char *email,
     const char *salt_ptr = (const char *)db_column_text(stmt, 2);
     int iterations = db_column_int(stmt, 3);
     const char *hash_ptr = (const char *)db_column_text(stmt, 4);
+    int require_mfa = db_column_int(stmt, 5);
 
     if (!id || id_len != 16 || !salt_ptr || !hash_ptr) {
         log_error("NULL or malformed fields in user_account (email login)");
@@ -553,6 +561,9 @@ int user_verify_password_by_email(db_handle_t *db, const char *email,
         }
         if (out_id != NULL) {
             memcpy(out_id, user_id, 16);
+        }
+        if (out_require_mfa != NULL) {
+            *out_require_mfa = require_mfa;
         }
     }
 
@@ -597,6 +608,113 @@ int user_make_org_admin(db_handle_t *db, const unsigned char *user_id,
     return 0;
 }
 
+int user_remove_org_admin(db_handle_t *db, const unsigned char *user_id,
+                          const char *org_code_name) {
+    if (!db || !user_id || !org_code_name) {
+        log_error("Invalid arguments to user_remove_org_admin");
+        return -1;
+    }
+
+    const char *sql =
+        "DELETE FROM " TBL_ORGANIZATION_ADMIN " "
+        "WHERE organization_pin = (SELECT pin FROM " TBL_ORGANIZATION " "
+        "                          WHERE code_name = " P"1) "
+        "AND user_account_pin = (SELECT pin FROM " TBL_USER_ACCOUNT " WHERE id = " P"2) "
+        "RETURNING pin";
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare user_remove_org_admin statement");
+        return -1;
+    }
+
+    db_bind_text(stmt, 1, org_code_name, -1);
+    db_bind_blob(stmt, 2, user_id, 16);
+
+    int rc = db_step(stmt);
+    db_finalize(stmt);
+
+    if (rc == DB_ROW) {
+        log_info("Removed user org admin: org='%s'", org_code_name);
+        return 0;
+    }
+    if (rc == DB_DONE) return 1;
+    log_error("Failed to delete organization_admin");
+    return -1;
+}
+
+int user_list_org_admins(db_handle_t *db, const char *org_code_name, int max,
+                         org_admin_t **out, int *out_count, int *out_total) {
+    if (!db || !org_code_name || max <= 0 || !out || !out_count) {
+        log_error("Invalid arguments to user_list_org_admins");
+        return -1;
+    }
+    *out = NULL;
+    *out_count = 0;
+    if (out_total) *out_total = 0;
+
+    const char *sql =
+        "SELECT U.id, U.username, U.is_active, COUNT(*) OVER() "
+        "FROM " TBL_ORGANIZATION_ADMIN " OA "
+        "JOIN " TBL_ORGANIZATION " O ON O.pin = OA.organization_pin "
+        "JOIN " TBL_USER_ACCOUNT " U ON U.pin = OA.user_account_pin "
+        "WHERE O.code_name = " P"1 "
+        "ORDER BY OA.pin "
+        "LIMIT " P"2";
+
+    org_admin_t *list = calloc((size_t)max, sizeof(*list));
+    if (!list) {
+        log_error("Failed to allocate the organization's admins");
+        return -1;
+    }
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare user_list_org_admins statement");
+        free(list);
+        return -1;
+    }
+    db_bind_text(stmt, 1, org_code_name, -1);
+    db_bind_int(stmt, 2, max);
+
+    int n = 0, total = 0, failed = 0, rc;
+    while ((rc = db_step(stmt)) == DB_ROW && n < max) {
+        const unsigned char *id_blob = db_column_blob(stmt, 0);
+        if (!id_blob || db_column_bytes(stmt, 0) != 16) {
+            log_error("Invalid user ID in an organization's admins");
+            failed = 1;
+            break;
+        }
+        memcpy(list[n].user_id, id_blob, 16);
+        const char *encrypted = (const char *)db_column_text(stmt, 1);
+        if (encrypted && decrypt_field(encrypted, list[n].username,
+                                       sizeof(list[n].username)) != 0) {
+            log_error("Failed to decrypt an organization admin's username");
+            failed = 1;
+            break;
+        }
+        list[n].is_active = db_column_int(stmt, 2);
+        total = db_column_int(stmt, 3);
+        n++;
+    }
+    db_finalize(stmt);
+
+    if (failed || (rc != DB_DONE && rc != DB_ROW)) {
+        for (int i = 0; i < n; i++) OPENSSL_cleanse(list[i].username, sizeof(list[i].username));
+        free(list);
+        if (!failed) log_error("Failed to list an organization's admins");
+        return -1;
+    }
+    if (n == 0) {
+        free(list);
+        list = NULL;
+    }
+    *out = list;
+    *out_count = n;
+    if (out_total) *out_total = total;
+    return 0;
+}
+
 int user_get_management_ui_setups(db_handle_t *db, long long user_account_pin,
                                    const char *callback_url, const char *api_url,
                                    int limit, int offset,
@@ -611,15 +729,23 @@ int user_get_management_ui_setups(db_handle_t *db, long long user_account_pin,
         return -1;
     }
 
+    /* A client that isn't universal counts for an admin of its organization alone: any
+       organization can point a client at the console and link any user to it, and that
+       mustn't put it, or a page of them, between other users and the real one. Both are
+       asked by the pair, which client_user's index and organization_admin's are on:
+       joined by the user alone, client_user was read whole. */
     const char *sql =
         "SELECT DISTINCT "
         "  D.code_name, D.display_name, "
         "  C.id, C.code_name, C.display_name, "
-        "  F.address "
+        "  F.address, C.is_universal "
         "FROM " TBL_USER_ACCOUNT " A "
-        "LEFT JOIN " TBL_CLIENT_USER " B ON A.pin = B.user_account_pin "
-        "JOIN " TBL_CLIENT " C ON B.client_pin = C.pin "
-        "  OR C.is_universal = " BOOL_TRUE " "
+        "JOIN " TBL_CLIENT " C ON C.is_universal = " BOOL_TRUE " "
+        "  OR (EXISTS (SELECT 1 FROM " TBL_CLIENT_USER " B "
+        "              WHERE B.client_pin = C.pin AND B.user_account_pin = A.pin) "
+        "      AND EXISTS (SELECT 1 FROM " TBL_ORGANIZATION_ADMIN " H "
+        "                  WHERE H.organization_pin = C.organization_pin "
+        "                  AND H.user_account_pin = A.pin)) "
         "JOIN " TBL_ORGANIZATION " D ON C.organization_pin = D.pin "
         "JOIN " TBL_CLIENT_RESOURCE_SERVER " E ON C.pin = E.client_pin "
         "JOIN " TBL_RESOURCE_SERVER " F ON E.resource_server_pin = F.pin "
@@ -631,7 +757,7 @@ int user_get_management_ui_setups(db_handle_t *db, long long user_account_pin,
         "  AND F.is_active = " BOOL_TRUE " "
         "  AND G.redirect_uri = " P"2 "
         "  AND F.address = " P"3 "
-        "ORDER BY D.code_name ASC, C.code_name ASC "
+        "ORDER BY C.is_universal DESC, D.code_name ASC, C.code_name ASC "
         "LIMIT " P"4 OFFSET " P"5";
 
     db_stmt_t *stmt = NULL;
@@ -790,11 +916,12 @@ int user_get_emails(db_handle_t *db, long long user_account_pin,
     }
 
     const char *sql =
-        "SELECT email_address, is_primary, is_verified, created_at, verified_at, "
+        "SELECT email_address, is_primary, is_verified, " TIMESTAMP_TEXT("created_at") ", "
+        TIMESTAMP_TEXT("verified_at") ", "
         "COUNT(*) OVER() as total_count "
         "FROM " TBL_USER_EMAIL " "
         "WHERE user_account_pin = " P"1 "
-        "ORDER BY is_primary DESC, created_at ASC "
+        "ORDER BY is_primary DESC, created_at ASC, pin ASC "
         "LIMIT " P"2 OFFSET " P"3";
 
     db_stmt_t *stmt = NULL;
@@ -920,7 +1047,9 @@ int user_add_email(db_handle_t *db, long long user_account_pin,
     const char *sql =
         "INSERT INTO " TBL_USER_EMAIL " "
         "(user_account_pin, email_address, email_hash) "
-        "VALUES (" P"1, " P"2, " P"3)";
+        "SELECT " P"1, " P"2, " P"3 "
+        "WHERE (SELECT COUNT(*) FROM " TBL_USER_EMAIL " WHERE user_account_pin = " P"1) < " P"4 "
+        "RETURNING pin";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -931,11 +1060,13 @@ int user_add_email(db_handle_t *db, long long user_account_pin,
     db_bind_int64(stmt, 1, user_account_pin);
     db_bind_text(stmt, 2, encrypted_email, -1);
     db_bind_text(stmt, 3, email_hash, -1);
+    db_bind_int(stmt, 4, USER_EMAILS_MAX);
 
     int rc = db_step(stmt);
     db_finalize(stmt);
 
-    if (rc != DB_DONE) {
+    if (rc == DB_DONE) return 1;
+    if (rc != DB_ROW) {
         log_error("Failed to insert user_email");
         return -1;
     }
@@ -1234,6 +1365,48 @@ static int close_mfa_pending_sessions(db_handle_t *db, long long user_account_pi
     return 0;
 }
 
+/*
+ * A new password, by whichever path (a change, a reset, an invitation, the
+ * operator), voids the account's reset links and invitations still outstanding:
+ * any of them could set another password over this one until it expired, whoever
+ * held it. The link the caller just used is marked used already, so it isn't
+ * touched. Passwordless sign-in links set no password, and stay. Runs inside the
+ * caller's transaction.
+ *
+ * Returns: 0, or -1 on error
+ */
+static int void_password_links(db_handle_t *db, long long user_account_pin) {
+    const char *steps[] = {
+        "UPDATE " TBL_PASSWORD_RESET_TOKEN " "
+        "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
+        "WHERE user_account_pin = " P"1 AND is_used = " BOOL_FALSE
+        " AND is_revoked = " BOOL_FALSE,
+
+        /* No revoked flag; marking it used is what refuses it */
+        "UPDATE " TBL_INVITATION_TOKEN " "
+        "SET is_used = " BOOL_TRUE ", used_at = " NOW ", updated_at = " NOW " "
+        "WHERE user_account_pin = " P"1 AND is_used = " BOOL_FALSE,
+    };
+
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        db_stmt_t *stmt = NULL;
+        if (db_prepare(db, &stmt, steps[i]) != 0) {
+            log_error("Failed to prepare the link voiding statement");
+            return -1;
+        }
+
+        db_bind_int64(stmt, 1, user_account_pin);
+        int rc = db_step(stmt);
+        db_finalize(stmt);
+
+        if (rc != DB_DONE) {
+            log_error("Failed to void the account's reset and invitation links");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 /* DESIGN DECISION: this deliberately does NOT invalidate existing sessions or
  * refresh tokens. Password change is credential hygiene here, not incident
  * response — see the rationale above user_change_password() in
@@ -1361,7 +1534,8 @@ int user_change_password(db_handle_t *db, long long user_account_pin,
         return -1;
     }
 
-    if (close_mfa_pending_sessions(db, user_account_pin) != 0) {
+    if (void_password_links(db, user_account_pin) != 0 ||
+        close_mfa_pending_sessions(db, user_account_pin) != 0) {
         db_execute_trusted(db, "ROLLBACK");
         return -1;
     }
@@ -1449,40 +1623,8 @@ int user_set_password(db_handle_t *db, const unsigned char *user_id,
         return -1;
     }
 
-    /* A reset link or an invitation still outstanding could set another
-     * password over this one, so they are voided with it */
-    const char *void_steps[] = {
-        "UPDATE " TBL_PASSWORD_RESET_TOKEN " "
-        "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
-        "WHERE user_account_pin = " P"1 AND is_used = " BOOL_FALSE
-        " AND is_revoked = " BOOL_FALSE,
-
-        /* No revoked flag; marking it used is what refuses it */
-        "UPDATE " TBL_INVITATION_TOKEN " "
-        "SET is_used = " BOOL_TRUE ", used_at = " NOW ", updated_at = " NOW " "
-        "WHERE user_account_pin = " P"1 AND is_used = " BOOL_FALSE,
-    };
-
-    for (size_t i = 0; i < sizeof(void_steps) / sizeof(void_steps[0]); i++) {
-        if (db_prepare(db, &stmt, void_steps[i]) != 0) {
-            log_error("Failed to prepare the link voiding statement");
-            db_execute_trusted(db, "ROLLBACK");
-            return -1;
-        }
-
-        db_bind_int64(stmt, 1, user_account_pin);
-
-        rc = db_step(stmt);
-        db_finalize(stmt);
-
-        if (rc != DB_DONE) {
-            log_error("Failed to void the account's reset and invitation links");
-            db_execute_trusted(db, "ROLLBACK");
-            return -1;
-        }
-    }
-
-    if (close_mfa_pending_sessions(db, user_account_pin) != 0) {
+    if (void_password_links(db, user_account_pin) != 0 ||
+        close_mfa_pending_sessions(db, user_account_pin) != 0) {
         db_execute_trusted(db, "ROLLBACK");
         return -1;
     }
@@ -1572,68 +1714,29 @@ int user_change_username(db_handle_t *db, long long user_account_pin,
     return -1;
 }
 
-int user_get_userinfo_by_id(db_handle_t *db, const unsigned char *user_id,
-                            user_userinfo_t *out) {
-    if (!db || !user_id || !out) {
-        log_error("Invalid arguments to user_get_userinfo_by_id");
-        return -1;
-    }
-
-    memset(out, 0, sizeof(*out));
-    memcpy(out->user_id, user_id, 16);
-
-    /* Look up user account + primary email in one query */
-    const char *sql =
-        "SELECT A.username, E.email_address, E.is_verified "
-        "FROM " TBL_USER_ACCOUNT " A "
-        "LEFT JOIN " TBL_USER_EMAIL " E "
-        "ON E.user_account_pin = A.pin AND E.is_primary = " BOOL_TRUE " "
-        "WHERE A.id = " P"1 AND A.is_active = " BOOL_TRUE " "
-        "LIMIT 1";
-
-    db_stmt_t *stmt = NULL;
-    if (db_prepare(db, &stmt, sql) != 0) {
-        log_error("Failed to prepare userinfo lookup");
-        return -1;
-    }
-
-    db_bind_blob(stmt, 1, user_id, 16);
-
+/*
+ * The outcome of the INSERT behind an emailed link, whose RETURNING gives the account's own
+ * address, sealed. That's where the link goes, and not to the address as the request spelled
+ * it: accounts are found whatever the case, but the part before the @ has one, and a host
+ * that keeps to it can have another person's mailbox at the other spelling. out_email is
+ * NULL for a link that names no address, an invitation handed back to who asked for it.
+ *
+ * Returns: 0 with the address, 1 if nothing was inserted, -1 on error. Finalizes stmt.
+ */
+static int link_inserted(db_stmt_t *stmt, char *out_email) {
     int rc = db_step(stmt);
-    if (rc != DB_ROW) {
-        db_finalize(stmt);
-        if (rc != DB_DONE) {
-            log_error("Failed to look up user for userinfo");
-            return -1;
-        }
-        log_info("User not found or inactive for userinfo");
-        return 1;
-    }
-
-    /* Decrypt username */
-    const char *encrypted_username = (const char *)db_column_text(stmt, 0);
-    if (encrypted_username) {
-        if (decrypt_field(encrypted_username, out->username,
-                          sizeof(out->username)) != 0) {
-            log_error("Failed to decrypt username for userinfo");
-            db_finalize(stmt);
-            return -1;
-        }
-    }
-
-    /* Decrypt primary email (NULL if no email on account) */
-    const char *encrypted_email = (const char *)db_column_text(stmt, 1);
-    if (encrypted_email) {
-        if (decrypt_field(encrypted_email, out->email,
-                          sizeof(out->email)) != 0) {
-            log_error("Failed to decrypt email for userinfo");
-            db_finalize(stmt);
-            return -1;
-        }
-        out->email_verified = db_column_int(stmt, 2);
-    }
-
+    const char *sealed = rc == DB_ROW && out_email ? db_column_text(stmt, 0) : NULL;
+    int opened = !out_email ? 0 : sealed ? decrypt_field(sealed, out_email, USER_EMAIL_SIZE) : -1;
     db_finalize(stmt);
+    if (rc == DB_DONE) return 1;
+    if (rc != DB_ROW) {
+        log_error("Failed to insert an emailed link's token");
+        return -1;
+    }
+    if (opened != 0) {
+        log_error("Failed to read the address to email a link to");
+        return -1;
+    }
     return 0;
 }
 
@@ -1642,8 +1745,9 @@ int user_create_email_verification_token(db_handle_t *db,
                                           const char *email,
                                           int ttl_seconds,
                                           const char *source_ip,
-                                          char *out_token) {
-    if (!db || !email || !out_token) {
+                                          char *out_token,
+                                          char out_email[USER_EMAIL_SIZE]) {
+    if (!db || !email || !out_token || !out_email) {
         log_error("Invalid arguments to user_create_email_verification_token");
         return -1;
     }
@@ -1671,9 +1775,16 @@ int user_create_email_verification_token(db_handle_t *db,
         return -1;
     }
 
-    /* INSERT-SELECT with rate limit guard:
-     * Inserts only if the email exists for this user AND fewer than 5
-     * active tokens exist. Uses RETURNING to detect success. */
+    /* INSERT-SELECT with rate limit guard, RETURNING to tell success: only for an
+     * address the account has, only while the account has had fewer than five in the
+     * hour, across all its addresses, and only while the address has, whichever
+     * accounts asked. A count per address row would start again from nothing for each
+     * address added, and when one was removed and added back, which would mail anyone
+     * without end; and a resource server provisioning by username alone takes the
+     * invitations back itself, so it can make accounts enough to send five each. DELETE
+     * /api/user/emails keeps an address nobody has verified for the hour after its last
+     * one (user_email_verification_sent_recently), so removing it can't take its links
+     * out of either count. A verified address has nothing to verify, and gets none. */
     const char *sql =
         "INSERT INTO " TBL_EMAIL_VERIFICATION_TOKEN " "
         "(id, user_email_pin, token, issued_at, expected_expiry, source_ip) "
@@ -1681,14 +1792,23 @@ int user_create_email_verification_token(db_handle_t *db,
         "FROM " TBL_USER_EMAIL " E "
         "JOIN " TBL_USER_ACCOUNT " U ON U.pin = E.user_account_pin "
         "WHERE E.user_account_pin = " P"5 AND E.email_hash = " P"6 "
+        "AND E.is_verified = " BOOL_FALSE " "
         "AND U.is_active = " BOOL_TRUE " "
         "AND NOT EXISTS ("
             "SELECT 1 FROM " TBL_EMAIL_VERIFICATION_TOKEN " T "
-            "WHERE T.user_email_pin = E.pin "
+            "JOIN " TBL_USER_EMAIL " A ON A.pin = T.user_email_pin "
+            "WHERE A.user_account_pin = " P"5 "
             "AND T.issued_at > " SECONDS_AGO("3600") " "
             "LIMIT 1 OFFSET 4"
         ") "
-        "RETURNING id";
+        "AND NOT EXISTS ("
+            "SELECT 1 FROM " TBL_EMAIL_VERIFICATION_TOKEN " T "
+            "JOIN " TBL_USER_EMAIL " A ON A.pin = T.user_email_pin "
+            "WHERE A.email_hash = " P"6 "
+            "AND T.issued_at > " SECONDS_AGO("3600") " "
+            "LIMIT 1 OFFSET 4"
+        ") "
+        "RETURNING (SELECT E.email_address FROM " TBL_USER_EMAIL " E WHERE E.pin = user_email_pin)";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -1713,24 +1833,49 @@ int user_create_email_verification_token(db_handle_t *db,
     db_bind_int64(stmt, 5, user_account_pin);
     db_bind_text(stmt, 6, email_hash, -1);
 
+    /* No row inserted: email not found, verified already, or rate limited */
+    int result = link_inserted(stmt, out_email);
+    /* Token created — return plaintext to caller (hash stored in DB) */
+    if (result == 0) memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
+    OPENSSL_cleanse(token, sizeof(token));
+    return result;
+}
+
+int user_email_verification_sent_recently(db_handle_t *db, long long user_account_pin,
+                                          const char *email) {
+    if (!db || !email) {
+        log_error("Invalid arguments to user_email_verification_sent_recently");
+        return -1;
+    }
+
+    char lower_buf[256];
+    str_to_lower(lower_buf, sizeof(lower_buf), email);
+    char email_hash[HMAC_SHA256_HEX_LENGTH];
+    if (hash_field(lower_buf, email_hash, sizeof(email_hash)) != 0) {
+        log_error("Failed to hash email for the verification check");
+        return -1;
+    }
+
+    const char *sql =
+        "SELECT 1 FROM " TBL_EMAIL_VERIFICATION_TOKEN " T "
+        "JOIN " TBL_USER_EMAIL " E ON E.pin = T.user_email_pin "
+        "WHERE E.user_account_pin = " P"1 AND E.email_hash = " P"2 "
+        "AND E.is_verified = " BOOL_FALSE " "
+        "AND T.issued_at > " SECONDS_AGO("3600") " "
+        "LIMIT 1";
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the verification check");
+        return -1;
+    }
+    db_bind_int64(stmt, 1, user_account_pin);
+    db_bind_text(stmt, 2, email_hash, -1);
     int rc = db_step(stmt);
     db_finalize(stmt);
-
-    if (rc == DB_ROW) {
-        /* Token created — return plaintext to caller (hash stored in DB) */
-        memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
-        OPENSSL_cleanse(token, sizeof(token));
-        return 0;
-    }
-
-    OPENSSL_cleanse(token, sizeof(token));
-
-    if (rc == DB_DONE) {
-        /* No row inserted: email not found or rate limited */
-        return 1;
-    }
-
-    log_error("Failed to insert verification token");
+    if (rc == DB_ROW) return 1;
+    if (rc == DB_DONE) return 0;
+    log_error("Failed to check for a recent verification email");
     return -1;
 }
 
@@ -2061,8 +2206,8 @@ int user_verify_email_token(db_handle_t *db, const char *token,
 
 int user_create_password_reset_token(db_handle_t *db, const char *email,
                                       int ttl_seconds, const char *source_ip,
-                                      char *out_token) {
-    if (!db || !email || !out_token) {
+                                      char *out_token, char out_email[USER_EMAIL_SIZE]) {
+    if (!db || !email || !out_token || !out_email) {
         log_error("Invalid arguments to user_create_password_reset_token");
         return -1;
     }
@@ -2103,7 +2248,8 @@ int user_create_password_reset_token(db_handle_t *db, const char *email,
             "AND T.issued_at > " SECONDS_AGO("3600") " "
             "LIMIT 1 OFFSET 4"
         ") "
-        "RETURNING id";
+        "RETURNING (SELECT E.email_address FROM " TBL_USER_EMAIL " E "
+        "WHERE E.email_hash = " P"5 AND E.is_verified = " BOOL_TRUE ")";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -2126,23 +2272,10 @@ int user_create_password_reset_token(db_handle_t *db, const char *email,
     db_bind_text_or_null(stmt, 4, source_ip);
     db_bind_text(stmt, 5, email_hash, -1);
 
-    int rc = db_step(stmt);
-    db_finalize(stmt);
-
-    if (rc == DB_ROW) {
-        memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
-        OPENSSL_cleanse(token, sizeof(token));
-        return 0;
-    }
-
+    int result = link_inserted(stmt, out_email);  /* 1: not found or rate limited */
+    if (result == 0) memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
     OPENSSL_cleanse(token, sizeof(token));
-
-    if (rc == DB_DONE) {
-        return 1;  /* Not found or rate limited */
-    }
-
-    log_error("Failed to insert password reset token");
-    return -1;
+    return result;
 }
 
 int user_lookup_password_reset_token(db_handle_t *db, const char *token) {
@@ -2330,7 +2463,8 @@ int user_consume_password_reset_token(db_handle_t *db, const char *token,
         return -1;
     }
 
-    if (close_mfa_pending_sessions(db, user_account_pin) != 0) {
+    if (void_password_links(db, user_account_pin) != 0 ||
+        close_mfa_pending_sessions(db, user_account_pin) != 0) {
         db_execute_trusted(db, "ROLLBACK");
         return -1;
     }
@@ -2351,8 +2485,9 @@ int user_consume_password_reset_token(db_handle_t *db, const char *token,
 
 int user_create_passwordless_login_token(db_handle_t *db, const char *email,
                                           int ttl_seconds, const char *source_ip,
-                                          const char *return_to, char *out_token) {
-    if (!db || !email || !out_token) {
+                                          const char *return_to, char *out_token,
+                                          char out_email[USER_EMAIL_SIZE]) {
+    if (!db || !email || !out_token || !out_email) {
         log_error("Invalid arguments to user_create_passwordless_login_token");
         return -1;
     }
@@ -2377,22 +2512,15 @@ int user_create_passwordless_login_token(db_handle_t *db, const char *email,
         return -1;
     }
 
-    /* Encrypt plaintext email for storage */
-    char encrypted_email[512];
-    if (encrypt_field(email, encrypted_email, sizeof(encrypted_email)) != 0) {
-        log_error("Failed to encrypt email for passwordless login token");
-        OPENSSL_cleanse(token, sizeof(token));
-        return -1;
-    }
-
+    /* The address its confirmation page names is the account's, sealed as it's stored */
     const char *sql =
         "INSERT INTO " TBL_PASSWORDLESS_LOGIN_TOKEN " "
         "(id, user_account_pin, email_address, token, issued_at, expected_expiry, source_ip, return_to) "
-        "SELECT " P"1" ", U.pin, " P"2" ", " P"3" ", "
-        NOW ", " INTERVAL_SECONDS(P"4") ", " P"5" ", " P"6 "
+        "SELECT " P"1, U.pin, E.email_address, " P"2, "
+        NOW ", " INTERVAL_SECONDS(P"3") ", " P"4, " P"5 "
         "FROM " TBL_USER_EMAIL " E "
         "JOIN " TBL_USER_ACCOUNT " U ON U.pin = E.user_account_pin "
-        "WHERE E.email_hash = " P"7 AND E.is_verified = " BOOL_TRUE " "
+        "WHERE E.email_hash = " P"6 AND E.is_verified = " BOOL_TRUE " "
         "AND U.is_active = " BOOL_TRUE " "
         "AND U.allow_passwordless_login = " BOOL_TRUE " "
         "AND NOT EXISTS ("
@@ -2401,7 +2529,7 @@ int user_create_passwordless_login_token(db_handle_t *db, const char *email,
             "AND T.issued_at > " SECONDS_AGO("3600") " "
             "LIMIT 1 OFFSET 4"
         ") "
-        "RETURNING id";
+        "RETURNING email_address";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -2419,34 +2547,20 @@ int user_create_passwordless_login_token(db_handle_t *db, const char *email,
     }
 
     db_bind_blob(stmt, 1, id, sizeof(id));
-    db_bind_text(stmt, 2, encrypted_email, -1);
-    db_bind_text(stmt, 3, token_hash, -1);
-    db_bind_int(stmt, 4, ttl_seconds);
-    db_bind_text_or_null(stmt, 5, source_ip);
+    db_bind_text(stmt, 2, token_hash, -1);
+    db_bind_int(stmt, 3, ttl_seconds);
+    db_bind_text_or_null(stmt, 4, source_ip);
     if (return_to && return_to[0]) {
-        db_bind_text(stmt, 6, return_to, -1);
+        db_bind_text(stmt, 5, return_to, -1);
     } else {
-        db_bind_null(stmt, 6);
+        db_bind_null(stmt, 5);
     }
-    db_bind_text(stmt, 7, email_hash, -1);
+    db_bind_text(stmt, 6, email_hash, -1);
 
-    int rc = db_step(stmt);
-    db_finalize(stmt);
-
-    if (rc == DB_ROW) {
-        memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
-        OPENSSL_cleanse(token, sizeof(token));
-        return 0;
-    }
-
+    int result = link_inserted(stmt, out_email);
+    if (result == 0) memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
     OPENSSL_cleanse(token, sizeof(token));
-
-    if (rc == DB_DONE) {
-        return 1;
-    }
-
-    log_error("Failed to insert passwordless login token");
-    return -1;
+    return result;
 }
 
 int user_lookup_passwordless_login_token(db_handle_t *db, const char *token,
@@ -2517,10 +2631,11 @@ int user_lookup_passwordless_login_token(db_handle_t *db, const char *token,
 }
 
 int user_consume_passwordless_login_token(db_handle_t *db, const char *token,
-                                           long long *out_user_pin,
-                                           unsigned char *out_user_id,
+                                           const char *session_token,
+                                           const char *source_ip, const char *user_agent,
+                                           int session_ttl_seconds,
                                            char *out_return_to, size_t return_to_size) {
-    if (!db || !token || !out_user_pin || !out_user_id || !out_return_to) {
+    if (!db || !token || !session_token || !out_return_to) {
         log_error("Invalid arguments to user_consume_passwordless_login_token");
         return -1;
     }
@@ -2563,6 +2678,7 @@ int user_consume_passwordless_login_token(db_handle_t *db, const char *token,
 
     long long user_pin = db_column_int64(lookup_stmt, 0);
 
+    unsigned char user_id[16];
     const void *id_blob = db_column_blob(lookup_stmt, 1);
     int id_len = db_column_bytes(lookup_stmt, 1);
     if (!id_blob || id_len != 16) {
@@ -2570,7 +2686,7 @@ int user_consume_passwordless_login_token(db_handle_t *db, const char *token,
         log_error("Invalid user_account_id in passwordless token lookup");
         return -1;
     }
-    memcpy(out_user_id, id_blob, 16);
+    memcpy(user_id, id_blob, 16);
 
     const char *return_to_val = db_column_text(lookup_stmt, 2);
     if (return_to_val) {
@@ -2579,7 +2695,9 @@ int user_consume_passwordless_login_token(db_handle_t *db, const char *token,
 
     db_finalize(lookup_stmt);
 
-    /* Step 2: Transaction — mark token used */
+    /* Step 2: Transaction — mark the token used and create the session it signs in,
+     * together: a link used without its session would be gone, and the user told to try
+     * it again */
     if (db_execute_trusted(db, BEGIN_WRITE) != 0) {
         log_error("Failed to begin passwordless login transaction");
         return -1;
@@ -2608,13 +2726,19 @@ int user_consume_passwordless_login_token(db_handle_t *db, const char *token,
         return (rc == DB_DONE) ? 1 : -1;
     }
 
+    unsigned char session_id[16];
+    if (oauth_session_create(db, user_pin, user_id, session_token, "passwordless",
+                             source_ip, user_agent, session_ttl_seconds, session_id) != 0) {
+        db_execute_trusted(db, "ROLLBACK");
+        return -1;  /* logged */
+    }
+
     if (db_execute_trusted(db, "COMMIT") != 0) {
         log_error("Failed to commit passwordless login transaction");
         db_execute_trusted(db, "ROLLBACK");
         return -1;
     }
 
-    *out_user_pin = user_pin;
     return 0;
 }
 
@@ -2695,13 +2819,49 @@ int user_update_allow_passwordless_login(db_handle_t *db,
  * Invitation Token Functions
  * ========================================================================== */
 
+int user_address_invitations_capped(db_handle_t *db, const char *email) {
+    if (!db || !email) {
+        log_error("Invalid arguments to user_address_invitations_capped");
+        return -1;
+    }
+
+    char lower_buf[256];
+    str_to_lower(lower_buf, sizeof(lower_buf), email);
+    char email_hash[HMAC_SHA256_HEX_LENGTH];
+    if (hash_field(lower_buf, email_hash, sizeof(email_hash)) != 0) {
+        log_error("Failed to hash email for the invitation count");
+        return -1;
+    }
+
+    const char *sql =
+        "SELECT 1 FROM " TBL_INVITATION_TOKEN " T "
+        "JOIN " TBL_USER_EMAIL " A ON A.pin = T.user_email_pin "
+        "WHERE A.email_hash = " P"1 "
+        "AND T.issued_at > " SECONDS_AGO("3600") " "
+        "LIMIT 1 OFFSET 4";
+
+    db_stmt_t *stmt = NULL;
+    if (db_prepare(db, &stmt, sql) != 0) {
+        log_error("Failed to prepare the invitation count");
+        return -1;
+    }
+    db_bind_text(stmt, 1, email_hash, -1);
+    int rc = db_step(stmt);
+    db_finalize(stmt);
+    if (rc == DB_ROW) return 1;
+    if (rc == DB_DONE) return 0;
+    log_error("Failed to count an address's invitations");
+    return -1;
+}
+
 int user_create_invitation_token(db_handle_t *db,
                                   long long user_account_pin,
                                   long long user_email_pin,
                                   int ttl_seconds,
                                   const char *source_ip,
-                                  char *out_token) {
-    if (!db || !out_token) {
+                                  char *out_token,
+                                  char out_email[USER_EMAIL_SIZE]) {
+    if (!db || !out_token || (user_email_pin > 0 && !out_email)) {
         log_error("Invalid arguments to user_create_invitation_token");
         return -1;
     }
@@ -2727,7 +2887,9 @@ int user_create_invitation_token(db_handle_t *db,
 
     /* At most five in an hour per account, as for reset links: provisioning an
        account that is still pending invites it again, and that mustn't become a
-       way to flood a mailbox */
+       way to flood a mailbox. One that goes to the mailbox (it names the address's
+       row) is held to five an hour per address too, whichever accounts they were
+       for: each new username with the address makes an account of its own. */
     const char *sql =
         "INSERT INTO " TBL_INVITATION_TOKEN " "
         "(id, user_account_pin, user_email_pin, token, issued_at, "
@@ -2740,7 +2902,15 @@ int user_create_invitation_token(db_handle_t *db,
             "AND T.issued_at > " SECONDS_AGO("3600") " "
             "LIMIT 1 OFFSET 4"
         ") "
-        "RETURNING id";
+        "AND NOT EXISTS ("
+            "SELECT 1 FROM " TBL_INVITATION_TOKEN " T "
+            "JOIN " TBL_USER_EMAIL " A ON A.pin = T.user_email_pin "
+            "JOIN " TBL_USER_EMAIL " M ON M.email_hash = A.email_hash "
+            "WHERE M.pin = " P"3 "
+            "AND T.issued_at > " SECONDS_AGO("3600") " "
+            "LIMIT 1 OFFSET 4"
+        ") "
+        "RETURNING (SELECT E.email_address FROM " TBL_USER_EMAIL " E WHERE E.pin = user_email_pin)";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -2760,19 +2930,10 @@ int user_create_invitation_token(db_handle_t *db,
     db_bind_int(stmt, 5, ttl_seconds);
     db_bind_text_or_null(stmt, 6, source_ip);
 
-    int rc = db_step(stmt);
-    db_finalize(stmt);
-
-    if (rc != DB_ROW) {
-        OPENSSL_cleanse(token, sizeof(token));
-        if (rc == DB_DONE) return 1;  /* Five already this hour */
-        log_error("Failed to insert invitation token");
-        return -1;
-    }
-
-    memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
+    int result = link_inserted(stmt, user_email_pin > 0 ? out_email : NULL);  /* 1: five already */
+    if (result == 0) memcpy(out_token, token, VERIFICATION_TOKEN_BUF_SIZE);
     OPENSSL_cleanse(token, sizeof(token));
-    return 0;
+    return result;
 }
 
 int user_void_earlier_invitations(db_handle_t *db, const char *token) {
@@ -3208,6 +3369,11 @@ int user_consume_invitation_token(db_handle_t *db, const char *token,
         return -1;
     }
 
+    if (void_password_links(db, user_account_pin) != 0) {
+        db_execute_trusted(db, "ROLLBACK");
+        return -1;
+    }
+
     /* Step 7: Commit */
     if (db_execute_trusted(db, "COMMIT") != 0) {
         log_error("Failed to commit invitation consume transaction");
@@ -3492,14 +3658,6 @@ int user_create_no_password(db_handle_t *db, const char *username,
         }
     }
 
-    /* Begin transaction if email provided (multi-table insert) */
-    if (email) {
-        if (db_execute_trusted(db, BEGIN_WRITE) != 0) {
-            log_error("Failed to begin provisioned user creation transaction");
-            return -1;
-        }
-    }
-
     /* Insert user_account with no password fields */
     const char *sql =
         "INSERT INTO " TBL_USER_ACCOUNT " (id, username, username_hash) "
@@ -3509,7 +3667,6 @@ int user_create_no_password(db_handle_t *db, const char *username,
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
         log_error("Failed to prepare provisioned user insert");
-        if (email) db_execute_trusted(db, "ROLLBACK");
         return -1;
     }
 
@@ -3526,7 +3683,6 @@ int user_create_no_password(db_handle_t *db, const char *username,
     if (rc != DB_ROW) {
         log_error("Failed to insert provisioned user_account");
         db_finalize(stmt);
-        if (email) db_execute_trusted(db, "ROLLBACK");
         return -1;
     }
 
@@ -3544,7 +3700,6 @@ int user_create_no_password(db_handle_t *db, const char *username,
         db_stmt_t *email_stmt = NULL;
         if (db_prepare(db, &email_stmt, email_sql) != 0) {
             log_error("Failed to prepare provisioned user_email insert");
-            db_execute_trusted(db, "ROLLBACK");
             return -1;
         }
 
@@ -3556,18 +3711,11 @@ int user_create_no_password(db_handle_t *db, const char *username,
         if (rc != DB_ROW) {
             log_error("Failed to insert provisioned user_email");
             db_finalize(email_stmt);
-            db_execute_trusted(db, "ROLLBACK");
             return -1;
         }
 
         *out_email_pin = db_column_int64(email_stmt, 0);
         db_finalize(email_stmt);
-
-        if (db_execute_trusted(db, "COMMIT") != 0) {
-            log_error("Failed to commit provisioned user creation");
-            db_execute_trusted(db, "ROLLBACK");
-            return -1;
-        }
     }
 
     *out_user_pin = user_pin;
@@ -3698,8 +3846,9 @@ int user_set_active(db_handle_t *db, const unsigned char *user_id, int active) {
      * every use-time check reads is_active, so reactivating would bring back
      * every session and token the account still held, an attacker's included,
      * MFA-complete sessions and all, and every emailed link still in date. So
-     * deactivating also closes the sessions, revokes the refresh and access
-     * tokens, and voids outstanding password-reset, passwordless-login,
+     * deactivating also spends the authorization codes not yet exchanged, closes
+     * the sessions, revokes the refresh and access tokens, and voids outstanding
+     * password-reset, passwordless-login,
      * invitation and email-verification links (an address an attacker added
      * would otherwise still verify, and then take reset links). It does so on
      * every call, so deactivating again sweeps up whatever the account still
@@ -3712,6 +3861,15 @@ int user_set_active(db_handle_t *db, const unsigned char *user_id, int active) {
      * nothing. */
     if (!val || !current) {
         const char *revoke_steps[] = {
+            /* The codes first. An exchange under way holds its code's row until it
+             * commits, so on PostgreSQL this waits for it, and the steps below see the
+             * tokens it made. Only the last minute's codes are unexpired, which the
+             * expiry index finds. */
+            "UPDATE " TBL_AUTHORIZATION_CODE " "
+            "SET is_exchanged = " BOOL_TRUE ", exchanged_at = " NOW ", updated_at = " NOW " "
+            "WHERE user_account_pin = " P"1 AND is_exchanged = " BOOL_FALSE " "
+            "AND expected_expiry > " NOW,
+
             "UPDATE " TBL_BROWSER " "
             "SET is_closed = " BOOL_TRUE ", closed_at = " NOW ", updated_at = " NOW " "
             "WHERE user_account_pin = " P"1 AND is_closed = " BOOL_FALSE,
@@ -3722,7 +3880,8 @@ int user_set_active(db_handle_t *db, const unsigned char *user_id, int active) {
 
             "UPDATE " TBL_ACCESS_TOKEN " "
             "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "
-            "WHERE user_account_pin = " P"1 AND is_revoked = " BOOL_FALSE,
+            "WHERE user_account_pin = " P"1 AND is_revoked = " BOOL_FALSE " "
+            "AND expected_expiry > " NOW,
 
             "UPDATE " TBL_PASSWORD_RESET_TOKEN " "
             "SET is_revoked = " BOOL_TRUE ", revoked_at = " NOW ", updated_at = " NOW " "

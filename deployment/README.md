@@ -31,11 +31,25 @@ those responsibilities belong to the infrastructure layer in front of it.
 **TLS termination** is handled by nginx (self-hosted) or a load balancer like AWS ALB.
 Internal traffic between the proxy and auth-server is unencrypted within the trusted network.
 
-**Rate limiting** is handled by nginx (`limit_req_zone`, configured at 10 req/s per IP with
-burst of 20; and per IP, 10 a minute for sign-ins and recovery codes, `POST /login` and
-`POST /api/user/mfa/recover`, and 30 a minute for `/revoke`) or a cloud WAF. This is a deliberate architectural choice: rate limiting at
-the infrastructure edge is simpler, more efficient, and easier to tune than application-level
-throttling. The server's job is authentication logic, not traffic policing.
+**Rate limiting** is handled by nginx or a cloud WAF. The shipped nginx config, whose
+`nginx/nginx.conf` has the numbers and the reason for each, limits every client address, an IPv6
+client by its /64:
+
+- a general limit, 10 requests a second with room for a burst, and one on requests in progress;
+- a strict one, 10 a minute in all, on `POST` to whatever checks a password or recovery code
+  (`/login`, `/api/user/mfa/recover`, `/api/user/password`), mails a link
+  (`/request-password-reset`, `/request-passwordless-login`) or says whether an account has an
+  address or a username (`/api/user/emails`, `/api/user/username`), and another on `/revoke`;
+- wider ones for the pages' own files, and for `/introspect`, which a resource server calls for
+  all its users from one address.
+
+A WAF in nginx's place needs the same. A backend that calls `/token` or the provisioning API for
+all its users, more than 10 times a second or 50 at once from one address, needs wider limits
+there too.
+
+This is a deliberate architectural choice: rate limiting at the infrastructure edge is simpler,
+more efficient, and easier to tune than application-level throttling. The server's job is
+authentication logic, not traffic policing.
 
 ## Quick Start (Local Development)
 
@@ -67,7 +81,7 @@ For multi-server deployments, use a load balancer with managed certificates inst
 
 ```bash
 cd deployment
-cp .env.example .env
+cp .env.example .env && chmod 600 .env    # it holds the database's password
 # Edit .env with your domain, database settings, etc. The compose file always passes
 # DB_BACKEND and POSTGRES_* to the server as AUTH_DB_TYPE, _HOST, _PORT, _NAME, _USER and
 # _PASSWORD, and AFFILIATE as AUTH_MOTHERSHIP_URL. It passes each whether .env sets it or not
@@ -81,15 +95,17 @@ cp .env.example .env
 # refuses to start on. Before the first start, set in auth.conf:
 #   server_host = auth.yourdomain.com   (bootstrap stores the console's URLs from it, tokens
 #                                        carry it as their issuer, and emailed links use it;
-#                                        bootstrap can't be re-run to change them)
+#                                        to change it later, see Changing server_host)
 #   encryption_key = <a long random secret>
 #   password_min_length = 8             (or more, up to 43)
 #   strict = true                       (then the server refuses to start on the placeholder
-#                                        key or a password minimum under 8)
-# auth.conf must be readable by uid 1000 (the container's user): the server refuses one it
-# can't read.
+#                                        key, a password minimum under 8, or passwords hashed
+#                                        with too few PBKDF2 iterations)
+# auth.conf holds the encryption key, and the server refuses one it can't read: so it's
+# uid 1000's (the container's user), and closed to everyone else, as data/ is.
 cp ../auth.conf.example ../auth.conf
-mkdir -p ../data && sudo chown 1000:1000 ../data    # the container runs as uid 1000
+mkdir -p ../data
+sudo chown 1000:1000 ../auth.conf ../data && sudo chmod 600 ../auth.conf && sudo chmod 700 ../data
 # The compose file mounts an email script too: the no-op one unless the server sends mail
 # (Email Delivery, below)
 cp email/send-email.sh.example-noop email/send-email.sh && chmod +x email/send-email.sh
@@ -125,12 +141,13 @@ curl https://auth.yourdomain.com/health
 ### Maintenance
 
 ```bash
-# View logs
+# View logs (each container keeps its last 50 MB: logging, in docker-compose.yml. With
+# `docker run`, --log-opt max-size sets a limit; without one the log grows until the disk is full)
 docker compose logs -f auth-server --tail 10
 
 # View logs (filtered — hide health checks, static assets, routine 200s)
 docker logs auth-server 2>&1 | grep -v -E \
-  "GET /health|Sending 200 response|Accepted connection|GET /(css|js|favicon|images)/"
+  ": 200 \(|GET /(css|js|favicon|images)/"
 
 # Restart
 docker compose restart
@@ -138,10 +155,24 @@ docker compose restart
 # Update (rebuild and restart)
 docker compose up -d --build
 
+# An update that changes nginx/: render the template again (step 2), check the result, and
+# restart nginx. A reload isn't enough, the 12-hourly one included: nginx.conf is mounted
+# as a single file, and git replaces a file it updates, so the running container goes on
+# reading the one it started with until it restarts. For the same reason the check runs
+# in a container of its own, which mounts the files the pull left: `exec` into the
+# running one would check the nginx.conf it started with.
+envsubst '${DOMAIN}' < nginx/conf.d/default.conf.template > nginx/conf.d/default.conf
+docker compose run --rm --no-deps nginx nginx -t
+docker compose restart nginx
+
 # Certificate renewal is automatic (certbot checks every 12h, nginx reloads to pick up new certs).
-# To force a manual renewal:
-docker compose run --rm certbot renew
+# To check for one now, and serve it. The entrypoint is named because the service's own is a
+# loop that never returns, and the webroot because the first certificate (step 3) was made
+# with certbot's own server, which needs port 80:
+docker compose run --rm --entrypoint certbot certbot renew --webroot -w /var/www/certbot
 docker compose exec nginx nginx -s reload
+# certbot renews a certificate near its end only. To replace one sooner, after a key leak
+# say, add --force-renewal to the first command.
 
 # A maintenance run (--drophistory, --rekey; sql/README.md) needs every instance stopped;
 # it refuses to run otherwise, and an instance won't start while it runs
@@ -174,11 +205,10 @@ Instances that share one database should run the same `auth.conf`. `client_id_do
 particular is read at start: turn it on in every instance, and restart them all, before
 registering the first MCP agent (`auth.conf.example` says why).
 
-The server itself sends only three security headers: `X-Content-Type-Options: nosniff`,
-`X-Frame-Options: SAMEORIGIN` and `Content-Security-Policy: frame-ancestors 'self'`.
-Everything else the shipped nginx config adds (HSTS, Referrer-Policy,
-Permissions-Policy, and the full CSP as a header rather than the pages' `<meta>` tag)
-has to come from whatever sits in front of the server. With an ALB, that means
+The server itself sends `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`
+and its full `Content-Security-Policy` on every response. What the shipped nginx config
+adds besides (HSTS, Referrer-Policy, Permissions-Policy and `X-XSS-Protection: 0`) has to
+come from whatever sits in front of the server. With an ALB, that means
 configuring the load balancer's header settings or the WAF to add them.
 
 Set `client_ip_header = x-forwarded-for` in auth.conf. The client address the server
@@ -195,10 +225,13 @@ last entry. (Putting nginx between the ALB and the server, with `real_ip` config
 2. Create a service user: `useradd -r -s /bin/false authserver`
 3. Place the project in `/opt/auth-server` and configure `auth.conf`. Set `server_host` to the
    public hostname and `encryption_key` before the first start: bootstrap stores the console's
-   URLs from `server_host`, and can't be re-run to change them. Set `password_min_length` (8 to
-   43) and `strict = true`, so the server refuses to start on the placeholder key or a shorter
-   password minimum
-4. Set ownership: `chown -R authserver:authserver /opt/auth-server/data`
+   URLs from `server_host` ([Changing `server_host`](#changing-server_host) says how to change
+   them later). Set `password_min_length` (8 to
+   43) and `strict = true`, so the server refuses to start on the placeholder key, a shorter
+   password minimum, or passwords hashed with too few PBKDF2 iterations
+4. Give `data/` and `auth.conf`, which hold the accounts and the encryption key, to the service
+   user and close them to everyone else, in `/opt/auth-server`:
+   `chown -R authserver:authserver data auth.conf && chmod 700 data && chmod 600 auth.conf`
 5. Create the systemd unit file at `/etc/systemd/system/auth-server.service`:
 
 ```ini
@@ -211,6 +244,9 @@ ExecStart=/opt/auth-server/auth-server
 WorkingDirectory=/opt/auth-server
 User=authserver
 Restart=always
+# A stop signals the server alone, which waits a few seconds for an email being sent: by
+# default systemd would signal the email command with it
+KillMode=mixed
 
 [Install]
 WantedBy=multi-user.target
@@ -229,6 +265,61 @@ systemctl start auth-server
 systemctl status auth-server
 ```
 
+## Changing `server_host`
+
+Bootstrap stores the console's API address and redirect URI, made from `server_host`. Once the
+server has another name, `/admin` tells everyone "No management setups found" until both are
+changed as well. With the server running under its new name, make a key for the console's
+organization, on the server's host (`system`, unless bootstrap was given another code name; with
+Docker Compose, `docker exec auth-server ./auth-server ...`):
+
+```bash
+./auth-server --admin POST /api/admin/organization-keys '{"organization_code_name": "system"}'
+```
+
+Then, with the `key_id` and `secret` it answers, and the ids each call answers:
+
+```bash
+NEW=https://auth.new.example
+call() { curl -s -H "X-Org-Key-Id: <key_id>" -H "X-Org-Key-Secret: <secret>" \
+              -H "Content-Type: application/json" "$@"; echo; }
+call "$NEW/api/admin/organizations"                                # the organization's id
+call "$NEW/api/admin/resource-servers?organization_id=<its id>"    # management_api's id
+call "$NEW/api/admin/clients?organization_id=<its id>"             # management_ui's id
+call -X PUT "$NEW/api/admin/resource-servers?id=<management_api's id>" \
+     -d "{\"address\": \"$NEW/api\"}"
+call -X POST "$NEW/api/admin/client-redirect-uris" \
+     -d "{\"client_id\": \"<management_ui's id>\", \"redirect_uri\": \"$NEW/callback\"}"
+```
+
+The console opens again. What's left is to take away its redirect URI under the name before, in
+the console, and to revoke the key (`DELETE /api/admin/organization-keys`, on the admin listener).
+
+The name is also the issuer (`iss`) in every token, which resource servers and apps check; the
+`authUrl` given to apps on the bundled library; and the address in links already emailed, which
+stop working when the name does.
+
+## Backups
+
+**SQLite**: don't copy `data/auth.db` while the server runs. The latest writes, which on a small
+server can be weeks of them, are in `data/auth.db-wal` until SQLite folds them in, and a copy
+without them opens with no complaint. SQLite makes a whole one, server running or not. As the
+server's user or root, and with `docker compose` on the host, since the image has no `sqlite3`:
+
+```bash
+(umask 077 && sqlite3 data/auth.db ".backup 'data/auth-backup.db'")
+```
+
+It holds every account, so the umask closes it to other users from its first byte, and `data/` is
+closed to them and ignored by git. Then move it to another host, where it's a backup. Or stop
+the server and copy `data/auth.db`, with `data/auth.db-wal` if it's still there, as it is after a
+stop that wasn't clean.
+
+**PostgreSQL**: `pg_dump`, or the provider's snapshots.
+
+A backup is of no use without `encryption_key`, and with it holds every account: keep the key
+as safely, and not beside it.
+
 ## Configuration
 
 The server loads `auth.conf` from its working directory. These settings can also be set by
@@ -239,9 +330,10 @@ start instead). Set but empty, a variable counts as unset, which is how docker-c
 `${VAR:-}` passes one the host didn't set; a text setting is the exception, taking empty as its
 value (an empty `AUTH_ADMIN_SOCKET` means no socket). A text variable is taken as it is, spaces
 included, since a secret's spaces are its own; `AUTH_SERVER_HOST` is the exception, trimmed as
-the file trims every value. An empty `server_host`, from the file or `AUTH_SERVER_HOST`, refuses
-the start: the server's public address is built from it. So does an empty `db_path` with
-SQLite, which would otherwise open a temporary database.
+the file trims every value. A `server_host` that isn't what a browser shows after `https://`
+(empty, `https://auth.example.com`, `Auth.Example.com`, `auth.example.com:443`), from the file or
+`AUTH_SERVER_HOST`, refuses the start: the server's public address is built from it. So does an
+empty `db_path` with SQLite, which would otherwise open a temporary database.
 
 | Environment Variable  | auth.conf key    | Description              | Default        |
 |-----------------------|------------------|--------------------------|----------------|
@@ -256,7 +348,7 @@ SQLite, which would otherwise open a temporary database.
 | `AUTH_DB_OWNER_ROLE`  | `db_owner_role`  | Schema owner role        | (db_user)      |
 | `AUTH_ENCRYPTION_KEY` | `encryption_key` | Field encryption key     | `customize_me` |
 | `AUTH_ENCRYPTION_KEY_PREVIOUS` | `encryption_key_previous` | The key data is sealed under now, for `--rekey` only | — |
-| `AUTH_STRICT`         | `strict`         | Refuse to start on the placeholder key or a password minimum under 8 | `false` |
+| `AUTH_STRICT`         | `strict`         | Refuse to start on the placeholder key, a password minimum under 8, or PBKDF2 passwords under 600000 iterations | `false` |
 | `AUTH_ADMIN_SOCKET`   | `admin_socket`   | The admin API's Unix socket (empty: none) | `./data/admin.sock` |
 | `AUTH_ADMIN_PORT`     | `admin_port`     | The admin API on loopback TCP too (0: not) | `0` |
 | `AUTH_LOG_LEVEL`      | `log_level`      | `debug/info/warn/error`  | `info`         |
@@ -276,10 +368,18 @@ SQLite, which would otherwise open a temporary database.
 | `AUTH_EMAIL_FROM`     | `email_from`     | Sender address           | —              |
 | `AUTH_EMAIL_FROM_NAME`| `email_from_name`| Sender display name      | —              |
 
-Each of these except the history, cleaner and retention ones can have its variable renamed by
-a `<key>_env` setting in `auth.conf` (e.g., `db_password_env = MY_SECRET`), to match your
-infrastructure's naming conventions; those three groups keep the names above. See `auth.conf.example` for the full list of
-configuration options including password policy, session TTL, token limits, and cleaner settings.
+Each of these except `AUTH_CLIENT_ID_DOCUMENTS` and the history, cleaner and retention ones can
+have its variable renamed by a `<key>_env` setting in `auth.conf` (e.g., `db_password_env = MY_SECRET`),
+to match your infrastructure's naming conventions; the rest keep the names above. See
+`auth.conf.example` for the full list of configuration options including password policy, session
+TTL, token limits, and cleaner settings.
+
+**A PostgreSQL database on another host should prove it's yours.** By default libpq takes any
+certificate, or none, so whatever answers at `db_host` receives the password. libpq reads the
+fix from the environment: `PGSSLMODE=verify-full`, and `PGSSLROOTCERT` naming a file with the CA
+that signed the database's certificate (a cloud provider publishes its own). `db_host` must be the
+name the certificate is for. Under compose, set both in `deployment/.env` and put the file in
+`data/`, which the container sees as `/app/data`.
 
 ## Email Delivery (Optional)
 
@@ -332,13 +432,26 @@ Set `EMAIL_SUPPORT=1` in `deployment/.env`. If your email script needs additiona
 (e.g., `aws-cli`), set `EXTRA_PACKAGES` in `.env` as well. The compose file volume-mounts
 `deployment/email/send-email.sh` into the container automatically.
 
+Whenever that script changes, send yourself a message through it as the server would, from
+inside the container. A user is told a link was sent once the command has started, so one that
+fails shows only as a warning in the server's log:
+
+```bash
+docker exec -i auth-server ./deployment/email/send-email.sh <<'EOF'
+{"to":"you@example.com","from":"noreply@yourdomain.com","from_name":"Auth System","subject":"Test","body_text":"It works","body_html":"<p>It works</p>"}
+EOF
+```
+
 ## Production Hardening
 
 ### Secrets
 
 The default setup loads database credentials from `.env` into container environment variables.
 This is standard for single-server deployments. For higher-security environments, be aware that
-environment variables are visible via `docker inspect` and `/proc/1/environ` inside the container.
+environment variables are visible via `docker inspect`, and inside the container to anything
+running as the server's user, the email command included: the server wipes the database password
+and the encryption keys from its own environment once it has read them, but every process Docker
+starts there, the health check's twice a minute among them, is given them again.
 Alternatives include Docker Swarm secrets or mounting a credentials file as a read-only volume.
 
 ### Resource Limits
@@ -364,6 +477,11 @@ services:
           memory: 128M
           cpus: '0.5'
 ```
+
+With a `cpus` limit, set `server_workers` in `auth.conf` to match, 2 here. Left at 0, it's one
+for each core of the host, whatever the container may use, and each can be hashing a password at
+once, in 64 MiB: on a host with 16 cores or more, a burst of sign-ins could take the whole of
+that 1G, and the kernel would kill the server.
 
 ## Building the Image
 

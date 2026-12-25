@@ -131,6 +131,14 @@ void db_result_free(db_result_t *result);
 int db_prepare(db_handle_t *db, db_stmt_t **stmt, const char *sql);
 
 /*
+ * The same, for SQL whose text a request shapes, such as an update that names only the
+ * columns it was sent. db_prepare keeps each text it's given planned on the connection, for
+ * the next time, and there's room for the code's own, not for every combination a request
+ * can ask for.
+ */
+int db_prepare_once(db_handle_t *db, db_stmt_t **stmt, const char *sql);
+
+/*
  * Bind text/string parameter
  *
  * Parameters:
@@ -181,6 +189,9 @@ int db_bind_text_or_null(db_stmt_t *stmt, int index, const char *value);
  *   DB_ROW  (100) - Row available, use db_column_* to access
  *   DB_DONE (101) - No more rows
  *   negative      - Error occurred
+ *
+ * A write outside a transaction has committed by the time its first call returns, rows
+ * from RETURNING or not: one whose commit fails returns the error, never a row.
  */
 int db_step(db_stmt_t *stmt);
 

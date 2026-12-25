@@ -715,19 +715,14 @@ size_t json_escaped_len(const char *src) {
 static void jsonbuf_grow(JsonBuf *jb, size_t needed) {
     if (jb->error) return;
 
-    size_t new_cap = jb->cap;
-    while (new_cap < needed) {
-        if (new_cap > JSONBUF_MAX_CAP / 2) {
-            jb->error = 1;
-            return;
-        }
-        new_cap *= 2;
-    }
-
-    if (new_cap > JSONBUF_MAX_CAP) {
+    if (needed > JSONBUF_MAX_CAP) {
         jb->error = 1;
         return;
     }
+
+    size_t new_cap = jb->cap;
+    while (new_cap < needed) new_cap *= 2;
+    if (new_cap > JSONBUF_MAX_CAP) new_cap = JSONBUF_MAX_CAP;
 
     char *new_buf = realloc(jb->buf, new_cap);
     if (!new_buf) {

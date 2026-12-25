@@ -19,9 +19,10 @@ int session_authenticate_and_create(db_handle_t *db,
                                      const char *user_agent,
                                      int session_ttl_seconds,
                                      char **out_session_token,
-                                     long long *out_user_pin) {
+                                     long long *out_user_pin,
+                                     int *out_require_mfa) {
     /* username may be an email address (routed by @ detection below) */
-    if (!db || !username || !password || !out_session_token || !out_user_pin) {
+    if (!db || !username || !password || !out_session_token || !out_user_pin || !out_require_mfa) {
         log_error("Invalid arguments to session_authenticate_and_create");
         return -2;
     }
@@ -31,13 +32,15 @@ int session_authenticate_and_create(db_handle_t *db,
     unsigned char user_id[16];
     int valid;
 
-    /* No username has an '@', so one means an address, in every build: without
-       email support an invitation verifies it, and an account provisioned with
-       only an address has nothing else to sign in with */
+    /* No username has an '@', so one means an address, in every build. Only a
+       verified address signs in, and only a link that reached the mailbox verifies
+       one, so on a server that can't email, an address finds an account only if it
+       was verified while the server could; its accounts sign in by username */
     if (strchr(username, '@'))
-        valid = user_verify_password_by_email(db, username, password, &user_pin, user_id);
+        valid = user_verify_password_by_email(db, username, password, &user_pin, user_id,
+                                              out_require_mfa);
     else
-        valid = user_verify_password(db, username, password, &user_pin, user_id);
+        valid = user_verify_password(db, username, password, &user_pin, user_id, out_require_mfa);
 
     if (valid != 1) {
         if (valid == 0) {

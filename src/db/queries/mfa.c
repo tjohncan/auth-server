@@ -38,11 +38,13 @@ int mfa_method_create(db_handle_t *db,
         return -1;
     }
 
-    /* Insert MFA method (is_confirmed defaults to 0) */
+    /* Insert MFA method (is_confirmed defaults to 0), up to the account's most */
     const char *sql =
         "INSERT INTO " TBL_USER_MFA " "
         "(id, user_account_pin, mfa_method, display_name, secret) "
-        "VALUES (" P"1, " P"2, " P"3, " P"4, " P"5)";
+        "SELECT " P"1, " P"2, " P"3, " P"4, " P"5 "
+        "WHERE (SELECT COUNT(*) FROM " TBL_USER_MFA " WHERE user_account_pin = " P"2) < " P"6 "
+        "RETURNING pin";
 
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
@@ -55,11 +57,16 @@ int mfa_method_create(db_handle_t *db,
     db_bind_text(stmt, 3, mfa_method, -1);
     db_bind_text(stmt, 4, display_name, -1);
     db_bind_text(stmt, 5, secret, -1);
+    db_bind_int(stmt, 6, USER_MFA_METHODS_MAX);
 
     int rc = db_step(stmt);
     db_finalize(stmt);
 
-    if (rc != DB_DONE) {
+    if (rc == DB_DONE) {
+        log_info("MFA method not created: the account has its most already");
+        return 1;
+    }
+    if (rc != DB_ROW) {
         log_error("Failed to insert MFA method");
         return -1;
     }
@@ -323,7 +330,7 @@ int mfa_method_get_by_id(db_handle_t *db,
      * methods, new pins) clears it. */
     const char *sql =
         "SELECT M.id, M.pin, M.user_account_pin, M.mfa_method, M.display_name, M.secret, "
-        "       M.is_confirmed, M.confirmed_at, "
+        "       M.is_confirmed, " TIMESTAMP_TEXT("M.confirmed_at") ", "
         "       EXISTS ("
         "           SELECT 1 FROM " TBL_USER_MFA_USAGE " "
         "           WHERE user_mfa_pin = M.pin "
@@ -411,14 +418,14 @@ int mfa_method_list(db_handle_t *db,
 
     static const char *sql_confirmed =
         "SELECT id, pin, user_account_pin, mfa_method, display_name, secret, "
-        "       is_confirmed, confirmed_at "
+        "       is_confirmed, " TIMESTAMP_TEXT("confirmed_at") " "
         "FROM " TBL_USER_MFA " "
         "WHERE user_account_pin = " P"1 AND is_confirmed = " BOOL_TRUE " "
         "ORDER BY confirmed_at ASC";
 
     static const char *sql_all =
         "SELECT id, pin, user_account_pin, mfa_method, display_name, secret, "
-        "       is_confirmed, confirmed_at "
+        "       is_confirmed, " TIMESTAMP_TEXT("confirmed_at") " "
         "FROM " TBL_USER_MFA " "
         "WHERE user_account_pin = " P"1 "
         "ORDER BY pin ASC";
@@ -590,8 +597,14 @@ int mfa_method_delete(db_handle_t *db, const unsigned char *method_id) {
     if (confirmed_count == 0) {
         /* Revoke active recovery codes since user has no MFA methods left */
         recovery_code_set_t active_set;
-        if (recovery_code_set_get_active(db, user_account_pin, &active_set) == 0) {
-            /* Found active set - revoke it */
+        int found = recovery_code_set_get_active(db, user_account_pin, &active_set);
+        if (found < 0) {
+            /* Not "none": the codes would stay active on an account without MFA */
+            log_error("Failed to look up the recovery codes");
+            db_execute_trusted(db, "ROLLBACK");
+            return -1;
+        }
+        if (found == 0) {
             if (recovery_code_set_revoke(db, active_set.id) != 0) {
                 log_error("Failed to revoke recovery codes");
                 OPENSSL_cleanse(&active_set, sizeof(active_set));
@@ -778,7 +791,8 @@ int recovery_code_set_get_active(db_handle_t *db,
 int recovery_code_verify(db_handle_t *db,
                          long long user_account_pin,
                          const unsigned char *session_id,
-                         const char *code) {
+                         const char *code,
+                         const char *source_ip) {
     if (!db || !session_id || !code) {
         log_error("Invalid arguments to recovery_code_verify");
         return -1;
@@ -831,6 +845,7 @@ int recovery_code_verify(db_handle_t *db,
         "UPDATE " TBL_RECOVERY_CODE " "
         "SET is_used = " BOOL_TRUE ", "
         "    used_at = " NOW ", "
+        "    used_from_ip = " P"3, "
         "    updated_at = " NOW " "
         "WHERE recovery_code_set_pin = ("
         "    SELECT pin FROM " TBL_RECOVERY_CODE_SET " "
@@ -858,6 +873,7 @@ int recovery_code_verify(db_handle_t *db,
 
     db_bind_blob(use_stmt, 1, set.id, 16);
     db_bind_text(use_stmt, 2, hash_hex, -1);
+    db_bind_text_or_null(use_stmt, 3, source_ip);
     OPENSSL_cleanse(&set, sizeof(set));
 
     int rc = db_step(use_stmt);

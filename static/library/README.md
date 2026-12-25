@@ -8,7 +8,7 @@ Drop-in JavaScript library for OAuth2 authorization code flow with PKCE (S256).
 - Automatic token storage (localStorage default, configurable)
 - Automatic token refresh with proactive scheduling
 - Transparent 401 retry with fresh tokens
-- Concurrent refresh de-duplication
+- Concurrent refresh de-duplication, across tabs too
 - Session expiry callbacks
 - Helper methods for authenticated API requests
 - Zero dependencies, pure vanilla JS
@@ -74,8 +74,8 @@ try {
 
 ```javascript
 // fetchWithToken auto-refreshes expired tokens and retries on 401
-const response = await client.fetchWithToken('/api/user/profile');
-const profile = await response.json();
+const response = await client.fetchWithToken('https://api.example.com/orders');
+const orders = await response.json();
 
 // Manual token usage (no auto-refresh)
 const tokens = client.getTokens();
@@ -103,6 +103,7 @@ new OAuthClient(config)
 - `config.onSessionExpired` (function, optional) - Called when session cannot be recovered (refresh token expired or revoked). Not called for this instance's own `logout()`
 - `config.onTokenRefresh` (function, optional) - Called after successful token refresh with new token data
 - `config.tokenStorage` (string, optional) - Token storage: `'local'` (default, cross-tab) or `'session'` (per-tab, disables cross-tab coordination)
+- `config.issuer` (string, optional) - The issuer the server names in its authorization responses, as its metadata's `issuer` gives it (default: `authUrl`, without a trailing slash). Set it only if the app reaches the server by a URL other than its public one
 
 The library sends no `resource`, so the client needs exactly one linked resource server. With more, the code exchange and every refresh answer `invalid_target`.
 
@@ -137,7 +138,9 @@ const tokens = await client.handleCallback();
 }
 ```
 
-**Throws:** Error if authorization failed or parameters invalid
+**Throws:** Error if authorization failed or parameters invalid, or if the response doesn't name the server's issuer (`iss`, RFC 9207). The server names itself in every authorization response, so one naming another issuer, or none, was carried in from elsewhere (a mix-up), and its code, or its error, isn't the server's. The server's own error (`OAuth error: ...`) is reported only for a sign-in this tab started, by its `state`, so a link someone else wrote can't put words on your callback page
+
+**In another tab:** a sign-in finishes in the tab that started it, which holds its state and PKCE verifier (`sessionStorage`). A link from an email opens in another tab, so there `handleCallback()` throws "This sign-in isn't the one this tab started". By then the user is signed in to the auth server, so calling `authorize()` again goes straight through, with no password. If your users sign in by emailed links, offer them that beside the message
 
 ---
 
@@ -157,7 +160,7 @@ const freshTokens = await client.startAutoRefresh();
 
 #### `refreshAccessToken()`
 
-Manually trigger a token refresh. Concurrent calls are de-duplicated — only one network request will be in flight at a time.
+Manually trigger a token refresh. Concurrent calls are de-duplicated — only one network request will be in flight at a time. Tabs that share tokens take turns: one refreshes, however long the server takes to answer, and the others wait and use what it stored.
 
 ```javascript
 const tokens = await client.refreshAccessToken();
@@ -232,19 +235,21 @@ const expired = client.tokensExpired(tokens);  // Check specific tokens
 
 #### `clearTokens()`
 
-Removes tokens and PKCE data from storage, releases the cross-tab refresh lock if this tab holds it, and cancels any scheduled refresh.
+Removes tokens and PKCE data from storage, and cancels any scheduled refresh.
 
 ```javascript
 client.clearTokens();
 ```
 
-This only makes this browser forget the tokens. The refresh token stays valid at the server until it expires. To end a session, call `logout()`.
+This only makes this browser forget the tokens. The refresh token stays valid at the server until it expires. To end the app's session, call `logout()`.
 
 ---
 
 #### `logout()`
 
-Logs out: clears local state as `clearTokens()` does, then revokes the refresh token at the server, which revokes its whole grant. A refresh in flight finds the tokens gone and stores nothing. Until a session is stored again, this instance doesn't call `onSessionExpired`: a refresh or request still in flight that finds the tokens gone just fails. The revocation is sent with `keepalive`, so it goes out even if the page navigates away before it's answered. If it can't be sent (offline, server down), the user is still logged out on this device.
+Logs out: clears local state as `clearTokens()` does, then revokes at the server the refresh token, which revokes its whole grant, or, for a client that issues no refresh token, the access token. A refresh in flight finds the tokens gone and stores nothing. Until a session is stored again, this instance doesn't call `onSessionExpired`: a refresh or request still in flight that finds the tokens gone just fails. The revocation is sent with `keepalive`, so it goes out even if the page navigates away before it's answered. If it can't be sent (offline, server down), the app is still logged out on this device.
+
+The user's session at the auth server stays open, as single sign-on has it: the next `authorize()`, by this app or another, goes straight through as the same user, with no password. On a shared computer, tell the user to log out at the server too, with Log Out in its console (`/admin`).
 
 ```javascript
 await client.logout();
@@ -256,7 +261,7 @@ await client.logout();
 
 Cancels the scheduled refresh timer and removes the cross-tab `storage` listener. Call when the client instance is no longer needed (e.g., on page unload or when switching accounts).
 
-Deliberately does **not** release the refresh lock. A tab destroyed mid-refresh keeps its claim until the 10-second TTL expires, and that window is what lets its in-flight response still land and write the new tokens for other tabs to pick up. Past storing them, a destroyed instance schedules no refresh and calls none of its callbacks. Releasing eagerly would hand the lock to a tab that would then send the old refresh token — already invalidated by the in-flight rotation — and take an `invalid_grant` that logs every tab out.
+A refresh in flight still finishes and stores its tokens for other tabs, which wait for it: the token it sent is spent, and sent again it would log every tab out. Past storing them, a destroyed instance schedules no refresh and calls none of its callbacks.
 
 ```javascript
 client.destroy();
@@ -282,8 +287,7 @@ The auth server issues a new refresh token with each refresh response (token rot
 The library stores data in browser storage using these keys:
 
 **Token storage** (localStorage by default, configurable via `tokenStorage`):
-- `tokens_{clientId}` - Access and refresh tokens with expiration
-- `refresh_lock_{clientId}` - Cross-tab refresh coordination lock
+- `tokens_{clientId}` - Access and refresh tokens with expiration, and when they were stored (`stored_at`), by which tabs tell whose are the newest
 
 **sessionStorage:**
 - `pkce_{clientId}` - PKCE code verifier (temporary, cleared after token exchange)
@@ -307,5 +311,6 @@ See `admin.html` and `callback.html` in this repository for a complete working e
 Requires browsers with:
 - ES6+ support (classes, async/await, arrow functions)
 - Web Crypto API (`crypto.subtle.digest`)
+- Web Locks API (`navigator.locks`), by which tabs take turns to refresh: Chrome 69, Edge 79, Firefox 96, Safari 15.4 or later. Like Web Crypto, it needs HTTPS, or `localhost`
 - localStorage
 - TextEncoder

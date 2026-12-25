@@ -32,6 +32,7 @@
  *   session_ttl_seconds - Session lifetime in seconds
  *   out_session_token   - Output: Session token for cookie (caller must free)
  *   out_user_pin        - Output: User PIN (for response/logging)
+ *   out_require_mfa     - Output: whether the user requires a second factor
  *
  * Returns: 0 on success (credentials valid, session created),
  *          -1 if the credentials are invalid,
@@ -44,6 +45,7 @@ int session_authenticate_and_create(db_handle_t *db,
                                      const char *user_agent,
                                      int session_ttl_seconds,
                                      char **out_session_token,
-                                     long long *out_user_pin);
+                                     long long *out_user_pin,
+                                     int *out_require_mfa);
 
 #endif /* HANDLERS_SESSION_H */

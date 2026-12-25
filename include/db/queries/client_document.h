@@ -37,8 +37,12 @@ int client_document_resource_server(db_handle_t *db, const unsigned char *resour
                                     long long *out_organization_pin,
                                     char *out_address, size_t address_size);
 
-/* Whether a URL is any resource server's address, in any organization: 1 yes, 0 no, -1 */
-int client_document_url_is_resource(db_handle_t *db, const char *url);
+/*
+ * Whether a URL is any resource server's address, in any organization, active or not:
+ * 1 yes, with one such server's UUID (16 bytes) and its organization's code name; 0 no; -1
+ */
+int client_document_url_is_resource(db_handle_t *db, const char *url, unsigned char *out_id,
+                                    char *out_org, size_t org_size);
 
 /*
  * Whether a URL is registered for a resource server other than resource_server_pin
@@ -146,7 +150,7 @@ int client_document_redirect_uri_allowed(db_handle_t *db, long long document_pin
                                          const char *redirect_uri);
 
 
-/* An agent a user has connected: a document client they hold a live refresh token for */
+/* An agent a user has connected: a document client they hold a live token of */
 typedef struct {
     unsigned char client_id[16];
     long long client_pin;
@@ -158,7 +162,8 @@ typedef struct {
 
 /*
  * The agents a user has connected, oldest first, at most max: the document clients they
- * hold a live refresh token for (not revoked, the newest of its chain, not expired).
+ * hold a live grant of. That's a refresh token (not revoked, the newest of its chain, not
+ * expired), or an access token, all that a sign-in with no refresh token leaves.
  * Returns 0 with them (the caller frees *out), or -1.
  */
 int client_document_connected_apps(db_handle_t *db, long long user_account_pin, int max,

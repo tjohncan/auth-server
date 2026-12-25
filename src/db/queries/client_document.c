@@ -54,15 +54,30 @@ static int exists(db_stmt_t *stmt, const char *what) {
     return -1;
 }
 
-int client_document_url_is_resource(db_handle_t *db, const char *url) {
-    const char *sql = "SELECT 1 FROM " TBL_RESOURCE_SERVER " WHERE address = " P"1 LIMIT 1";
+int client_document_url_is_resource(db_handle_t *db, const char *url, unsigned char *out_id,
+                                    char *out_org, size_t org_size) {
+    const char *sql =
+        "SELECT RS.id, O.code_name FROM " TBL_RESOURCE_SERVER " RS "
+        "JOIN " TBL_ORGANIZATION " O ON O.pin = RS.organization_pin "
+        "WHERE RS.address = " P"1 LIMIT 1";
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
         log_error("Failed to prepare the client document URL's resource check");
         return -1;
     }
     db_bind_text(stmt, 1, url, -1);
-    return exists(stmt, "whether a client document URL is a resource server's address");
+    int rc = db_step(stmt);
+    const unsigned char *id = rc == DB_ROW ? db_column_blob(stmt, 0) : NULL;
+    int found = id && db_column_bytes(stmt, 0) == 16;
+    if (found) {
+        memcpy(out_id, id, 16);
+        str_copy(out_org, org_size, (const char *)db_column_text(stmt, 1));
+    }
+    db_finalize(stmt);
+    if (found) return 1;
+    if (rc == DB_DONE) return 0;
+    log_error("Error checking whether a client document URL is a resource server's address");
+    return -1;
 }
 
 int client_document_address_taken(db_handle_t *db, const char *url, const char *address,
@@ -599,25 +614,35 @@ int client_document_connected_apps(db_handle_t *db, long long user_account_pin, 
                                    client_document_connected_t **out, int *out_count) {
     *out = NULL;
     *out_count = 0;
-    /* By idx_refresh_token_user_client. A grant's newest refresh token is the one not
-       exchanged; an older one, exchanged, doesn't make a connection of its own. When the
-       user connected the app is when its grant began: the issue time of the chain's first
-       token (O), which the cleaner keeps while the chain lives. The newest token's time is
-       only the last refresh. */
+    /* An app is connected while the user holds a live grant of it: a refresh token, by
+       idx_refresh_token_user_client, or an access token, by idx_access_token_user_client,
+       which is all a sign-in that issued no refresh token leaves. A grant's newest refresh
+       token is the one not exchanged; an older one, exchanged, doesn't make a connection
+       of its own. When the user connected the app is when its oldest live grant began: for
+       a refresh chain, the issue time of its first token (O), which the cleaner keeps while
+       the chain lives, since the newest token's time is only the last refresh. */
     const char *sql =
         "SELECT C.id, C.pin, D.url, C.display_name, MIN(RS.display_name), "
-        UNIX_TS("MIN(O.issued_at)") " "
-        "FROM " TBL_REFRESH_TOKEN " T "
-        "JOIN " TBL_REFRESH_TOKEN " O ON O.id = COALESCE(T.origin_refresh_token_id, T.id) "
-        "JOIN " TBL_CLIENT " C ON C.pin = T.client_pin "
+        UNIX_TS("MIN(G.began)") " "
+        "FROM ("
+            "SELECT T.client_pin AS client_pin, O.issued_at AS began "
+            "FROM " TBL_REFRESH_TOKEN " T "
+            "JOIN " TBL_REFRESH_TOKEN " O ON O.id = COALESCE(T.origin_refresh_token_id, T.id) "
+            "WHERE T.user_account_pin = " P"1 AND T.is_revoked = " BOOL_FALSE " "
+            "AND T.is_exchanged = " BOOL_FALSE " "
+            "AND (T.expected_expiry IS NULL OR T.expected_expiry > " NOW ") "
+            "UNION ALL "
+            "SELECT A.client_pin, A.issued_at "
+            "FROM " TBL_ACCESS_TOKEN " A "
+            "WHERE A.user_account_pin = " P"1 AND A.is_revoked = " BOOL_FALSE " "
+            "AND A.expected_expiry > " NOW
+        ") G "
+        "JOIN " TBL_CLIENT " C ON C.pin = G.client_pin "
         "JOIN " TBL_CLIENT_DOCUMENT " D ON D.client_pin = C.pin "
         "JOIN " TBL_CLIENT_RESOURCE_SERVER " L ON L.client_pin = C.pin "
         "JOIN " TBL_RESOURCE_SERVER " RS ON RS.pin = L.resource_server_pin "
-        "WHERE T.user_account_pin = " P"1 AND T.is_revoked = " BOOL_FALSE " "
-        "AND T.is_exchanged = " BOOL_FALSE " "
-        "AND (T.expected_expiry IS NULL OR T.expected_expiry > " NOW ") "
         "GROUP BY C.id, C.pin, D.url, C.display_name "
-        "ORDER BY MIN(O.issued_at) "
+        "ORDER BY MIN(G.began) "
         "LIMIT " P"2";
     db_stmt_t *stmt = NULL;
     if (db_prepare(db, &stmt, sql) != 0) {
