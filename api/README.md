@@ -1864,11 +1864,13 @@ port. The agent's client UUID can't sign in on its own, since it has no redirect
 ordinary kind.
 
 Every such sign-in asks the user. Once the user is signed in, `/authorize` answers **200** with
-a consent page. It leads with the client ID's host, which is what the operator registered. It
-shows the document's `client_name` labeled as the app's own name for itself, and where the
+a consent page. It leads with the client ID's host, which is what the operator registered, and
+the resource server: its `display_name`, which its organization can change to anything, and beside
+it the host of its `address`, which the request had to match. It names the account that's signed
+in. It shows the document's `client_name` labeled as the app's own name for itself, and where the
 sign-in finishes: the redirect URI's host, or, for a loopback or custom-scheme redirect URI, a
-program on this computer, with a warning that nothing can prove which. Then come the resource
-server and the scopes asked for.
+program on this computer, with a warning that nothing can prove which. Last come the scopes asked
+for, one to a line: they're whatever the link says, so they're shown as its words, not the page's.
 
 Allow and Deny are links back to the same request with `consent=<token>` appended. The token
 holds for this browser's session, this exact request and ten minutes. It must be the request's

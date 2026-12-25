@@ -50,6 +50,26 @@ input[type="email"] {
 .page-hint { margin-top: 16px; }
 .display-email { font-size: 18px; margin-bottom: 24px; }
 
+/* Consent: the scopes are the app's words, so each is boxed, on a line of its own, and they
+   can't read as a sentence of the page's */
+.consent-scopes {
+    margin: 4px 0;
+    padding: 0;
+    list-style: none;
+}
+.consent-scopes li {
+    margin: 4px 0;
+    font-size: 14px;
+    color: #ccc;
+}
+.consent-scopes code {
+    display: inline-block;
+    padding: 1px 6px;
+    border: 1px solid #444;
+    border-radius: 4px;
+    overflow-wrap: anywhere;
+}
+
 /* Consent: Allow and Deny wait until the page has been in front of the user
    (js/consent-arm.js, which sets consent-waiting) */
 .consent-waiting .consent-actions a {

@@ -1094,7 +1094,7 @@ static int test_redirect_uris(void) {
         char authorize_target[512];
         snprintf(authorize_target, sizeof(authorize_target),
                  "/authorize?response_type=code&client_id=%s&redirect_uri=%s&state=st8"
-                 "&code_challenge=%s&code_challenge_method=S256",
+                 "&scope=press%%20Allow&code_challenge=%s&code_challenge_method=S256",
                  g_ui_client, loopback[i].presented, PKCE_CHALLENGE);
         r = request("GET", authorize_target, g_admin_cookie, NULL, NULL, NULL);
         status = r.status;
@@ -1115,7 +1115,10 @@ static int test_redirect_uris(void) {
     const char *port_uri = "http://localhost:54321/callback";
     size_t port_len = strlen(port_uri);
     char allow[4096], deny[4096], code[2048] = "";
-    int named = strstr(page, "<h1>Management UI</h1>") != NULL;
+    /* The client and the account, and the scopes each on a line of its own: any program can
+       write this link, and its words mustn't read as the page's */
+    int named = strstr(page, "<h1>Management UI</h1>") && strstr(page, "<strong>admin</strong>") &&
+                strstr(page, "<li><code>press</code></li><li><code>Allow</code></li>");
     int warned = strstr(page, "a program on this computer") != NULL;
     int armed = strstr(page, "<script src=\"/js/consent-arm.js\"></script>") &&
                 strstr(page, "class=\"consent-actions\"");
@@ -4103,7 +4106,12 @@ static int url_sign_in_checks(void) {
     int page_status = r.status;
     snprintf(body, sizeof(body), "%s", r.body ? r.body : "");
     reply_free(&r);
-    int host_first = strstr(body, "<h1>claude.ai</h1>") != NULL;
+    /* Beside the resource server's name, which its organization writes, the host it's at; and
+       who's signed in */
+    int host_first = strstr(body, "<h1>claude.ai</h1>") &&
+                     strstr(body, "</strong> (<code>mcp.signin.example</code>)") &&
+                     strstr(body, "<strong>admin</strong>") &&
+                     strstr(body, "<li><code>read</code></li>");
     int name_escaped = strstr(body, "Claude &lt;script&gt;x&lt;/script&gt;") && !strstr(body, "<script>");
     int warned = strstr(body, "a program on this computer") != NULL;
     /* Allow and Deny wait until the page has been in front of the user (consent-arm.js) */
@@ -4111,7 +4119,7 @@ static int url_sign_in_checks(void) {
                 strstr(body, "class=\"consent-actions\"");
     if (page_status != 200 || !host_first || !name_escaped || !warned || !armed ||
         consent_link(body, "allow", link, sizeof(link)) != 0) {
-        FAIL("the consent page answered %d (host first %d, name escaped %d, warned %d, links "
+        FAIL("the consent page answered %d (hosts, account and scope %d, name escaped %d, warned %d, links "
              "wait %d): %s", page_status, host_first, name_escaped, warned, armed,
              strstr(body, "<body>"));
     }

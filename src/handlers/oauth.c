@@ -327,6 +327,7 @@ int oauth_authorize(db_handle_t *db,
             log_error("Failed to read the client's name for the consent page");
             return -7;
         }
+        out_response->user_account_pin = session.user_account_pin;
         return -8;
     }
     if (ask_user && consent < 0) {

@@ -40,7 +40,8 @@ void oauth_token_response_free(oauth_token_response_t *resp);
 typedef struct {
     char *code;  /* Authorization code (stateless JWT) - caller must free */
     char *state; /* State parameter (CSRF protection) - caller must free */
-    long long user_account_pin;  /* Set on rc=-3 (MFA required) for method lookup */
+    long long user_account_pin;  /* Set on rc=-3 (MFA required) for method lookup, and on
+                                    rc=-8, whose page names the account */
     char client_name[1024];      /* Set on rc=-8 for a client named by its ID: its
                                     display name, for the consent page */
 } oauth_authorize_response_t;

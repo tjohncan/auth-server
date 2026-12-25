@@ -10,11 +10,13 @@
 </head><body>
 <div class="page-container">
 <h1>{{CLIENT_HOST}}</h1>
-<p>wants to act as you at <strong>{{RESOURCE_NAME}}</strong>.</p>
+<p>wants to act as you at {{RESOURCE}}.</p>
+<p>You're signed in as <strong>{{ACCOUNT}}</strong>. If that isn't you, choose Deny.</p>
 <div class="info">
 <p>Its own name for itself: {{CLIENT_NAME}}</p>
-<p>Access it asks for: {{SCOPES}}</p>
 <p>{{REDIRECT}}</p>
+<p>Access it asks for, in its own words:</p>
+<ul class="consent-scopes">{{SCOPES}}</ul>
 </div>
 <p class="consent-actions"><a href="{{ALLOW_HREF}}"><strong>Allow</strong></a> &nbsp; <a href="{{DENY_HREF}}">Deny</a></p>
 </div></body></html>

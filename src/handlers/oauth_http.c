@@ -1066,6 +1066,44 @@ static const char *escaped(const char *text, char *out, size_t size) {
     return out;
 }
 
+/* Where a resource server is, by its address: the host, and the port if it has one. An
+   address is text its organization chose, so one with no "://" is read from its start. */
+static void address_host(const char *address, char *out, size_t size) {
+    const char *at = strstr(address, "://");
+    at = at ? at + 3 : address;
+    snprintf(out, size, "%.*s", (int)strcspn(at, "/?#"), at);
+}
+
+/* The scopes a request names, as a consent page lists them: one to a line, each in a box of
+   its own, escaped. They're whatever the link says, and any is taken, so run together in the
+   page's own voice they could tell the user to press Allow. The parameter's 250 characters
+   fit whatever they are. */
+#define SCOPE_LIST_SIZE 4608
+static const char *scope_list(const char *scope, char *out, size_t size) {
+    size_t at = 0;
+    for (const char *s = scope ? scope : ""; *(s += strspn(s, " ")); s += strcspn(s, " ")) {
+        char one[256], html[1536];
+        snprintf(one, sizeof(one), "%.*s", (int)strcspn(s, " "), s);
+        str_appendf(out, size, &at, "<li><code>%s</code></li>", escaped(one, html, sizeof(html)));
+    }
+    return at ? out : "<li>none named</li>";
+}
+
+/* The signed-in account as its user knows it: the username, or an address where it has none.
+   0, or -1 if the lookup failed (logged). For a consent page alone: one query, or two. */
+static int account_name(db_handle_t *db, long long user_account_pin, char *out, size_t size) {
+    user_profile_t profile;
+    if (user_get_profile(db, user_account_pin, &profile) != 0) return -1;
+    str_copy(out, size, profile.username);
+    if (out[0]) return 0;
+    user_email_t *emails = NULL;
+    int count = 0;
+    if (user_get_emails(db, user_account_pin, 1, 0, &emails, &count, NULL) != 0) return -1;
+    str_copy(out, size, count > 0 ? emails[0].email_address : "an account with no name");
+    free(emails);
+    return 0;
+}
+
 /* The host of an https URL, read plainly: after "https://", up to the first '/', '?' or
    '#', and before a port. Registration refused '@', '%' and '\' in it, so this is the
    host a browser goes to. An IPv6 literal keeps its brackets. */
@@ -1249,17 +1287,25 @@ static HttpResponse *unregistered_page(const char *url) {
 }
 
 /* The consent page. For a document client: the client ID's host first, as the operator
-   registered it; the document's own name for the app, labeled as such; where the code
-   goes, and a warning when that's a program on this computer, which nothing can identify;
-   the resource and the scopes. For a public client named by its ID whose loopback
-   redirect URI matched only on another port (no signin): its display name, the scopes,
-   and that warning. Allow and Deny are links back to this request, each with its token.
+   registered it; the resource server's name, which its organization writes, and beside it
+   the host of its address, which the request had to match; the document's own name for the
+   app, labeled as such; where the code goes, and a warning when that's a program on this
+   computer, which nothing can identify; and the scopes. For a public client named by its ID
+   whose loopback redirect URI matched only on another port (no signin): its display name,
+   that warning, and the scopes. Both name the account that's signed in, whose session may be
+   days old, or the last person's on a shared computer. Allow and Deny are links back to this request, each with its token.
    NULL (logged) if the server failed: the redirect URI is trusted by now, so the caller
    answers there with server_error, which an agent waiting on it hears. */
 static HttpResponse *consent_page(db_handle_t *db, const char *client_url,
-                                  const client_document_signin_t *signin, const char *app_name,
+                                  const client_document_signin_t *signin, const char *resource,
+                                  const char *app_name, long long user_account_pin,
                                   const char *redirect_uri, const char *scope,
                                   const char *session_token, const char *query) {
+    char account[256], account_html[1536], scopes[SCOPE_LIST_SIZE];
+    if (account_name(db, user_account_pin, account, sizeof(account)) != 0) {
+        log_error("Failed to read the account's name for a consent page");
+        return NULL;
+    }
     signing_key_t *key = NULL;
     if (signing_key_get_or_rotate(db, SIGNING_KEY_AUTH_REQUEST, &key) != 0) {
         log_error("Failed to get the auth request key for a consent page");
@@ -1289,28 +1335,30 @@ static HttpResponse *consent_page(db_handle_t *db, const char *client_url,
     snprintf(deny_href, href_size, "/authorize?%s&consent=%s", query, deny);
 
     if (!signin) {
-        char app_html[6144], app_scope_html[1536];
+        char app_html[6144];
         escaped(app_name ? app_name : "", app_html, sizeof(app_html));
-        escaped(scope && scope[0] ? scope : "none named", app_scope_html, sizeof(app_scope_html));
-        const char *app_keys[] = { "CLIENT_NAME", "SCOPES", "ALLOW_HREF", "DENY_HREF" };
-        const char *app_vals[] = { app_html, app_scope_html,
+        const char *app_keys[] = { "CLIENT_NAME", "ACCOUNT", "SCOPES", "ALLOW_HREF", "DENY_HREF" };
+        const char *app_vals[] = { app_html, escaped(account, account_html, sizeof(account_html)),
+                                   scope_list(scope, scopes, sizeof(scopes)),
                                    escaped(allow_href, allow_html, href_size * 6),
                                    escaped(deny_href, deny_html, href_size * 6) };
         if (!allow_html[0] || !deny_html[0]) {
             log_error("A consent page's links didn't fit");
             goto done;
         }
-        resp = html_page(200, "pages/authorize-consent-app.html", app_keys, app_vals, 4);
+        resp = html_page(200, "pages/authorize-consent-app.html", app_keys, app_vals, 5);
         goto done;
     }
 
-    char host[256], host_html[1024], name_html[1536], resource_html[1536], scope_html[1536];
-    char redirect_host[256], redirect_html[2048];
+    char host[256], host_html[1024], name_html[1536], resource_html[1536];
+    char at[256], at_html[1536], where_html[3200], redirect_host[256], redirect_html[2048];
     https_host(client_url, host, sizeof(host));
     escaped(host, host_html, sizeof(host_html));
     escaped(signin->client_name, name_html, sizeof(name_html));
-    escaped(signin->resource_name, resource_html, sizeof(resource_html));
-    escaped(scope && scope[0] ? scope : "none named", scope_html, sizeof(scope_html));
+    address_host(resource, at, sizeof(at));
+    snprintf(where_html, sizeof(where_html), "<strong>%s</strong> (<code>%s</code>)",
+             escaped(signin->resource_name, resource_html, sizeof(resource_html)),
+             escaped(at, at_html, sizeof(at_html)));
     int elsewhere = 0;
     if (strncmp(redirect_uri, "https://", 8) == 0) {
         https_host(redirect_uri, redirect_host, sizeof(redirect_host));
@@ -1329,16 +1377,18 @@ static HttpResponse *consent_page(db_handle_t *db, const char *client_url,
                  "%s yourself.", host_html);
     }
 
-    const char *keys[] = { "CLIENT_HOST", "CLIENT_NAME", "RESOURCE_NAME", "SCOPES", "REDIRECT",
-                           "ALLOW_HREF", "DENY_HREF" };
-    const char *vals[] = { host_html, name_html, resource_html, scope_html, redirect_html,
+    const char *keys[] = { "CLIENT_HOST", "CLIENT_NAME", "RESOURCE", "ACCOUNT", "SCOPES",
+                           "REDIRECT", "ALLOW_HREF", "DENY_HREF" };
+    const char *vals[] = { host_html, name_html, where_html,
+                           escaped(account, account_html, sizeof(account_html)),
+                           scope_list(scope, scopes, sizeof(scopes)), redirect_html,
                            escaped(allow_href, allow_html, href_size * 6),
                            escaped(deny_href, deny_html, href_size * 6) };
     if (!allow_html[0] || !deny_html[0]) {
         log_error("A consent page's links didn't fit");
         goto done;
     }
-    resp = html_page(200, "pages/authorize-consent.html", keys, vals, 7);
+    resp = html_page(200, "pages/authorize-consent.html", keys, vals, 8);
 
 done:
     free(allow_href);
@@ -1469,11 +1519,11 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
     client_document_signin_t signin;
     memset(&signin, 0, sizeof(signin));
     long long document_pin = 0;
+    char resource[2048];
     if (url_client) {
         if (!g_config->client_id_documents) {
             return response_json_error(400, "Invalid client_id or redirect_uri");
         }
-        char resource[2048];
         if (query_param(query_string, "resource", resource, sizeof(resource)) != 1) {
             return response_json_error(400, "A client_id that is a URL needs resource: the address "
                                             "of the server it signs in to");
@@ -1552,7 +1602,9 @@ HttpResponse *authorize_handler(const HttpRequest *req) {
     if (rc == -8) {
         /* The user hasn't answered yet */
         HttpResponse *page = consent_page(db, client_id_str, url_client ? &signin : NULL,
-                                          auth_response.client_name, redirect_uri, scope,
+                                          url_client ? resource : NULL,
+                                          auth_response.client_name,
+                                          auth_response.user_account_pin, redirect_uri, scope,
                                           session_token, query_string);
         cleanse_free(session_token);
         return page ? page : authorize_error_redirect(redirect_uri, "server_error",
